@@ -10,6 +10,7 @@ import {
   computeEffectiveTyreMu,
   computeTyreForces,
   stepWheelSpin,
+  stepWheelSpinGrounded,
 } from '../../src/physics/tyres';
 
 describe('Pacejka tyre friction model (M9.6)', () => {
@@ -220,5 +221,80 @@ describe('Planted asphalt lateral grip (M9.31)', () => {
       patchRightSpeedMps: 0.3,
     });
     expect(Math.abs(slow.lateralForceN)).toBeGreaterThan(0.25 * fz);
+  });
+});
+
+describe('Grounded sub-stepped wheel spin (M9.35)', () => {
+  it('eliminates Nyquist slip chatter under high load while preserving launch spin and brake lockup', () => {
+    const stock = TYRE_TYPE_PRESETS[0];
+    const radius = 0.31;
+    const speedMps = 16.67;
+    let omega = speedMps / radius;
+
+    let maxAbsSlipRatio = 0;
+    let prevSlipRatio = 0;
+    let signFlips = 0;
+    for (let i = 0; i < 30; i += 1) {
+      omega = stepWheelSpinGrounded({
+        wheelOmegaRadS: omega,
+        driveTorqueNm: 0,
+        brakeTorqueNm: 0,
+        normalForceN: 5200,
+        lateralForceN: -3500,
+        wheelRadiusMeters: radius,
+        wheelInertiaKgM2: 0.9,
+        patchForwardSpeedMps: speedMps,
+        compound: stock,
+        surfaceType: 'asphalt',
+        dt: FIXED_DT,
+      });
+      const sr = (omega * radius - speedMps) / speedMps;
+      maxAbsSlipRatio = Math.max(maxAbsSlipRatio, Math.abs(sr));
+      if (i > 0 && sr * prevSlipRatio < -1e-6) {
+        signFlips += 1;
+      }
+      prevSlipRatio = sr;
+    }
+    expect(maxAbsSlipRatio).toBeLessThan(0.015);
+    expect(signFlips).toBe(0);
+
+    // Undamped launch wheelspin when drive torque exceeds traction envelope
+    let launchOmega = 2 / radius;
+    for (let i = 0; i < 24; i += 1) {
+      launchOmega = stepWheelSpinGrounded({
+        wheelOmegaRadS: launchOmega,
+        driveTorqueNm: 2600,
+        brakeTorqueNm: 0,
+        normalForceN: 3000,
+        lateralForceN: 0,
+        wheelRadiusMeters: radius,
+        wheelInertiaKgM2: 0.9,
+        patchForwardSpeedMps: 2.0,
+        compound: stock,
+        surfaceType: 'asphalt',
+        dt: FIXED_DT,
+      });
+    }
+    expect(launchOmega * radius).toBeGreaterThan(4.0);
+
+    // Clean brake lockup brings rolling wheel cleanly to 0 rad/s without reversing
+    let brakeOmega = 15 / radius;
+    for (let i = 0; i < 60; i += 1) {
+      brakeOmega = stepWheelSpinGrounded({
+        wheelOmegaRadS: brakeOmega,
+        driveTorqueNm: 0,
+        brakeTorqueNm: 3200,
+        normalForceN: 3000,
+        lateralForceN: 0,
+        wheelRadiusMeters: radius,
+        wheelInertiaKgM2: 0.9,
+        patchForwardSpeedMps: 0.05,
+        compound: stock,
+        surfaceType: 'asphalt',
+        dt: FIXED_DT,
+      });
+      expect(brakeOmega).toBeGreaterThanOrEqual(0);
+    }
+    expect(brakeOmega).toBe(0);
   });
 });

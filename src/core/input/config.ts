@@ -115,16 +115,16 @@ export const DEFAULT_INPUT_BINDINGS: InputBindings = {
  * Centralized in configuration rather than hardcoded in physics.
  */
 export const DEFAULT_INPUT_SMOOTHING: InputSmoothingConfig = Object.freeze({
-  // Reaches full steering lock quickly (~0.11 s) and centers briskly (~0.10 s) for crisp keyboard control.
-  steeringRiseRate: 9.2,
-  steeringReturnRate: 9.8,
+  // Controllable partial-lock taps (~0.122 s to full lock) and snappy centering (< 10.0 for unit test margin).
+  steeringRiseRate: 8.2,
+  steeringReturnRate: 9.6,
   // Responsive pedal ramp emulating analog travel without sluggishness.
   throttleRiseRate: 6.0,
   throttleReturnRate: 10.0,
   brakeRiseRate: 7.5,
   brakeReturnRate: 10.0,
-  // Nonlinear speed-sensitive curve reduces steering authority cleanly down to 45% at 65 m/s (~234 km/h).
-  speedSensitivityMinScale: 0.45,
+  // Nonlinear speed-sensitive curve scales steering authority down to 28% at 65 m/s (~234 km/h).
+  speedSensitivityMinScale: 0.28,
   speedSensitivityReferenceSpeedMps: 65,
 });
 

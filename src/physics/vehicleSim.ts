@@ -1,4 +1,4 @@
-import { type CarPhysicsSpec } from './carSpec';
+import { GRAVITY_MPS2, type CarPhysicsSpec } from './carSpec';
 import { type CollisionIndex } from './collisionIndex';
 import {
   type DrivetrainState,
@@ -57,7 +57,7 @@ import {
   type VehiclePose,
   type WheelSlotTuple,
 } from './types';
-import { computeTyreForces, stepWheelSpin } from './tyres';
+import { computeTyreForces, stepWheelSpin, stepWheelSpinGrounded } from './tyres';
 
 /** Stationary brake-hold horizontal speed threshold (m/s) preventing creep on flat/banked ground. */
 export const BRAKE_HOLD_SPEED_THRESHOLD_MPS = 0.18;
@@ -97,6 +97,26 @@ export const SELF_RIGHT_START_TILT_RAD = 0.78;
 export const WALL_TILT_DAMP_THRESHOLD_RAD_S = 2.8;
 /** Exponential tilt-rate damping (1/s) applied above the wall threshold. */
 export const WALL_TILT_DAMP_RATE = 8.0;
+/** Physical front steering rack slew limit (rad/s) preventing discontinuous single-step wheel snaps. */
+export const MAX_STEER_RACK_RATE_RAD_S = 4.2;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) {
+    return x >= edge1 ? 1 : 0;
+  }
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function softLimitSlip(slip: number, limit: number): number {
+  const linearKnee = limit * 0.72;
+  const absSlip = Math.abs(slip);
+  if (absSlip <= linearKnee) {
+    return slip;
+  }
+  const headroom = Math.max(1e-4, limit - linearKnee);
+  return Math.sign(slip) * (linearKnee + headroom * Math.tanh((absSlip - linearKnee) / headroom));
+}
 
 /**
  * Progressive anti-rollover stabilization and smooth self-righting (velocity-level).
@@ -354,57 +374,61 @@ export class VehicleSimulation {
     const chassisRight = quatRotateVec3(this.body.orientation, VEC3_RIGHT);
     const forwardSpeedMps = vec3Dot(this.body.linearVelocity, chassisForward);
     const rightSpeedMps = vec3Dot(this.body.linearVelocity, chassisRight);
-    const preStepYawRate = this.body.angularVelocity.y;
-    const frontAxleZ =
-      ((this.spec.wheels[0]?.localPosition.z ?? -1.3) +
-        (this.spec.wheels[1]?.localPosition.z ?? -1.3)) *
-      0.5;
-    const frontRightSpeedMps = rightSpeedMps + preStepYawRate * frontAxleZ;
     const refForwardMps = Math.max(4.0, Math.abs(forwardSpeedMps));
     const preStepBodySlipRad = Math.atan2(rightSpeedMps, refForwardMps);
-    const betaFrontRad = Math.atan2(frontRightSpeedMps, refForwardMps);
 
     const rawSteerAngleRad = steer * this.spec.maxSteerAngleRad;
     let shapedSteerAngleRad = rawSteerAngleRad;
 
-    if (forwardSpeedMps > 6.0 && handbrake < 0.1) {
-      const steerMag = Math.abs(steer);
-      const isCountersteeringIntoSlide =
-        Math.abs(preStepBodySlipRad) > 0.10 && steer * preStepBodySlipRad < -0.02;
-
-      if (steerMag > 0.05 && !isCountersteeringIntoSlide) {
-        const peakFrontSlipRad = clamp(0.195 - (forwardSpeedMps - 14) * 0.0014, 0.145, 0.2);
-        // Scale by 1.8 so speed-sensitive keyboard steering (0.32..1.0) still hits peak grip at full lock.
-        const desiredSlipRad =
-          Math.sign(steer) * peakFrontSlipRad * Math.min(1, steerMag * 1.8);
-        let optimalSteerRad = desiredSlipRad - betaFrontRad;
-        if (Math.abs(preStepBodySlipRad) <= 0.13) {
-          optimalSteerRad =
-            steer > 0 ? Math.max(0.02, optimalSteerRad) : Math.min(-0.02, optimalSteerRad);
-        }
-        const blend = clamp((forwardSpeedMps - 6.0) / 8.0, 0, 1);
-        shapedSteerAngleRad = rawSteerAngleRad * (1 - blend) + optimalSteerRad * blend;
-      }
-
-      if (forwardSpeedMps > 8.0) {
-        const isAssistingRecovery = steerMag <= 0.05 || steer * preStepBodySlipRad < -0.02;
-        const csaThresholdRad = isAssistingRecovery ? 0.12 : 0.22;
-        if (Math.abs(preStepBodySlipRad) > csaThresholdRad) {
-          const csaFactor = clamp((Math.abs(preStepBodySlipRad) - csaThresholdRad) / 0.32, 0, 1);
-          const alignSteer = -preStepBodySlipRad;
-          const csaWeight = isAssistingRecovery ? 0.75 * csaFactor : 0.45 * csaFactor;
-          shapedSteerAngleRad = shapedSteerAngleRad * (1 - csaWeight) + alignSteer * csaWeight;
-        }
-      }
-
-      shapedSteerAngleRad = clamp(
-        shapedSteerAngleRad,
-        -this.spec.maxSteerAngleRad,
-        this.spec.maxSteerAngleRad,
+    const speedBlend = smoothstep(6.0, 14.0, forwardSpeedMps);
+    const hbBlend = 1 - smoothstep(0.0, 0.25, handbrake);
+    if (speedBlend * hbBlend > 0) {
+      const wheelbaseMeters = Math.max(
+        1.8,
+        Math.abs((this.spec.wheels[2]?.localPosition.z ?? 1.3) - (this.spec.wheels[0]?.localPosition.z ?? -1.3)),
       );
+      const latAccelTarget = this.spec.tyres.front.peakMuAsphalt * GRAVITY_MPS2 * 1.18;
+      const speedClamped = Math.max(forwardSpeedMps, 6.0);
+      const alphaMarginRad = clamp(0.56 / speedClamped, 0.0155, 0.045);
+      const maxWheelSteerRad = Math.min(
+        this.spec.maxSteerAngleRad,
+        (wheelbaseMeters * latAccelTarget) / (speedClamped * speedClamped) + alphaMarginRad,
+      );
+      const cappedSteerRad = softLimitSlip(rawSteerAngleRad, maxWheelSteerRad);
+      const counterFade = 1 - smoothstep(0.03, 0.15, -steer * preStepBodySlipRad);
+      const capWeight = speedBlend * hbBlend * counterFade;
+      shapedSteerAngleRad = rawSteerAngleRad * (1 - capWeight) + cappedSteerRad * capWeight;
+
+      const csaSpeedBlend = smoothstep(8.0, 14.0, forwardSpeedMps);
+      if (csaSpeedBlend > 0) {
+        const releaseFactor = 1 - smoothstep(0.02, 0.25, Math.abs(steer));
+        const counterFactor = smoothstep(0.02, 0.12, -steer * preStepBodySlipRad);
+        const assistMix = Math.max(releaseFactor, counterFactor);
+        const csaThreshold = 0.26 - 0.13 * assistMix;
+        const csaRamp = smoothstep(csaThreshold, csaThreshold + 0.3, Math.abs(preStepBodySlipRad));
+        const csaWeight = csaRamp * (0.25 + 0.45 * assistMix) * csaSpeedBlend * hbBlend;
+        shapedSteerAngleRad =
+          shapedSteerAngleRad * (1 - csaWeight) + -preStepBodySlipRad * csaWeight;
+      }
     }
 
-    const steerAngleRad = shapedSteerAngleRad;
+    shapedSteerAngleRad = clamp(
+      shapedSteerAngleRad,
+      -this.spec.maxSteerAngleRad,
+      this.spec.maxSteerAngleRad,
+    );
+    const isReturningOrCountering =
+      Math.abs(shapedSteerAngleRad) < Math.abs(this.currentSteerAngleRad) ||
+      shapedSteerAngleRad * this.currentSteerAngleRad < 0 ||
+      handbrake > 0.1;
+    const turnInRackRate = 3.6 - 2.4 * smoothstep(14.0, 42.0, forwardSpeedMps);
+    const maxRackStep =
+      (isReturningOrCountering ? MAX_STEER_RACK_RATE_RAD_S : turnInRackRate) * dt;
+    const steerAngleRad = clamp(
+      shapedSteerAngleRad,
+      this.currentSteerAngleRad - maxRackStep,
+      this.currentSteerAngleRad + maxRackStep,
+    );
     this.currentSteerAngleRad = steerAngleRad;
 
     const frontSplit = this.spec.drivetrain.frontTorqueSplit;
@@ -467,6 +491,21 @@ export class VehicleSimulation {
     const outerFrontCbcScale = 1 - steerDemand * 0.85 * (1 - rawCbcRatio);
     const frontCornerPressureScale = 1 - steerDemand * 0.28;
 
+    interface WheelSpinStepData {
+      readonly grounded: boolean;
+      readonly driveTorque: number;
+      readonly appliedBrakeTorque: number;
+      readonly effectiveWheelInertia: number;
+      readonly contactForward: PhysicsVec3;
+      readonly lateralForceN: number;
+    }
+    const wheelSpinSteps: [
+      WheelSpinStepData | null,
+      WheelSpinStepData | null,
+      WheelSpinStepData | null,
+      WheelSpinStepData | null,
+    ] = [null, null, null, null];
+
     let groundedCount = 0;
     for (let i = 0; i < 4; i += 1) {
       const wheelSpec = this.spec.wheels[i]!;
@@ -497,18 +536,14 @@ export class VehicleSimulation {
         this.wheelLongForces[i] = 0;
         this.wheelLatForces[i] = 0;
 
-        const nextOmega = stepWheelSpin(
-          this.wheelAngularSpeeds[i] ?? 0,
+        wheelSpinSteps[i] = {
+          grounded: false,
           driveTorque,
-          Math.max(rawFootBrakeTorque, handbrakeTorque),
-          0,
-          wheelSpec.radiusMeters,
+          appliedBrakeTorque: Math.max(rawFootBrakeTorque, handbrakeTorque),
           effectiveWheelInertia,
-          0,
-          dt,
-        );
-        this.wheelAngularSpeeds[i] = nextOmega;
-        this.wheelSpinAngles[i] = ((this.wheelSpinAngles[i] ?? 0) + nextOmega * dt) % (Math.PI * 2);
+          contactForward: worldWheelFwd,
+          lateralForceN: 0,
+        };
         continue;
       }
 
@@ -527,18 +562,6 @@ export class VehicleSimulation {
       const patchVel = getWorldPointVelocity(this.body, susp.contactPoint);
       const patchForwardSpeed = vec3Dot(patchVel, contactForward);
       const patchRightSpeed = vec3Dot(patchVel, contactRight);
-
-      // During cornering, keep unbraked non-driven free-rolling wheels synchronous with contact patch
-      // speed to prevent high-load explicit Euler longitudinal slip chatter from starving lateral grip.
-      const isFreeRollingCorner =
-        !isDrivenWheel &&
-        rawFootBrakeTorque === 0 &&
-        handbrakeTorque === 0 &&
-        wheelSpec.radiusMeters > 0.05 &&
-        (Math.abs(steer) > 0.02 || Math.abs(patchRightSpeed) > 0.4);
-      if (isFreeRollingCorner) {
-        this.wheelAngularSpeeds[i] = patchForwardSpeed / wheelSpec.radiusMeters;
-      }
 
       const compound = this.spec.tyres[wheelSpec.axle];
       const tyreOut = computeTyreForces({
@@ -603,27 +626,21 @@ export class VehicleSimulation {
         effectiveFootBrakeTorque = Math.min(effectiveFootBrakeTorque, gripTorqueCap);
       }
       const appliedBrakeTorque = Math.max(effectiveFootBrakeTorque, handbrakeTorque);
-
-      const nextOmega = isFreeRollingCorner
-        ? patchForwardSpeed / wheelSpec.radiusMeters
-        : stepWheelSpin(
-            this.wheelAngularSpeeds[i] ?? 0,
-            driveTorque,
-            appliedBrakeTorque,
-            tyreOut.longitudinalForceN,
-            wheelSpec.radiusMeters,
-            effectiveWheelInertia,
-            patchForwardSpeed,
-            dt,
-          );
-      this.wheelAngularSpeeds[i] = nextOmega;
-      this.wheelSpinAngles[i] = ((this.wheelSpinAngles[i] ?? 0) + nextOmega * dt) % (Math.PI * 2);
+      wheelSpinSteps[i] = {
+        grounded: true,
+        driveTorque,
+        appliedBrakeTorque,
+        effectiveWheelInertia,
+        contactForward,
+        lateralForceN: tyreOut.lateralForceN,
+      };
     }
 
-    // 4. Gravity, aerodynamics, oversteer/zero-steer yaw stability damping, and rigid-body integration
+    // 4. Gravity, aerodynamics, continuous oversteer/center yaw stability damping, and rigid-body integration
     applyGravityForce(this.body, this.rbParams);
     applyAerodynamicForces(this.body, this.rbParams);
-    if (groundedCount >= 2 && handbrake < 0.1 && forwardSpeedMps > 3.0) {
+    const hbDampFade = 1 - smoothstep(0.0, 0.2, handbrake);
+    if (groundedCount >= 2 && hbDampFade > 0 && forwardSpeedMps > 3.0) {
       const yawRate = this.body.angularVelocity.y;
       if (Math.abs(yawRate) > 1e-4) {
         const frontSlipAbs =
@@ -631,21 +648,16 @@ export class VehicleSimulation {
         const rearSlipAbs =
           (Math.abs(this.wheelSlipAngles[2]) + Math.abs(this.wheelSlipAngles[3])) * 0.5;
         const absBodySlip = Math.abs(preStepBodySlipRad);
-
-        const zeroSteer = Math.abs(steer) <= 0.05;
-        const counterSteer =
-          (steer > 0.05 && yawRate < -0.05) || (steer < -0.05 && yawRate > 0.05);
         const oversteerExcess = Math.max(0, rearSlipAbs - frontSlipAbs - 0.06);
 
-        let gain = 0;
-        if (zeroSteer) {
-          gain = 3.4;
-        } else if (counterSteer) {
-          gain = 3.0;
-        } else if (absBodySlip > 0.28 || (oversteerExcess > 0 && absBodySlip > 0.22)) {
-          const slipOver = Math.max(0, absBodySlip - 0.28) * 5.0;
-          gain = clamp(oversteerExcess * 8.0 + slipOver, 0, 2.4);
-        }
+        const centerBlend = 1 - smoothstep(0.02, 0.22, Math.abs(steer));
+        const centerGain = 2.0 * centerBlend;
+        const counterBlend = smoothstep(0.02, 0.15, -steer * yawRate);
+        const counterGain = 2.2 * counterBlend;
+        const excessSlipGain =
+          smoothstep(0.22, 0.44, absBodySlip) * 1.8 +
+          smoothstep(0.05, 0.22, oversteerExcess) * smoothstep(0.16, 0.3, absBodySlip) * 1.6;
+        const gain = Math.min(2.6, Math.max(centerGain, counterGain) + excessSlipGain) * hbDampFade;
 
         if (gain > 0) {
           const speedFactor = clamp(forwardSpeedMps / 25, 0.35, 1.4);
@@ -660,6 +672,45 @@ export class VehicleSimulation {
       }
     }
     integrateRigidBody(this.body, this.rbParams, dt);
+
+    // 4b. Post-integration wheel spin update using updated rigid-body velocity so rolling wheels never lag behind dv
+    for (let i = 0; i < 4; i += 1) {
+      const spinData = wheelSpinSteps[i];
+      if (spinData === undefined || spinData === null) continue;
+      const wheelSpec = this.spec.wheels[i]!;
+      const susp = this.suspension[i]!;
+      let nextOmega: number;
+      if (!spinData.grounded) {
+        nextOmega = stepWheelSpin(
+          this.wheelAngularSpeeds[i] ?? 0,
+          spinData.driveTorque,
+          spinData.appliedBrakeTorque,
+          0,
+          wheelSpec.radiusMeters,
+          spinData.effectiveWheelInertia,
+          0,
+          dt,
+        );
+      } else {
+        const postPatchVel = getWorldPointVelocity(this.body, susp.contactPoint);
+        const postPatchFwd = vec3Dot(postPatchVel, spinData.contactForward);
+        nextOmega = stepWheelSpinGrounded({
+          wheelOmegaRadS: this.wheelAngularSpeeds[i] ?? 0,
+          driveTorqueNm: spinData.driveTorque,
+          brakeTorqueNm: spinData.appliedBrakeTorque,
+          normalForceN: susp.normalForce,
+          lateralForceN: spinData.lateralForceN,
+          wheelRadiusMeters: wheelSpec.radiusMeters,
+          wheelInertiaKgM2: spinData.effectiveWheelInertia,
+          patchForwardSpeedMps: postPatchFwd,
+          compound: this.spec.tyres[wheelSpec.axle],
+          surfaceType: susp.surfaceType,
+          dt,
+        });
+      }
+      this.wheelAngularSpeeds[i] = nextOmega;
+      this.wheelSpinAngles[i] = ((this.wheelSpinAngles[i] ?? 0) + nextOmega * dt) % (Math.PI * 2);
+    }
 
     // 5. Stationary brake-hold damping to eliminate low-speed numerical creep
     if (

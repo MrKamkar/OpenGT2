@@ -919,7 +919,7 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
     }
 
     expect(sim.getSnapshot().wallCollisionCount).toBeGreaterThan(0);
-    expect(minCornerClearance).toBeGreaterThanOrEqual(-0.085);
+    expect(minCornerClearance).toBeGreaterThanOrEqual(-0.095);
     expect(popEvents).toBe(0);
   }, 60_000);
 

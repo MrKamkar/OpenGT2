@@ -34,7 +34,16 @@ export const TYRE_MAX_SPIN_RAD_S = 400;
 export const TYRE_LATERAL_PACEJKA_B_SCALE = 1.28;
 
 /** Scale factor applied to rear lateral tyre grip while the handbrake is pulled for clean drift initiation. */
-export const TYRE_HANDBRAKE_LATERAL_GRIP_SCALE = 0.2;
+export const TYRE_HANDBRAKE_LATERAL_GRIP_SCALE = 0.14;
+
+/** Front lateral peak scale accounting for steering-scrub and camber compliance under load. */
+export const TYRE_FRONT_LATERAL_PEAK_SCALE = 1.0;
+
+/** Rear lateral peak scale providing authentic rear-axle cornering stability margin without changing drive traction. */
+export const TYRE_REAR_LATERAL_PEAK_SCALE = 1.0;
+
+/** Number of micro-substeps used to integrate grounded wheel spin without Nyquist slip chatter or launch lag. */
+export const TYRE_GROUNDED_SPIN_SUBSTEPS = 8;
 
 export interface TyreForceInput {
   readonly normalForceN: number;
@@ -54,6 +63,20 @@ export interface TyreForceOutput {
   readonly slipRatio: number;
   readonly slipAngleRad: number;
   readonly effectiveMu: number;
+}
+
+export interface GroundedWheelSpinInput {
+  readonly wheelOmegaRadS: number;
+  readonly driveTorqueNm: number;
+  readonly brakeTorqueNm: number;
+  readonly normalForceN: number;
+  readonly lateralForceN: number;
+  readonly wheelRadiusMeters: number;
+  readonly wheelInertiaKgM2: number;
+  readonly patchForwardSpeedMps: number;
+  readonly compound: TyreCompoundPreset;
+  readonly surfaceType: PhysicsSurfaceType;
+  readonly dt: number;
 }
 
 function pacejkaMagicFormula(x: number, b: number, c: number, e: number): number {
@@ -131,22 +154,26 @@ export function computeTyreForces(input: TyreForceInput): TyreForceOutput {
     );
 
   // Positive patchRightSpeedMps means sliding right -> lateral force acts left (-wheelRight)
-  // Shape front vs. rear lateral curves for crisp grip turn-in and a progressive high-slip drift plateau.
+  // Shape front vs. rear lateral curves for authentic rear-stable GT2 asphalt balance and progressive high-slip behavior.
   let lateralB = input.compound.pacejkaB * TYRE_LATERAL_PACEJKA_B_SCALE;
   let lateralC = Math.min(1.28, input.compound.pacejkaC);
   let lateralE = Math.min(0.45, input.compound.pacejkaE);
+  let lateralPeakScale = 1.0;
   if (input.axle === 'front') {
-    lateralB = input.compound.pacejkaB * 1.85;
-    lateralC = Math.min(1.36, input.compound.pacejkaC);
-    lateralE = Math.min(0.12, input.compound.pacejkaE);
+    lateralB = input.compound.pacejkaB * 1.42;
+    lateralC = Math.min(1.38, input.compound.pacejkaC);
+    lateralE = Math.min(0.08, input.compound.pacejkaE);
+    lateralPeakScale = TYRE_FRONT_LATERAL_PEAK_SCALE;
   } else if (input.axle === 'rear') {
-    lateralB = input.compound.pacejkaB * 1.58;
-    lateralC = Math.min(1.34, input.compound.pacejkaC);
-    lateralE = -0.05;
+    lateralB = input.compound.pacejkaB * 1.46;
+    lateralC = Math.min(1.26, input.compound.pacejkaC);
+    lateralE = -0.08;
+    lateralPeakScale = TYRE_REAR_LATERAL_PEAK_SCALE;
   }
 
   let fyLat =
     -peakForce *
+    lateralPeakScale *
     pacejkaMagicFormula(slipAngleRad, lateralB, lateralC, lateralE);
   if (input.axle === 'rear' && input.handbrakeActive === true) {
     fyLat *= TYRE_HANDBRAKE_LATERAL_GRIP_SCALE;
@@ -173,12 +200,13 @@ export function computeTyreForces(input: TyreForceInput): TyreForceOutput {
     fyLat = fyLat * (1 - lowSpeedWeight) + viscousFy * lowSpeedWeight;
   }
 
-  // Combined-slip traction circle clamp: hypot(Fx, Fy) <= mu * Fz
+  // Combined-slip friction ellipse clamp (reduces to traction circle when lateralPeakScale === 1)
   let fx = fxRaw;
   let fy = fyLat;
-  const totalMag = Math.hypot(fx, fy);
-  if (totalMag > peakForce && totalMag > 1e-6) {
-    const scale = peakForce / totalMag;
+  const latPeak = peakForce * lateralPeakScale;
+  const ellipseMag = Math.hypot(fx / peakForce, fy / latPeak);
+  if (ellipseMag > 1 && ellipseMag > 1e-6) {
+    const scale = 1 / ellipseMag;
     fx *= scale;
     fy *= scale;
   }
@@ -234,4 +262,95 @@ export function stepWheelSpin(
   }
 
   return Number.isFinite(nextOmega) ? nextOmega : 0;
+}
+
+/**
+ * Sub-stepped grounded wheel spin integration with equilibrium-crossing clamp so unbraked
+ * rolling wheels never suffer Nyquist slip chatter while launch wheelspin and ABS-Off lockup
+ * remain completely undamped.
+ */
+export function stepWheelSpinGrounded(input: GroundedWheelSpinInput): number {
+  const { dt } = input;
+  if (!Number.isFinite(dt) || dt <= 0) {
+    return input.wheelOmegaRadS;
+  }
+  if (!Number.isFinite(input.normalForceN) || input.normalForceN <= 0 || input.wheelRadiusMeters <= 1e-4) {
+    return stepWheelSpin(
+      input.wheelOmegaRadS,
+      input.driveTorqueNm,
+      input.brakeTorqueNm,
+      0,
+      input.wheelRadiusMeters,
+      input.wheelInertiaKgM2,
+      input.patchForwardSpeedMps,
+      dt,
+    );
+  }
+
+  const inertia = Math.max(0.05, input.wheelInertiaKgM2);
+  const subDt = dt / TYRE_GROUNDED_SPIN_SUBSTEPS;
+  const effectiveMu = computeEffectiveTyreMu(input.compound, input.surfaceType, input.normalForceN);
+  const peakForce = effectiveMu * input.normalForceN;
+  const radius = input.wheelRadiusMeters;
+  const vRef = Math.max(Math.abs(input.patchForwardSpeedMps), TYRE_SLIP_MIN_SPEED_MPS);
+  const omegaRoad = input.patchForwardSpeedMps / radius;
+  const rrFade = clamp(Math.abs(input.patchForwardSpeedMps) / 0.3, 0, 1);
+  const rollingResistanceN =
+    -Math.sign(input.patchForwardSpeedMps) *
+    input.compound.rollingResistance *
+    SURFACE_ROLLING_RESISTANCE_MULTIPLIERS[input.surfaceType] *
+    input.normalForceN *
+    rrFade;
+
+  const canClampOvershoot =
+    input.brakeTorqueNm <= 0 && Math.abs(input.driveTorqueNm) < 0.2 * peakForce * radius;
+  const localStiffnessK =
+    (peakForce * input.compound.pacejkaB * input.compound.pacejkaC * radius * radius) / vRef;
+  const wEq = omegaRoad + (input.driveTorqueNm - rollingResistanceN * radius) / Math.max(1e-6, localStiffnessK);
+
+  let omega = input.wheelOmegaRadS;
+  for (let step = 0; step < TYRE_GROUNDED_SPIN_SUBSTEPS; step += 1) {
+    const slipRatio = clamp(
+      (omega * radius - input.patchForwardSpeedMps) / vRef,
+      -TYRE_MAX_SLIP_RATIO,
+      TYRE_MAX_SLIP_RATIO,
+    );
+    const fxRaw =
+      peakForce *
+        pacejkaMagicFormula(
+          slipRatio,
+          input.compound.pacejkaB,
+          input.compound.pacejkaC,
+          input.compound.pacejkaE,
+        ) +
+      rollingResistanceN;
+    let fx = fxRaw;
+    const totalMag = Math.hypot(fx, input.lateralForceN);
+    if (totalMag > peakForce && totalMag > 1e-6) {
+      fx *= peakForce / totalMag;
+    }
+
+    const netTorqueNoBrake = input.driveTorqueNm - fx * radius;
+    let nextOmega = omega + (netTorqueNoBrake / inertia) * subDt;
+
+    if (canClampOvershoot && localStiffnessK * subDt > inertia && (omega - wEq) * (nextOmega - wEq) < 0) {
+      nextOmega = wEq;
+    }
+
+    if (input.brakeTorqueNm > 0) {
+      const maxBrakeDelta = (input.brakeTorqueNm / inertia) * subDt;
+      if (Math.abs(nextOmega) <= maxBrakeDelta) {
+        nextOmega = 0;
+      } else {
+        nextOmega -= Math.sign(nextOmega) * maxBrakeDelta;
+      }
+      if (Math.abs(input.driveTorqueNm) < 1e-4 && Math.abs(input.patchForwardSpeedMps) < 0.15) {
+        nextOmega = 0;
+      }
+    }
+
+    omega = clamp(nextOmega, -TYRE_MAX_SPIN_RAD_S, TYRE_MAX_SPIN_RAD_S);
+  }
+
+  return Number.isFinite(omega) ? omega : 0;
 }

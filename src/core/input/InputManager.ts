@@ -97,7 +97,7 @@ function approachBipolar(
   // Crossing through zero when steering direction reverses: return to 0 at
   // accelerated reversal rate, then apply remaining dt toward the new direction at riseRate.
   if (current !== 0 && Math.sign(current) !== Math.sign(clampedTarget)) {
-    const reverseReturnRate = returnRate * 1.4;
+    const reverseReturnRate = returnRate * 1.6;
     const distanceToZero = Math.abs(current);
     const timeToZero = reverseReturnRate > 0 ? distanceToZero / reverseReturnRate : 0;
     if (dtSeconds <= timeToZero) {

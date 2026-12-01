@@ -1126,4 +1126,150 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
       }
     }
   });
+
+  it('executes smooth C1-continuous WASD lane changes and distinct planted FF/FR/4WD handling (M9.35)', () => {
+    const baseSpec = buildCarPhysicsSpec(createTestEntry());
+    const index = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+
+    const layouts = [
+      { name: 'FF', split: 1.0 },
+      { name: 'FR', split: 0.0 },
+      { name: '4WD', split: 0.4 },
+    ] as const;
+    const steadySlipByLayout: Record<string, number> = {};
+
+    for (const layout of layouts) {
+      const spec = {
+        ...baseSpec,
+        drivetrain: {
+          ...baseSpec.drivetrain,
+          driveLayout: layout.name,
+          frontTorqueSplit: layout.split,
+        },
+      };
+
+      // 80 km/h left->right lane change & straight release
+      const lcInput = new InputManager({ initialContext: 'race' });
+      const lcAdapter = new DriveControlAdapter({ inputManager: lcInput, gamepadProvider: () => [] });
+      const lcSim = new VehicleSimulation(spec, index, {
+        initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+      });
+      lcInput.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+      for (let i = 0; i < 2400 && lcSim.getSnapshot().speedKph < 80; i += 1) {
+        lcSim.stepFixed(lcAdapter.step(FIXED_DT, lcSim.getSnapshot().speedMps).controls, FIXED_DT);
+      }
+
+      let maxSteerJumpDeg = 0;
+      let maxSlipDeg = 0;
+      let prevSteerDeg = lcSim.getSnapshot().wheels[0].steerAngleRad * radToDeg;
+      const runSegment = (keyA: boolean, keyD: boolean, steps: number) => {
+        lcInput.handleKeyEvent({ type: keyA ? 'keydown' : 'keyup', code: 'KeyA', repeat: false });
+        lcInput.handleKeyEvent({ type: keyD ? 'keydown' : 'keyup', code: 'KeyD', repeat: false });
+        for (let i = 0; i < steps; i += 1) {
+          lcSim.stepFixed(lcAdapter.step(FIXED_DT, lcSim.getSnapshot().speedMps).controls, FIXED_DT);
+          const snap = lcSim.getSnapshot();
+          const steerDeg = snap.wheels[0].steerAngleRad * radToDeg;
+          maxSteerJumpDeg = Math.max(maxSteerJumpDeg, Math.abs(steerDeg - prevSteerDeg));
+          prevSteerDeg = steerDeg;
+          const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+          const slipDeg = Math.abs(
+            Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+              radToDeg,
+          );
+          maxSlipDeg = Math.max(maxSlipDeg, slipDeg);
+        }
+      };
+      runSegment(true, false, 48);
+      runSegment(false, true, 48);
+      runSegment(false, false, 96);
+      expect(maxSteerJumpDeg).toBeLessThanOrEqual(2.1);
+      expect(maxSlipDeg).toBeLessThan(8);
+      expect(Math.abs(lcSim.getSnapshot().angularVelocity.y)).toBeLessThan(0.05);
+
+      // Planted 100 km/h W + A and Coast + A cornering across FF/FR/4WD
+      for (const coast of [false, true]) {
+        const driveInput = new InputManager({ initialContext: 'race' });
+        const driveAdapter = new DriveControlAdapter({
+          inputManager: driveInput,
+          gamepadProvider: () => [],
+        });
+        const driveSim = new VehicleSimulation(spec, index, {
+          initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+        });
+        driveInput.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+        for (let i = 0; i < 2400 && driveSim.getSnapshot().speedKph < 100; i += 1) {
+          driveSim.stepFixed(
+            driveAdapter.step(FIXED_DT, driveSim.getSnapshot().speedMps).controls,
+            FIXED_DT,
+          );
+        }
+        if (coast) {
+          driveInput.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+        }
+        driveInput.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+        let maxSlip = 0;
+        for (let i = 0; i < 180; i += 1) {
+          driveSim.stepFixed(
+            driveAdapter.step(FIXED_DT, driveSim.getSnapshot().speedMps).controls,
+            FIXED_DT,
+          );
+          const snap = driveSim.getSnapshot();
+          const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+          maxSlip = Math.max(
+            maxSlip,
+            Math.abs(
+              Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+                radToDeg,
+            ),
+          );
+        }
+        expect(maxSlip).toBeLessThan(coast ? 20 : 12);
+        expect(driveSim.getSnapshot().speedMps * Math.abs(driveSim.getSnapshot().angularVelocity.y)).toBeGreaterThan(5.0);
+        if (!coast) {
+          steadySlipByLayout[layout.name] = maxSlip;
+        }
+      }
+    }
+
+    // FR produces greater power-on slip than 4WD traction bias
+    expect(steadySlipByLayout['FR']!).toBeGreaterThan(steadySlipByLayout['4WD']!);
+
+    // Opposite-lock Space counter-steer recovery on FR
+    const recInput = new InputManager({ initialContext: 'race' });
+    const recAdapter = new DriveControlAdapter({
+      inputManager: recInput,
+      gamepadProvider: () => [],
+    });
+    const recSim = new VehicleSimulation(baseSpec, index, {
+      initialPosition: { x: 0, y: baseSpec.comHeightMeters, z: 0 },
+    });
+    recInput.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+    for (let i = 0; i < 2400 && recSim.getSnapshot().speedKph < 95; i += 1) {
+      recSim.stepFixed(recAdapter.step(FIXED_DT, recSim.getSnapshot().speedMps).controls, FIXED_DT);
+    }
+    recInput.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+    recInput.handleKeyEvent({ type: 'keydown', code: 'Space', repeat: false });
+    for (let i = 0; i < 30; i += 1) {
+      recSim.stepFixed(recAdapter.step(FIXED_DT, recSim.getSnapshot().speedMps).controls, FIXED_DT);
+    }
+    recInput.handleKeyEvent({ type: 'keyup', code: 'Space', repeat: false });
+    recInput.handleKeyEvent({ type: 'keyup', code: 'KeyA', repeat: false });
+    recInput.handleKeyEvent({ type: 'keydown', code: 'KeyD', repeat: false });
+    for (let i = 0; i < 60; i += 1) {
+      recSim.stepFixed(recAdapter.step(FIXED_DT, recSim.getSnapshot().speedMps).controls, FIXED_DT);
+    }
+    recInput.handleKeyEvent({ type: 'keyup', code: 'KeyD', repeat: false });
+    for (let i = 0; i < 96; i += 1) {
+      recSim.stepFixed(recAdapter.step(FIXED_DT, recSim.getSnapshot().speedMps).controls, FIXED_DT);
+    }
+    const fin = recSim.getSnapshot();
+    const finRight = quatRotateVec3(fin.pose.orientation, VEC3_RIGHT);
+    const finSlipDeg = Math.abs(
+      Math.atan2(vec3Dot(fin.linearVelocity, finRight), Math.max(1, fin.forwardSpeedMps)) *
+        radToDeg,
+    );
+    expect(finSlipDeg).toBeLessThan(8);
+    expect(Math.abs(fin.angularVelocity.y)).toBeLessThan(0.25);
+  });
 });
