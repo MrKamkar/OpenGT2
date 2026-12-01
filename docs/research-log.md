@@ -712,3 +712,23 @@ Poniższa procedura porządkuje pracę badawczą nad nieznanymi plikami z `GT2.V
 - **Flags:** no clean binary flag (`unkFlags` bits `0..8` near-zero for both groups; `listIndex`/`unk5` only correlate), so the geometric E2 rule stays.
 - **Fix:** global (cross-segment, grid-indexed) base lookup plus the centroid rule; about `73k` triangles (`8.5%` of ground) are now excluded. A real-archive regression test checks that every removed triangle still has asphalt `0-15 cm` directly below it. ~15k partially overlapping triangles (centroid off the road) remain collidable.
 
+### M9.35 Continuous WASD Handling, Wheel-Spin Stability & Lateral Balance
+
+- **Root causes fixed:**
+  1. Explicit Euler `stepWheelSpin` oscillated on high-load/free-rolling wheels near road speed (`±0.16..0.28 SR` Nyquist chatter), starving lateral cornering grip on turn-in.
+  2. Inverted front/rear lateral stiffness (`front 1.85x > rear 1.58x` from M9.32) combined with discontinuous steering/yaw overrides (`steerMag > 0.05` slip override, hard `0 <-> 3.4` yaw-rate steps) and `betaFrontRad`-subtracting steering cap caused sudden `3.8°–23°` wheel angle jumps, positive-feedback yaw overshoot on high-speed lift-off, and ice-sliding feel.
+- **Changes (`src/physics/tyres.ts`, `src/physics/vehicleSim.ts`, `src/core/input/{config,InputManager}.ts`):**
+  - Added 8-substep `stepWheelSpinGrounded` (`TYRE_GROUNDED_SPIN_SUBSTEPS = 8`) executed post-`integrateRigidBody` (Step 4b) with equilibrium-crossing overshoot clamp only below `0.2 * peakForce * radius`, eliminating rolling/cornering Nyquist slip chatter while leaving launch wheelspin and ABS-Off brake lockup undamped. Preserved 8-arg `stepWheelSpin` API.
+  - Restored equal `1.0x` lateral peak grip scales on both axles (`TYRE_FRONT_LATERAL_PEAK_SCALE = 1.0`, `TYRE_REAR_LATERAL_PEAK_SCALE = 1.0`), tuned Pacejka shapes (`front: 1.42*B, C <= 1.38, E <= 0.08`; `rear: 1.46*B, C <= 1.26, E = -0.08`; `TYRE_HANDBRAKE_LATERAL_GRIP_SCALE = 0.14`) so cornering stiffness gives mild progressive understeer and higher high-slip rear plateau without inflating `mu`.
+  - Replaced discontinuous steering overrides with C1-continuous Ackermann + `1/v` slip-margin wheel cap (`alphaMarginRad = clamp(0.56 / v, 0.0155, 0.045)`), speed-sensitive turn-in rack rate (`3.6 -> 1.2 rad/s`, `4.2 rad/s` on return/counter-steer/handbrake), smooth CSA blend, continuous Step 4 yaw damping, and tuned keyboard ramps (`steeringRiseRate: 8.2`, `steeringReturnRate: 9.6`, `speedSensitivityMinScale: 0.28`, `1.6x` cross-zero opposite-lock multiplier).
+- **Verification:** `107/107` Vitest files (`515/515` tests), `carSpec.ts` untouched, M9.10 real `GT2.VOL` benchmarks preserved (`0–100`: Compact `+2.7%`, Sports `-0.9%`, HighPower `-2.5%`; top speed within `-3.2%..+0.8%`).
+
+### M9.36 Global Elevated & Curved Road-Marking Chevron Collision Fix
+
+- **Root cause (`local_assets/GT2.VOL`, 126/126 tracks):**
+  - Elevated painted road chevrons (e.g. `Catalog Track #4` `seg 98–99`, `listIndex = 4`, `surfaceCode = 0`, `unk5 = 30`) sit `20.39–23.90 cm` above asphalt (causing a `+15.8 cm` wheel spike / `12,160 N` bump-stop hit), while `796` markings on `Catalog Track #19` sit `15.0–22.9 cm` high, `265` curved markings across 126 tracks touch road vertices (`[-1 cm, +0.5 cm]`) while arching `+1.3–4.7 cm` at centroids, and banked turn markings hit `dot ~ 0.9498`.
+  - Archive-wide bitfield scan confirmed `unk5` bit 3 === `isQuad` (`702,834 / 702,834 = 100.000%`, **E3**), while `unk5 & 7` is a non-exclusive render/layer group (**E1**).
+- **Fix (`src/formats/track/collision.ts`):**
+  - Raised `DEFAULT_MAX_DECAL_HEIGHT_METERS` to `0.28`, lowered `DECAL_MIN_NORMAL_DOT` to `0.94`, added `DECAL_VERTEX_TOUCH_MIN_GAP_METERS = -0.01`, required strict centroid support `(0.5 cm, 28 cm]` paired with `>= 1` elevated vertex or `>= 2` touching/elevated vertices, and added a 4-pass unflagged-base retention check preventing chained decal removal from creating road holes.
+- **Verification (126/126 `.tro.gz` tracks):** Excluded `74,954` overlay triangles (`2,089` on `Catalog Track #4`) with **`0` unsupported triangles (zero road holes)**, preserved `2,562` raised platform triangles `> 28 cm` on `Catalog Track #24`, and verified `Catalog Track #4` `seg 98–99` headless drive drops `maxWheelDeltaY` from `0.1579 m` (`12,160 N`) to `0.0097 m` (`5,322 N` normal climb/corner load).
+

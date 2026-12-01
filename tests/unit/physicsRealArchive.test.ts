@@ -1517,13 +1517,18 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
     expect(lat1Less2 / cnt12).toBeGreaterThanOrEqual(0.9);
     expect(lat2Less3 / cnt23).toBeGreaterThanOrEqual(0.9);
   }, 60_000);
-  it('removes only thin stacked road-marking overlays from real track collision (decal filter)', async () => {
+  it('removes only supported road-marking overlays across all 126 tracks without holes and preserves >28 cm platforms (M9.36)', async () => {
     const trackIndex = new TrackAssetIndex(reader.getAllEntries());
+    const tracks = trackIndex.listTracks();
+    expect(tracks.length).toBe(126);
+
     let totalOff = 0;
     let totalRemoved = 0;
-    let checked = 0;
-    for (const track of trackIndex.listTracks().slice(0, 4)) {
-      const troEntry = track.troEntry;
+    let unsupported = 0;
+    let track24Above28cmKept = 0;
+
+    for (let trackIdx = 0; trackIdx < tracks.length; trackIdx += 1) {
+      const troEntry = tracks[trackIdx]!.troEntry;
       const tro = parseTro(
         await gunzip(await cachedSource.read(troEntry.address, troEntry.address + troEntry.size)),
       );
@@ -1535,24 +1540,100 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
       }
       totalOff += off.triangleCount;
       totalRemoved += off.triangleCount - on.triangleCount;
-      for (let ti = 0; ti < off.triangleCount && checked < 400; ti += 1) {
+
+      for (let ti = 0; ti < off.triangleCount; ti += 1) {
         const v = off.vertices.subarray(ti * 9, ti * 9 + 9);
-        if (keep.has(Array.from(v).join(','))) continue;
         const cx = (v[0]! + v[3]! + v[6]!) / 3;
         const cy = (v[1]! + v[4]! + v[7]!) / 3;
         const cz = (v[2]! + v[5]! + v[8]!) / 3;
-        // Every removed triangle must still have continuous asphalt 0.5-15 cm directly below it (centroid gap > 0 and <= 15 cm).
-        const hit = raycastCollisionMesh(on, { x: cx, y: cy + 0.01, z: cz }, { x: 0, y: -1, z: 0 }, 1, {
-          surfaceFilter: ['ground'],
-          doubleSided: true,
-        });
-        expect(hit).not.toBeNull();
-        expect(cy - hit!.point.y).toBeGreaterThan(0);
-        expect(cy - hit!.point.y).toBeLessThanOrEqual(0.151);
-        checked += 1;
+        if (!keep.has(Array.from(v).join(','))) {
+          const hit = raycastCollisionMesh(on, { x: cx, y: cy - 0.001, z: cz }, { x: 0, y: -1, z: 0 }, 0.35, {
+            surfaceFilter: ['ground'],
+            doubleSided: true,
+          });
+          if (hit === null || cy - hit.point.y <= 0.004 || cy - hit.point.y > 0.285) {
+            unsupported += 1;
+          }
+        } else if (trackIdx === 24) {
+          const hitBelow = raycastCollisionMesh(on, { x: cx, y: cy - 0.02, z: cz }, { x: 0, y: -1, z: 0 }, 1.0, {
+            surfaceFilter: ['ground'],
+            doubleSided: true,
+          });
+          if (hitBelow !== null && cy - hitBelow.point.y > 0.28 && cy - hitBelow.point.y <= 0.6) {
+            track24Above28cmKept += 1;
+          }
+        }
       }
     }
+
     expect(totalRemoved).toBeGreaterThan(0);
     expect(totalRemoved / totalOff).toBeLessThan(0.15);
-  });
+    expect(unsupported).toBe(0);
+    expect(track24Above28cmKept).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('tracks smooth wheel height with zero suspension bump spikes across Catalog Track #4 chevron zone (M9.36)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const sports = catalog
+      .listCars()
+      .find((c) => c.engine !== null && c.engine.ps >= 220 && c.engine.ps <= 300);
+    expect(sports).toBeDefined();
+    const spec = buildCarPhysicsSpec(sports!);
+
+    const troEntry = new TrackAssetIndex(allEntries).listTracks()[4]!.troEntry;
+    const tro = parseTro(
+      await gunzip(await cachedSource.read(troEntry.address, troEntry.address + troEntry.size)),
+    );
+
+    const runZoneDrive = (maxDecalHeightMeters?: number) => {
+      const mesh = buildCollisionMesh(
+        tro,
+        maxDecalHeightMeters !== undefined ? { maxDecalHeightMeters } : {},
+      );
+      const colIndex = new CollisionIndex(mesh);
+      const hit0 = colIndex.raycastWheelDown({ x: 492, y: 50, z: -61.5 }, { x: 0, y: -1, z: 0 }, 100);
+      expect(hit0).not.toBeNull();
+      const yaw = Math.atan2(-(448 - 492), -(-45.5 - -61.5));
+      const sim = new VehicleSimulation(spec, colIndex, {
+        initialPosition: { x: 492, y: hit0!.point.y + spec.comHeightMeters, z: -61.5 },
+        initialYawRad: yaw,
+      });
+      for (let s = 0; s < 20; s += 1) {
+        sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      const prevWheelYs = sim.getSnapshot().wheels.map((w) => w.wheelCenterWorld.y);
+      let maxDeltaY = 0;
+      let maxNormalForce = 0;
+      for (let s = 0; s < 600; s += 1) {
+        sim.stepFixed({ throttle: 0.5, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        const snap = sim.getSnapshot();
+        for (let wi = 0; wi < 4; wi += 1) {
+          const w = snap.wheels[wi]!;
+          maxDeltaY = Math.max(maxDeltaY, Math.abs(w.wheelCenterWorld.y - prevWheelYs[wi]!));
+          prevWheelYs[wi] = w.wheelCenterWorld.y;
+          maxNormalForce = Math.max(maxNormalForce, w.normalForce);
+        }
+        if (Math.hypot(448 - snap.pose.position.x, -45.5 - snap.pose.position.z) < 3) {
+          break;
+        }
+      }
+      return { maxDeltaY, maxNormalForce };
+    };
+
+    const unfiltered = runZoneDrive(0);
+    const filtered = runZoneDrive();
+    expect(unfiltered.maxDeltaY).toBeGreaterThan(0.12);
+    expect(unfiltered.maxNormalForce).toBeGreaterThan(10000);
+    expect(filtered.maxDeltaY).toBeLessThan(0.025);
+    expect(filtered.maxNormalForce).toBeLessThan(6000);
+  }, 60_000);
 });

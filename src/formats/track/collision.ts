@@ -225,12 +225,14 @@ function orientHorizontalNormalInward(
   return [nx, nz];
 }
 
-/** Default max height (m) of a flat road-marking overlay above the asphalt it sits on. */
-export const DEFAULT_MAX_DECAL_HEIGHT_METERS = 0.15;
+/** Default max height (m) of a flat/arched road-marking overlay above the asphalt it sits on. */
+export const DEFAULT_MAX_DECAL_HEIGHT_METERS = 0.28;
 /** Minimum height (m) above the base so exactly coplanar seams are never treated as decals. */
 const DECAL_MIN_HEIGHT_METERS = 0.005;
-/** Minimum normal alignment between a decal and its base triangle. */
-const DECAL_MIN_NORMAL_DOT = 0.98;
+/** Lower vertical gap tolerance (m) for decal vertices that touch a curved/segmented road base. */
+const DECAL_VERTEX_TOUCH_MIN_GAP_METERS = -0.01;
+/** Minimum normal alignment between a decal and its base triangle (covers banked curves). */
+const DECAL_MIN_NORMAL_DOT = 0.94;
 const DECAL_XZ_EPSILON = 1e-4;
 const TRO_SURFACE_CODE_ASPHALT = 0;
 
@@ -322,11 +324,20 @@ function markStackedDecalTriangles(
     }
   }
 
-  const isSupported = (cand: CandidateTriangle, selfIndex: number, px: number, py: number, pz: number): boolean => {
+  const supportKind = (
+    cand: CandidateTriangle,
+    selfIndex: number,
+    px: number,
+    py: number,
+    pz: number,
+    requireUnflaggedBase: boolean,
+  ): 0 | 1 | 2 => {
     const cell = grid.get(decalCellKey(cellOf(px), cellOf(pz)));
-    if (cell === undefined) return false;
+    if (cell === undefined) return 0;
+    let best: 0 | 1 | 2 = 0;
     for (const bi of cell) {
       if (bi === selfIndex) continue;
+      if (requireUnflaggedBase && flags[bi] === 1) continue;
       const base = tris[bi];
       if (base === undefined) continue;
       if (cand.nx * base.nx + cand.ny * base.ny + cand.nz * base.nz < DECAL_MIN_NORMAL_DOT) {
@@ -336,35 +347,63 @@ function markStackedDecalTriangles(
       if (h === null) continue;
       const gap = py - h;
       if (gap > DECAL_MIN_HEIGHT_METERS && gap <= maxDecalHeight) {
-        return true;
+        return 2;
+      }
+      if (gap >= DECAL_VERTEX_TOUCH_MIN_GAP_METERS && gap <= DECAL_MIN_HEIGHT_METERS) {
+        best = 1;
       }
     }
-    return false;
+    return best;
   };
 
   for (const ci of bases) {
     const cand = tris[ci];
     if (cand === undefined) continue;
     const v = cand.verts;
-    let supportedCount = 0;
+    let elevatedVerts = 0;
+    let touchingOrElevatedVerts = 0;
     for (let k = 0; k < 3; k += 1) {
-      if (isSupported(cand, ci, v[k * 3] ?? 0, v[k * 3 + 1] ?? 0, v[k * 3 + 2] ?? 0)) {
-        supportedCount += 1;
-      }
+      const kind = supportKind(cand, ci, v[k * 3] ?? 0, v[k * 3 + 1] ?? 0, v[k * 3 + 2] ?? 0, false);
+      if (kind === 2) elevatedVerts += 1;
+      if (kind >= 1) touchingOrElevatedVerts += 1;
     }
-    if (supportedCount === 0) continue;
+    if (elevatedVerts === 0 && touchingOrElevatedVerts < 2) continue;
     if (
-      supportedCount === 3 ||
-      isSupported(
+      supportKind(
         cand,
         ci,
         (v[0] + v[3] + v[6]) / 3,
         (v[1] + v[4] + v[7]) / 3,
         (v[2] + v[5] + v[8]) / 3,
-      )
+        false,
+      ) === 2
     ) {
       flags[ci] = 1;
     }
+  }
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    let changed = false;
+    for (const ci of bases) {
+      if (flags[ci] !== 1) continue;
+      const cand = tris[ci];
+      if (cand === undefined) continue;
+      const v = cand.verts;
+      if (
+        supportKind(
+          cand,
+          ci,
+          (v[0] + v[3] + v[6]) / 3,
+          (v[1] + v[4] + v[7]) / 3,
+          (v[2] + v[5] + v[8]) / 3,
+          true,
+        ) !== 2
+      ) {
+        flags[ci] = 0;
+        changed = true;
+      }
+    }
+    if (!changed) break;
   }
   return flags;
 }
@@ -414,67 +453,67 @@ export function buildCollisionMesh(
       prepared.push(null);
       continue;
     }
-      const engVerts = transformSubMeshVertices(sm, invScale);
-      const reverseWinding = useSub0;
-      const segTris: CandidateTriangle[] = [];
+    const engVerts = transformSubMeshVertices(sm, invScale);
+    const reverseWinding = useSub0;
+    const segTris: CandidateTriangle[] = [];
 
-      for (const poly of sm.polygons) {
-        const triSets = poly.isQuad
-          ? reverseWinding
-            ? QUAD_CW_TO_CCW
-            : QUAD_CCW
-          : [reverseWinding ? TRI_CW_TO_CCW : TRI_CCW];
+    for (const poly of sm.polygons) {
+      const triSets = poly.isQuad
+        ? reverseWinding
+          ? QUAD_CW_TO_CCW
+          : QUAD_CCW
+        : [reverseWinding ? TRI_CW_TO_CCW : TRI_CCW];
 
-        for (const tri of triSets) {
-          const vIdx0 = poly.vertices[tri[0]] ?? 0;
-          const vIdx1 = poly.vertices[tri[1]] ?? 0;
-          const vIdx2 = poly.vertices[tri[2]] ?? 0;
-          const i0 = vIdx0 * 3;
-          const i1 = vIdx1 * 3;
-          const i2 = vIdx2 * 3;
+      for (const tri of triSets) {
+        const vIdx0 = poly.vertices[tri[0]] ?? 0;
+        const vIdx1 = poly.vertices[tri[1]] ?? 0;
+        const vIdx2 = poly.vertices[tri[2]] ?? 0;
+        const i0 = vIdx0 * 3;
+        const i1 = vIdx1 * 3;
+        const i2 = vIdx2 * 3;
 
-          const x0 = engVerts[i0] ?? 0;
-          const y0 = engVerts[i0 + 1] ?? 0;
-          const z0 = engVerts[i0 + 2] ?? 0;
-          const x1 = engVerts[i1] ?? 0;
-          const y1 = engVerts[i1 + 1] ?? 0;
-          const z1 = engVerts[i1 + 2] ?? 0;
-          const x2 = engVerts[i2] ?? 0;
-          const y2 = engVerts[i2 + 1] ?? 0;
-          const z2 = engVerts[i2 + 2] ?? 0;
+        const x0 = engVerts[i0] ?? 0;
+        const y0 = engVerts[i0 + 1] ?? 0;
+        const z0 = engVerts[i0 + 2] ?? 0;
+        const x1 = engVerts[i1] ?? 0;
+        const y1 = engVerts[i1 + 1] ?? 0;
+        const z1 = engVerts[i1 + 2] ?? 0;
+        const x2 = engVerts[i2] ?? 0;
+        const y2 = engVerts[i2 + 1] ?? 0;
+        const z2 = engVerts[i2 + 2] ?? 0;
 
-          const ex1 = x1 - x0;
-          const ey1 = y1 - y0;
-          const ez1 = z1 - z0;
-          const ex2 = x2 - x0;
-          const ey2 = y2 - y0;
-          const ez2 = z2 - z0;
+        const ex1 = x1 - x0;
+        const ey1 = y1 - y0;
+        const ez1 = z1 - z0;
+        const ex2 = x2 - x0;
+        const ey2 = y2 - y0;
+        const ez2 = z2 - z0;
 
-          const cx = ey1 * ez2 - ez1 * ey2;
-          const cy = ez1 * ex2 - ex1 * ez2;
-          const cz = ex1 * ey2 - ey1 * ex2;
-          const len = Math.hypot(cx, cy, cz);
-          if (!Number.isFinite(len) || len <= areaEps) {
-            continue;
-          }
-
-          const invLen = 1 / len;
-          const nx = cx * invLen;
-          const ny = cy * invLen;
-          const nz = cz * invLen;
-          const surfaceType = classifySurfaceNormalY(ny, options);
-
-          segTris.push({
-            verts: [x0, y0, z0, x1, y1, z1, x2, y2, z2],
-            ny,
-            surfaceType,
-            surfaceCode: poly.surfaceCode,
-            vIdx: [vIdx0, vIdx1, vIdx2],
-            nx,
-            nz,
-          });
+        const cx = ey1 * ez2 - ez1 * ey2;
+        const cy = ez1 * ex2 - ex1 * ez2;
+        const cz = ex1 * ey2 - ey1 * ex2;
+        const len = Math.hypot(cx, cy, cz);
+        if (!Number.isFinite(len) || len <= areaEps) {
+          continue;
         }
+
+        const invLen = 1 / len;
+        const nx = cx * invLen;
+        const ny = cy * invLen;
+        const nz = cz * invLen;
+        const surfaceType = classifySurfaceNormalY(ny, options);
+
+        segTris.push({
+          verts: [x0, y0, z0, x1, y1, z1, x2, y2, z2],
+          ny,
+          surfaceType,
+          surfaceCode: poly.surfaceCode,
+          vIdx: [vIdx0, vIdx1, vIdx2],
+          nx,
+          nz,
+        });
       }
+    }
     prepared.push({ engVerts, tris: segTris });
     for (const t of segTris) {
       allTris.push(t);

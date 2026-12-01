@@ -224,8 +224,8 @@ describe('track CollisionMesh builder & raycaster (M8.5)', () => {
     const rayDown = (mesh: ReturnType<typeof buildOverlayMesh>) =>
       raycastCollisionMesh(mesh, { x: 3, y: 5, z: -3 }, { x: 0, y: -1, z: 0 }, 20);
 
-    it('excludes thin asphalt overlays 3-6 cm and 9 cm above the base so wheels track the asphalt', () => {
-      for (const zRaw of [2, 3, 4, 6]) {
+    it('excludes thin asphalt overlays and 22 cm chevrons so wheels track the asphalt', () => {
+      for (const zRaw of [2, 3, 4, 6, 14]) {
         const mesh = buildOverlayMesh(zRaw, TRO_SURFACE_ASPHALT);
         expect(mesh.triangleCount).toBe(2);
         const hit = rayDown(mesh);
@@ -234,10 +234,10 @@ describe('track CollisionMesh builder & raycaster (M8.5)', () => {
       }
     });
 
-    it('keeps real steps (> 15 cm), kerbs and overpasses (> 1 m) as collidable triangles', () => {
-      const step = buildOverlayMesh(16, TRO_SURFACE_ASPHALT); // 25 cm
+    it('keeps real steps (> 28 cm), kerbs and overpasses (> 1 m) as collidable triangles', () => {
+      const step = buildOverlayMesh(24, TRO_SURFACE_ASPHALT); // 37.5 cm
       expect(step.triangleCount).toBe(4);
-      expect(rayDown(step)!.point.y).toBeCloseTo(0.25, 6);
+      expect(rayDown(step)!.point.y).toBeCloseTo(24 / 64, 6);
 
       const kerb = buildOverlayMesh(4, TRO_SURFACE_KERB);
       expect(kerb.triangleCount).toBe(4);
@@ -326,6 +326,71 @@ describe('track CollisionMesh builder & raycaster (M8.5)', () => {
       );
       // The triangle whose centroid lies on the road is dropped; the one mostly beyond the edge stays.
       expect(overhang.triangleCount).toBe(3);
+
+      // Curved-road decal spanning two sloped base segments: all 3 vertices touch z=0 (elevatedVerts=0), centroid arches +3.1 cm above road valley
+      const curvedTouch = buildCollisionMesh(
+        parseTro(
+          buildSyntheticTro({
+            uvEntries: [],
+            segments: [
+              {
+                centerRaw: [0, 0, 0],
+                subMesh0: {
+                  localVertices: [
+                    [0, 0, 0],
+                    [0, 320, -3],
+                    [640, 320, -3],
+                    [640, 0, 0],
+                    [0, 640, 0],
+                    [640, 640, 0],
+                    [160, 0, 0],
+                    [320, 640, 0],
+                    [480, 0, 0],
+                  ],
+                  polygons: [
+                    { listIndex: 2, vertices: [0, 1, 2, 3], colors: [{ r: 90, g: 90, b: 90 }], surfaceCode: TRO_SURFACE_ASPHALT },
+                    { listIndex: 2, vertices: [1, 4, 5, 2], colors: [{ r: 90, g: 90, b: 90 }], surfaceCode: TRO_SURFACE_ASPHALT },
+                    { listIndex: 1, vertices: [6, 7, 8], colors: [{ r: 250, g: 220, b: 0 }], surfaceCode: TRO_SURFACE_ASPHALT },
+                  ],
+                },
+                subMesh1: { localVertices: [], polygons: [] },
+              },
+            ],
+          }),
+        ),
+      );
+      expect(curvedTouch.triangleCount).toBe(4);
+
+      // Banked chevron triangle with dot ~ 0.95 (3.1 cm to 26.6 cm over 46 raw units: cos(atan(15/46)) = 0.951)
+      const bankedMarking = buildCollisionMesh(
+        parseTro(
+          buildSyntheticTro({
+            uvEntries: [],
+            segments: [
+              {
+                centerRaw: [0, 0, 0],
+                subMesh0: {
+                  localVertices: [
+                    [0, 0, 0],
+                    [0, 640, 0],
+                    [640, 640, 0],
+                    [640, 0, 0],
+                    [160, 160, 2],
+                    [160, 224, 2],
+                    [206, 200, 17],
+                  ],
+                  polygons: [
+                    { listIndex: 2, vertices: [0, 1, 2, 3], colors: [{ r: 90, g: 90, b: 90 }], surfaceCode: TRO_SURFACE_ASPHALT },
+                    { listIndex: 1, vertices: [4, 5, 6], colors: [{ r: 250, g: 220, b: 0 }], surfaceCode: TRO_SURFACE_ASPHALT },
+                  ],
+                },
+                subMesh1: { localVertices: [], polygons: [] },
+              },
+            ],
+          }),
+        ),
+      );
+      expect(bankedMarking.triangleCount).toBe(2);
     });
   });
 });
