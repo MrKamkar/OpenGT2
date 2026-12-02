@@ -1,4 +1,21 @@
 export {
+  ENGINE_AUDIO_DEFAULT_OUTPUT_GAIN,
+  ENGINE_AUDIO_SMOOTH_TAU_SECONDS,
+  EngineAudio,
+  computeEngineThrottleBalance,
+  serializeDecodedEngnBank,
+  setAudioParamSmooth,
+  type AudioNodeLike,
+  type AudioParamLike,
+  type EngineAudioContextLike,
+  type EngineAudioOptions,
+  type EngineAudioSnapshot,
+  type EngineAudioUpdateParams,
+  type EngineThrottleBalance,
+  type GainNodeLike,
+  type PlaybackAudioBufferSourceLike,
+} from './engineAudio';
+export {
   AudioLoopError,
   applyLoopPoints,
   buildAudioLoopSpec,

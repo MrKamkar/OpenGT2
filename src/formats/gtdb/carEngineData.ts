@@ -28,7 +28,11 @@ export interface CarEngineData {
   readonly engineTypeName2Index: number;
   /** @evidence E0 — `0x08` `uint16` LE: `unk3` in `structs.h`. */
   readonly unk_0x08: number;
-  /** @evidence E0 — `0x0A` `uint16` LE: `unk4` in `structs.h`. */
+  /**
+   * @evidence E3 (M11.4) — `0x0A` `uint16` LE: numeric engine sound bank ID (`engine/<5-digit>.es`,
+   * verified 4,678/4,678 across all 13 DBs and 621/621 exact aspiration match with `CarData.turboPart`;
+   * named `unk4` in `GT2DataExploder/structs.h`, preserved as `unk_0x0a` for backward compatibility).
+   */
   readonly unk_0x0a: number;
   /** @evidence E2 — `0x0C..0x2B` `uint16[16]` LE: `bandAcceleration` torque/power curve values (`0xFFFF` = unused). */
   readonly bandAcceleration: readonly number[];
