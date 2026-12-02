@@ -830,9 +830,11 @@ export class CollisionIndex {
     const doubleSided = options.doubleSided ?? false;
     const gen = this.nextGeneration();
 
-    const { vertices, normals, surfaceTypes, segmentIndices } = this.mesh;
+    const { vertices, normals, smoothVertexNormals, surfaceTypes, segmentIndices } = this.mesh;
     let bestDist = maxDistance;
     let bestTri = -1;
+    let bestU = 0;
+    let bestV = 0;
     let tested = 0;
 
     const testCell = (col: number, row: number): void => {
@@ -900,6 +902,8 @@ export class CollisionIndex {
         if (t >= 0 && t < bestDist) {
           bestDist = t;
           bestTri = ti;
+          bestU = u;
+          bestV = v;
         }
       }
     };
@@ -986,6 +990,48 @@ export class CollisionIndex {
       surfaceType = mapRawSurfaceToPhysicsSurface(rawSurface);
     }
 
+    let nx = normals[nBase] ?? 0;
+    let ny = normals[nBase + 1] ?? 1;
+    let nz = normals[nBase + 2] ?? 0;
+    if (
+      rawSurface === 'ground' &&
+      surfaceType === 'asphalt' &&
+      smoothVertexNormals !== undefined
+    ) {
+      const vb = bestTri * 9;
+      const n0x = smoothVertexNormals[vb] ?? nx;
+      const n0y = smoothVertexNormals[vb + 1] ?? ny;
+      const n0z = smoothVertexNormals[vb + 2] ?? nz;
+      const n1x = smoothVertexNormals[vb + 3] ?? nx;
+      const n1y = smoothVertexNormals[vb + 4] ?? ny;
+      const n1z = smoothVertexNormals[vb + 5] ?? nz;
+      const n2x = smoothVertexNormals[vb + 6] ?? nx;
+      const n2y = smoothVertexNormals[vb + 7] ?? ny;
+      const n2z = smoothVertexNormals[vb + 8] ?? nz;
+      if (
+        n0x !== nx ||
+        n0y !== ny ||
+        n0z !== nz ||
+        n1x !== nx ||
+        n1y !== ny ||
+        n1z !== nz ||
+        n2x !== nx ||
+        n2y !== ny ||
+        n2z !== nz
+      ) {
+        const w = Math.max(0, 1 - bestU - bestV);
+        const ix = w * n0x + bestU * n1x + bestV * n2x;
+        const iy = w * n0y + bestU * n1y + bestV * n2y;
+        const iz = w * n0z + bestU * n1z + bestV * n2z;
+        const iLen = Math.hypot(ix, iy, iz);
+        if (iLen > 1e-6) {
+          nx = ix / iLen;
+          ny = iy / iLen;
+          nz = iz / iLen;
+        }
+      }
+    }
+
     return {
       distance: bestDist,
       point: {
@@ -993,11 +1039,7 @@ export class CollisionIndex {
         y: origin.y + dy * bestDist,
         z: origin.z + dz * bestDist,
       },
-      normal: {
-        x: normals[nBase] ?? 0,
-        y: normals[nBase + 1] ?? 1,
-        z: normals[nBase + 2] ?? 0,
-      },
+      normal: { x: nx, y: ny, z: nz },
       surfaceType,
       rawSurfaceType: rawSurface,
       segmentIndex: segmentIndices[bestTri] ?? 0,

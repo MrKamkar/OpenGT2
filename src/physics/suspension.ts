@@ -55,6 +55,21 @@ export const KERB_BUMP_STOP_SPRING_SCALE = 0.35;
 /** Upper clamp on kerb wheel normal force as a multiple of static corner weight. */
 export const KERB_MAX_FORCE_WEIGHT_MULTIPLIER = 2.6;
 
+/** Time constant (s) for predictive tangent-plane tyre-sidewall filtering across asphalt polygon seams. */
+export const ASPHALT_ROAD_ENVELOPE_TAU_S = 0.055;
+
+/** Road height error (m) above which tyre-sidewall filtering accelerates to track genuine bumps/crests. */
+export const ASPHALT_ROAD_BUMP_THRESHOLD_METERS = 0.045;
+
+/** Sudden vertical step height (m) above which tyre envelope yields immediately to sharp step impacts. */
+export const ASPHALT_ROAD_STEP_BYPASS_METERS = 0.08;
+
+/** Time-constant scale applied to `ASPHALT_ROAD_ENVELOPE_TAU_S` on genuine bumps exceeding threshold. */
+export const ASPHALT_ROAD_BUMP_TAU_SCALE = 0.3;
+
+/** Maximum single-step horizontal travel (m) before resetting the asphalt tyre road envelope. */
+export const ASPHALT_ROAD_MAX_STEP_HORIZ_METERS = 1.5;
+
 export interface WheelSuspensionState {
   readonly grounded: boolean;
   readonly compression: number;
@@ -67,6 +82,9 @@ export interface WheelSuspensionState {
   readonly contactPoint: PhysicsVec3;
   readonly contactNormal: PhysicsVec3;
   readonly smoothedNormal?: PhysicsVec3;
+  readonly smoothedRoadY?: number;
+  readonly prevAsphaltX?: number;
+  readonly prevAsphaltZ?: number;
   readonly surfaceType: PhysicsSurfaceType;
   readonly rayDistance: number;
   readonly wheelCenterWorld: PhysicsVec3;
@@ -161,6 +179,9 @@ interface RawWheelSuspensionEval {
   readonly contactPoint: PhysicsVec3;
   readonly contactNormal: PhysicsVec3;
   readonly smoothedNormal: PhysicsVec3;
+  readonly smoothedRoadY?: number;
+  readonly prevAsphaltX?: number;
+  readonly prevAsphaltZ?: number;
   readonly surfaceType: PhysicsSurfaceType;
   readonly rayDistance: number;
   readonly wheelCenterWorld: PhysicsVec3;
@@ -202,7 +223,49 @@ function evaluateWheelSuspension(
     };
   }
 
-  const rawCompression = maxRayDist - hit.distance;
+  let effectiveDistance = hit.distance;
+  let effectiveContactPoint = hit.point;
+  let smoothedRoadY: number | undefined;
+  let prevAsphaltX: number | undefined;
+  let prevAsphaltZ: number | undefined;
+
+  if (hit.surfaceType === 'asphalt') {
+    let effY = hit.point.y;
+    if (
+      prev.grounded &&
+      prev.surfaceType === 'asphalt' &&
+      dt > 0 &&
+      prev.smoothedRoadY !== undefined &&
+      prev.prevAsphaltX !== undefined &&
+      prev.prevAsphaltZ !== undefined
+    ) {
+      const dx = hit.point.x - prev.prevAsphaltX;
+      const dz = hit.point.z - prev.prevAsphaltZ;
+      if (Math.hypot(dx, dz) < ASPHALT_ROAD_MAX_STEP_HORIZ_METERS && hit.normal.y > 0.7) {
+        const predY = prev.smoothedRoadY - (hit.normal.x * dx + hit.normal.z * dz) / hit.normal.y;
+        const err = hit.point.y - predY;
+        const absErr = Math.abs(err);
+        if (absErr <= ASPHALT_ROAD_STEP_BYPASS_METERS) {
+          const tau =
+            absErr > ASPHALT_ROAD_BUMP_THRESHOLD_METERS
+              ? ASPHALT_ROAD_ENVELOPE_TAU_S * ASPHALT_ROAD_BUMP_TAU_SCALE
+              : ASPHALT_ROAD_ENVELOPE_TAU_S;
+          const alpha = 1 - Math.exp(-dt / tau);
+          effY = predY + alpha * err;
+        }
+      }
+    }
+    const dyShift = effY - hit.point.y;
+    if (downDir.y < -0.5) {
+      effectiveDistance = hit.distance + dyShift / downDir.y;
+    }
+    effectiveContactPoint = { x: hit.point.x, y: effY, z: hit.point.z };
+    smoothedRoadY = effY;
+    prevAsphaltX = hit.point.x;
+    prevAsphaltZ = hit.point.z;
+  }
+
+  const rawCompression = maxRayDist - effectiveDistance;
   const isKerb = hit.surfaceType === 'kerb';
   const effectiveRawCompression =
     isKerb && prev.grounded && dt > 0
@@ -232,7 +295,7 @@ function evaluateWheelSuspension(
   }
 
   // Keep rigid-body mount velocity unlagged while filtering only discrete ray-step derivative spikes.
-  const mountVel = getWorldPointVelocity(body, hit.point);
+  const mountVel = getWorldPointVelocity(body, effectiveContactPoint);
   const mountCompVel = -vec3Dot(mountVel, effectiveNormal);
 
   let smoothedDeriv = 0;
@@ -302,11 +365,14 @@ function evaluateWheelSuspension(
     springForce,
     damperForce,
     bumpStopForce,
-    contactPoint: hit.point,
+    contactPoint: effectiveContactPoint,
     contactNormal: effectiveNormal,
     smoothedNormal: effectiveNormal,
+    ...(smoothedRoadY !== undefined ? { smoothedRoadY } : {}),
+    ...(prevAsphaltX !== undefined ? { prevAsphaltX } : {}),
+    ...(prevAsphaltZ !== undefined ? { prevAsphaltZ } : {}),
     surfaceType: hit.surfaceType,
-    rayDistance: hit.distance,
+    rayDistance: effectiveDistance,
     wheelCenterWorld,
     mountWorld,
   };
@@ -320,21 +386,21 @@ export function computeAxleAntiRollScales(spec: CarPhysicsSpec): {
   let rearBias: number;
   switch (spec.drivetrain.driveLayout) {
     case 'FF':
-      frontBias = 1.22;
-      rearBias = 0.78;
-      break;
-    case '4WD':
       frontBias = 1.14;
       rearBias = 0.86;
       break;
+    case '4WD':
+      frontBias = 1.08;
+      rearBias = 0.92;
+      break;
     case 'MR':
-      frontBias = 1.03;
-      rearBias = 0.97;
+      frontBias = 1.02;
+      rearBias = 0.98;
       break;
     case 'FR':
     default:
-      frontBias = 1.08;
-      rearBias = 0.92;
+      frontBias = 1.04;
+      rearBias = 0.96;
       break;
   }
 
@@ -490,6 +556,9 @@ export function solveSuspension(
       contactPoint: raw.contactPoint,
       contactNormal: raw.contactNormal,
       smoothedNormal: raw.smoothedNormal,
+      ...(raw.smoothedRoadY !== undefined ? { smoothedRoadY: raw.smoothedRoadY } : {}),
+      ...(raw.prevAsphaltX !== undefined ? { prevAsphaltX: raw.prevAsphaltX } : {}),
+      ...(raw.prevAsphaltZ !== undefined ? { prevAsphaltZ: raw.prevAsphaltZ } : {}),
       surfaceType: raw.surfaceType,
       rayDistance: raw.rayDistance,
       wheelCenterWorld: raw.wheelCenterWorld,

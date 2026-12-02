@@ -86,6 +86,9 @@ export const CHASSIS_UNDERBODY_REST_CLEARANCE_METERS = 0.072;
 /** Minimum clearance (m) enforced between chassis underbody sample points and road ground triangles. */
 export const CHASSIS_UNDERBODY_MIN_CLEARANCE_METERS = 0.005;
 
+/** Shallow penetration depth (m) below which grounded asphalt dip grazes smoothly ramp velocity projection. */
+const UNDERBODY_ASPHALT_GRAZE_DEPTH_METERS = 0.025;
+
 /** Vertical void-fall threshold (m) before emergency on-track pose recovery triggers. */
 export const VOID_FALL_RESET_DEPTH_METERS = 5.0;
 
@@ -433,9 +436,9 @@ export class VehicleSimulation {
         1.8,
         Math.abs((this.spec.wheels[2]?.localPosition.z ?? 1.3) - (this.spec.wheels[0]?.localPosition.z ?? -1.3)),
       );
-      const latAccelTarget = this.spec.tyres.front.peakMuAsphalt * GRAVITY_MPS2 * 1.18;
+      const latAccelTarget = this.spec.tyres.front.peakMuAsphalt * GRAVITY_MPS2 * 1.24;
       const speedClamped = Math.max(forwardSpeedMps, 6.0);
-      const alphaMarginRad = clamp(0.55 / speedClamped, 0.022, 0.044);
+      const alphaMarginRad = clamp(0.76 / speedClamped, 0.029, 0.052);
       const maxWheelSteerRad = Math.min(
         this.spec.maxSteerAngleRad,
         (wheelbaseMeters * latAccelTarget) / (speedClamped * speedClamped) + alphaMarginRad,
@@ -467,7 +470,7 @@ export class VehicleSimulation {
       Math.abs(shapedSteerAngleRad) < Math.abs(this.currentSteerAngleRad) ||
       shapedSteerAngleRad * this.currentSteerAngleRad < 0 ||
       handbrake > 0.1;
-    const turnInRackRate = 3.6 - 2.4 * smoothstep(14.0, 42.0, forwardSpeedMps);
+    const turnInRackRate = 3.9 - 2.2 * smoothstep(14.0, 42.0, forwardSpeedMps);
     const maxRackStep =
       (isReturningOrCountering ? MAX_STEER_RACK_RATE_RAD_S : turnInRackRate) * dt;
     const steerAngleRad = clamp(
@@ -909,8 +912,14 @@ export class VehicleSimulation {
       // Project out only velocity directed INTO the selected normal and cap upward vy injection.
       const vIntoGround = vec3Dot(this.body.linearVelocity, projNormal);
       if (vIntoGround < 0) {
+        const velProjScale =
+          groundedCount >= 3 &&
+          deepestUnderbodySurface === 'asphalt' &&
+          maxUnderbodyPen < UNDERBODY_ASPHALT_GRAZE_DEPTH_METERS
+            ? smoothstep(0, UNDERBODY_ASPHALT_GRAZE_DEPTH_METERS, maxUnderbodyPen)
+            : 1.0;
         const preVy = this.body.linearVelocity.y;
-        const delta = vec3Scale(projNormal, -vIntoGround);
+        const delta = vec3Scale(projNormal, -vIntoGround * velProjScale);
         const maxAddedVy = Math.max(0, -preVy + 0.4);
         const appliedVy = Math.min(delta.y, maxAddedVy);
         this.body.linearVelocity = {

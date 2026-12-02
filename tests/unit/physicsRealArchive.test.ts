@@ -1616,7 +1616,7 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
       const prevWheelYs = sim.getSnapshot().wheels.map((w) => w.wheelCenterWorld.y);
       let maxDeltaY = 0;
       let maxNormalForce = 0;
-      for (let s = 0; s < 600; s += 1) {
+      for (let s = 0; s < 900; s += 1) {
         sim.stepFixed({ throttle: 0.5, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
         const snap = sim.getSnapshot();
         for (let wi = 0; wi < 4; wi += 1) {
@@ -2034,5 +2034,260 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
         expect(maxKerbVy).toBeLessThan(0.5);
       }
     }
+  }, 60_000);
+
+  it('achieves crisp non-drifting cornering across FF/4WD/FR and smooth asphalt polygon traversal on GT2.VOL tracks (M9.40)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const assetIndex = buildCarAssetIndex(allEntries);
+    const sports = catalog
+      .listCars()
+      .find(
+        (c) =>
+          c.carData.specialCar === 0 &&
+          c.engine !== null &&
+          c.dimensions !== null &&
+          c.engine.ps >= 240 &&
+          c.engine.ps <= 280 &&
+          c.dimensions.height < 1450 &&
+          assetIndex.resolve(c.carId).dayModel !== null,
+      );
+    expect(sports).toBeDefined();
+    const sportsAssets = assetIndex.resolve(sports!.carId);
+    const sportsModel = buildCarModel(
+      parseCdo(
+        await gunzip(
+          await cachedSource.read(
+            sportsAssets.dayModel!.address,
+            sportsAssets.dayModel!.address + sportsAssets.dayModel!.size,
+          ),
+        ),
+      ),
+    );
+
+    // 1. Crisp 100 & 140 km/h cornering across FF/4WD/FR without drifting or heavy plowing
+    const flat = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+    for (const layout of ['FF', '4WD', 'FR'] as const) {
+      const spec = buildCarPhysicsSpec(sports!, { carModel: sportsModel, driveLayout: layout });
+      for (const coast of [false, true]) {
+        for (const targetKph of [100, 140]) {
+          const input = new InputManager({ initialContext: 'race' });
+          const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+          const sim = new VehicleSimulation(spec, flat, {
+            initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+          });
+          input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+          for (let i = 0; i < 3600 && sim.getSnapshot().speedKph < targetKph; i += 1) {
+            sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+          }
+          if (coast) {
+            input.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+          }
+          input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+          let prevVelAng = Math.atan2(
+            -sim.getSnapshot().linearVelocity.x,
+            -sim.getSnapshot().linearVelocity.z,
+          );
+          let pathTurn1sDeg = 0;
+          let sumPathG = 0;
+          let sumSlipDiff = 0;
+          let maxBetaDeg = 0;
+          let steadyCount = 0;
+          for (let s = 0; s < 180; s += 1) {
+            sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+            const snap = sim.getSnapshot();
+            const velAng = Math.atan2(-snap.linearVelocity.x, -snap.linearVelocity.z);
+            let dVA = velAng - prevVelAng;
+            if (dVA > Math.PI) dVA -= Math.PI * 2;
+            if (dVA < -Math.PI) dVA += Math.PI * 2;
+            prevVelAng = velAng;
+            if (s < 120) pathTurn1sDeg += dVA * radToDeg;
+
+            const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+            const betaDeg = Math.abs(
+              Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+                radToDeg,
+            );
+            maxBetaDeg = Math.max(maxBetaDeg, betaDeg);
+
+            if (s >= 60) {
+              const pathG =
+                (Math.hypot(snap.linearVelocity.x, snap.linearVelocity.z) *
+                  Math.abs(dVA / FIXED_DT)) /
+                GRAVITY_MPS2;
+              const af =
+                0.5 *
+                (Math.abs(snap.wheels[0].slipAngleRad) + Math.abs(snap.wheels[1].slipAngleRad)) *
+                radToDeg;
+              const ar =
+                0.5 *
+                (Math.abs(snap.wheels[2].slipAngleRad) + Math.abs(snap.wheels[3].slipAngleRad)) *
+                radToDeg;
+              sumPathG += pathG;
+              sumSlipDiff += af - ar;
+              steadyCount += 1;
+            }
+          }
+
+          const avgPathG = sumPathG / Math.max(1, steadyCount);
+          expect(avgPathG).toBeGreaterThanOrEqual(coast ? 0.96 : layout === '4WD' ? 0.83 : 0.9);
+          expect(pathTurn1sDeg).toBeGreaterThanOrEqual(
+            targetKph === 100
+              ? layout === '4WD' && !coast
+                ? 14.0
+                : 15.5
+              : layout === '4WD' && !coast
+                ? 11.0
+                : 11.4,
+          );
+          expect(sumSlipDiff / Math.max(1, steadyCount)).toBeGreaterThan(0.8);
+          expect(maxBetaDeg).toBeLessThan(8.0);
+        }
+      }
+    }
+
+    // 2. Smooth asphalt polygon-seam traversal on Catalog Track #0 and Track #4
+    const trackEntries = new TrackAssetIndex(allEntries).listTracks();
+    const specFR = buildCarPhysicsSpec(sports!, { carModel: sportsModel, driveLayout: 'FR' });
+
+    const measureSmoothTrackAsphalt = async (
+      trackIdx: number,
+      segStart: number,
+      kph: number,
+      steps: number,
+    ) => {
+      const troEntry = trackEntries[trackIdx]!.troEntry;
+      const tro = parseTro(
+        await gunzip(await cachedSource.read(troEntry.address, troEntry.address + troEntry.size)),
+      );
+      const mesh = buildCollisionMesh(tro);
+      expect(mesh.smoothVertexNormals).toBeDefined();
+      const col = new CollisionIndex(mesh);
+      const segCenter = (idx: number) =>
+        troRawToEngineVec3(
+          tro.segments[idx]!.centerlineCenterRaw.x,
+          tro.segments[idx]!.centerlineCenterRaw.y,
+          tro.segments[idx]!.centerlineCenterRaw.z,
+        );
+      const p0 = segCenter(segStart);
+      const p1 = segCenter(tro.segments[segStart]!.nextSegment);
+      const yaw = Math.atan2(-(p1.x - p0.x), -(p1.z - p0.z));
+      const gh = col.raycastWheelDown({ x: p0.x, y: p0.y + 8, z: p0.z }, { x: 0, y: -1, z: 0 }, 30);
+      expect(gh).not.toBeNull();
+
+      const sim = new VehicleSimulation(specFR, col, {
+        initialPosition: { x: p0.x, y: gh!.point.y + specFR.comHeightMeters, z: p0.z },
+        initialYawRad: yaw,
+      });
+      for (let i = 0; i < 30; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      const v = kph / 3.6;
+      const fwd0 = quatRotateVec3(sim.getPose().orientation, VEC3_FORWARD);
+      (sim as unknown as { body: { linearVelocity: { x: number; y: number; z: number } } }).body.linearVelocity = {
+        x: fwd0.x * v,
+        y: fwd0.y * v,
+        z: fwd0.z * v,
+      };
+      const omegas = (sim as unknown as { wheelAngularSpeeds: number[] }).wheelAngularSpeeds;
+      for (let wi = 0; wi < 4; wi += 1) {
+        omegas[wi] = v / specFR.wheels[wi]!.radiusMeters;
+      }
+
+      const prevDf = [0, 0, 0, 0];
+      const prevAsph = [false, false, false, false];
+      let maxDeltaDf = 0;
+      let sumDeltaDfSq = 0;
+      let samples = 0;
+      let minGrounded = 4;
+
+      for (let s = 0; s < steps; s += 1) {
+        const pos = sim.getPose().position;
+        let bestSeg = segStart;
+        let bestDist = Infinity;
+        for (let k = 0; k < tro.segments.length; k += 1) {
+          const c = segCenter(k);
+          const d = (c.x - pos.x) ** 2 + (c.z - pos.z) ** 2;
+          if (d < bestDist) {
+            bestDist = d;
+            bestSeg = k;
+          }
+        }
+        const lookSeg = tro.segments[tro.segments[bestSeg]!.nextSegment]!.nextSegment;
+        const target = segCenter(lookSeg);
+        const right = quatRotateVec3(sim.getPose().orientation, VEC3_RIGHT);
+        const tx = target.x - pos.x;
+        const tz = target.z - pos.z;
+        const latErr = (tx * right.x + tz * right.z) / (Math.hypot(tx, tz) || 1);
+        const steerVal = Math.max(-0.35, Math.min(0.35, -latErr * 1.8));
+        sim.stepFixed({ throttle: 0.25, brake: 0, handbrake: 0, steer: steerVal }, FIXED_DT);
+
+        const snap = sim.getSnapshot();
+        minGrounded = Math.min(minGrounded, snap.wheels.filter((w) => w.grounded).length);
+        const suspArr = (
+          sim as unknown as {
+            suspension: readonly {
+              readonly grounded: boolean;
+              readonly surfaceType: string;
+              readonly damperForce: number;
+            }[];
+          }
+        ).suspension;
+        for (let wi = 0; wi < 4; wi += 1) {
+          const sp = suspArr[wi]!;
+          const isAsph = sp.grounded && sp.surfaceType === 'asphalt';
+          if (s > 15 && isAsph && prevAsph[wi]) {
+            const dDf = Math.abs(sp.damperForce - prevDf[wi]!);
+            maxDeltaDf = Math.max(maxDeltaDf, dDf);
+            sumDeltaDfSq += dDf * dDf;
+            samples += 1;
+          }
+          prevDf[wi] = sp.damperForce;
+          prevAsph[wi] = isAsph;
+        }
+      }
+
+      return {
+        maxDeltaDf,
+        rmsDeltaDf: Math.sqrt(sumDeltaDfSq / Math.max(1, samples)),
+        minGrounded,
+      };
+    };
+
+    const t0Straight = await measureSmoothTrackAsphalt(0, 0, 110, 240);
+    expect(t0Straight.maxDeltaDf).toBeLessThan(100);
+    expect(t0Straight.rmsDeltaDf).toBeLessThan(18);
+    expect(t0Straight.minGrounded).toBe(4);
+
+    const t0Curve35 = await measureSmoothTrackAsphalt(0, 35, 110, 240);
+    expect(t0Curve35.maxDeltaDf).toBeLessThan(350);
+    expect(t0Curve35.rmsDeltaDf).toBeLessThan(85);
+    expect(t0Curve35.minGrounded).toBe(4);
+
+    const t0Curve50 = await measureSmoothTrackAsphalt(0, 50, 110, 240);
+    expect(t0Curve50.maxDeltaDf).toBeLessThan(350);
+    expect(t0Curve50.rmsDeltaDf).toBeLessThan(65);
+    expect(t0Curve50.minGrounded).toBe(4);
+
+    const t0Crest68 = await measureSmoothTrackAsphalt(0, 68, 120, 240);
+    expect(t0Crest68.maxDeltaDf).toBeLessThan(300);
+    expect(t0Crest68.rmsDeltaDf).toBeLessThan(70);
+    expect(t0Crest68.minGrounded).toBe(4);
+
+    const t4Dip40 = await measureSmoothTrackAsphalt(4, 40, 120, 110);
+    expect(t4Dip40.maxDeltaDf).toBeLessThan(650);
+    expect(t4Dip40.rmsDeltaDf).toBeLessThan(110);
+    expect(t4Dip40.minGrounded).toBeGreaterThanOrEqual(3);
   }, 60_000);
 });

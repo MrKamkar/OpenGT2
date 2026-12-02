@@ -432,6 +432,8 @@ export interface CollisionMesh {
   readonly vertices: Float32Array;
   /** Interleaved `[nx, ny, nz, ...]` unit triangle normals (`length = triangleCount * 3`). */
   readonly normals: Float32Array;
+  /** Optional per-triangle-vertex smoothed unit normals for continuous asphalt (`length = triangleCount * 9`). */
+  readonly smoothVertexNormals?: Float32Array;
   /** Per-triangle surface classification code (`0` = ground, `1` = wall, `2` = ceiling). */
   readonly surfaceTypes: Uint8Array;
   /** Per-triangle E3 `.tro` surface material code (`(w1 >>> 28) & 0x07`, `0..7`). */

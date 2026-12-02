@@ -1534,4 +1534,96 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
     expect(airborneSteps).toBe(0);
     expect(maxUpwardVy).toBeLessThan(0.8);
   });
+
+  it('delivers crisp apex-biting cornering without drifting across FF/4WD/FR (M9.40)', () => {
+    const baseSpec = buildCarPhysicsSpec(createTestEntry());
+    const index = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+    const layouts = [
+      { name: 'FF', split: 1.0 },
+      { name: '4WD', split: 0.4 },
+      { name: 'FR', split: 0.0 },
+    ] as const;
+
+    for (const layout of layouts) {
+      const spec = {
+        ...baseSpec,
+        drivetrain: {
+          ...baseSpec.drivetrain,
+          driveLayout: layout.name,
+          frontTorqueSplit: layout.split,
+        },
+      };
+
+      for (const coast of [false, true]) {
+        const input = new InputManager({ initialContext: 'race' });
+        const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+        const sim = new VehicleSimulation(spec, index, {
+          initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+        });
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+        for (let i = 0; i < 2400 && sim.getSnapshot().speedKph < 100; i += 1) {
+          sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+        }
+        if (coast) {
+          input.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+        }
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+        let prevVelAng = Math.atan2(
+          -sim.getSnapshot().linearVelocity.x,
+          -sim.getSnapshot().linearVelocity.z,
+        );
+        let pathTurn1sDeg = 0;
+        let sumPathG = 0;
+        let sumSlipDiff = 0;
+        let maxBetaDeg = 0;
+        let steadyCount = 0;
+
+        for (let step = 0; step < 180; step += 1) {
+          sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+          const snap = sim.getSnapshot();
+          const velAng = Math.atan2(-snap.linearVelocity.x, -snap.linearVelocity.z);
+          let dVA = velAng - prevVelAng;
+          if (dVA > Math.PI) dVA -= Math.PI * 2;
+          if (dVA < -Math.PI) dVA += Math.PI * 2;
+          prevVelAng = velAng;
+          if (step < 120) {
+            pathTurn1sDeg += dVA * radToDeg;
+          }
+
+          const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+          const betaDeg = Math.abs(
+            Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+              radToDeg,
+          );
+          maxBetaDeg = Math.max(maxBetaDeg, betaDeg);
+
+          if (step >= 60) {
+            const pathG =
+              (Math.hypot(snap.linearVelocity.x, snap.linearVelocity.z) * Math.abs(dVA / FIXED_DT)) /
+              GRAVITY_MPS2;
+            const af =
+              0.5 *
+              (Math.abs(snap.wheels[0].slipAngleRad) + Math.abs(snap.wheels[1].slipAngleRad)) *
+              radToDeg;
+            const ar =
+              0.5 *
+              (Math.abs(snap.wheels[2].slipAngleRad) + Math.abs(snap.wheels[3].slipAngleRad)) *
+              radToDeg;
+            sumPathG += pathG;
+            sumSlipDiff += af - ar;
+            steadyCount += 1;
+          }
+        }
+
+        const avgPathG = sumPathG / Math.max(1, steadyCount);
+        const avgDiff = sumSlipDiff / Math.max(1, steadyCount);
+        expect(avgPathG).toBeGreaterThanOrEqual(coast ? 0.94 : 0.85);
+        expect(pathTurn1sDeg).toBeGreaterThanOrEqual(!coast ? 14.5 : 16.0);
+        expect(avgDiff).toBeGreaterThan(0.8);
+        expect(maxBetaDeg).toBeLessThan(8.0);
+      }
+    }
+  });
 });

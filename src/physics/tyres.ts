@@ -34,13 +34,13 @@ export const TYRE_MAX_SPIN_RAD_S = 400;
 export const TYRE_LATERAL_PACEJKA_B_SCALE = 1.28;
 
 /** Scale factor applied to rear lateral tyre grip while the handbrake is pulled for clean drift initiation. */
-export const TYRE_HANDBRAKE_LATERAL_GRIP_SCALE = 0.14;
+export const TYRE_HANDBRAKE_LATERAL_GRIP_SCALE = 0.055;
 
 /** Front lateral peak scale accounting for steering-scrub and camber compliance under load. */
 export const TYRE_FRONT_LATERAL_PEAK_SCALE = 1.0;
 
 /** Rear lateral peak scale providing authentic rear-axle cornering stability margin without changing drive traction. */
-export const TYRE_REAR_LATERAL_PEAK_SCALE = 1.0;
+export const TYRE_REAR_LATERAL_PEAK_SCALE = 1.055;
 
 /** Number of micro-substeps used to integrate grounded wheel spin without Nyquist slip chatter or launch lag. */
 export const TYRE_GROUNDED_SPIN_SUBSTEPS = 8;
@@ -160,14 +160,14 @@ export function computeTyreForces(input: TyreForceInput): TyreForceOutput {
   let lateralE = Math.min(0.45, input.compound.pacejkaE);
   let lateralPeakScale = 1.0;
   if (input.axle === 'front') {
-    lateralB = input.compound.pacejkaB * 1.50;
-    lateralC = Math.min(1.30, input.compound.pacejkaC);
-    lateralE = Math.min(0.0, input.compound.pacejkaE);
+    lateralB = input.compound.pacejkaB * 1.66;
+    lateralC = Math.min(1.34, input.compound.pacejkaC);
+    lateralE = Math.min(-0.02, input.compound.pacejkaE);
     lateralPeakScale = TYRE_FRONT_LATERAL_PEAK_SCALE;
   } else if (input.axle === 'rear') {
-    lateralB = input.compound.pacejkaB * 1.70;
-    lateralC = Math.min(1.36, input.compound.pacejkaC);
-    lateralE = -0.14;
+    lateralB = input.compound.pacejkaB * 1.72;
+    lateralC = Math.min(1.3, input.compound.pacejkaC);
+    lateralE = -0.1;
     lateralPeakScale = TYRE_REAR_LATERAL_PEAK_SCALE;
   }
 

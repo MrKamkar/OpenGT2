@@ -296,6 +296,9 @@ export function collectTrackModelTransferables(trackModel: TrackModel): Transfer
   if (trackModel.collision !== undefined) {
     addOwnedBuffer(buffers, trackModel.collision.vertices);
     addOwnedBuffer(buffers, trackModel.collision.normals);
+    if (trackModel.collision.smoothVertexNormals !== undefined) {
+      addOwnedBuffer(buffers, trackModel.collision.smoothVertexNormals);
+    }
     addOwnedBuffer(buffers, trackModel.collision.surfaceTypes);
     if (trackModel.collision.groundMaterials !== undefined) {
       addOwnedBuffer(buffers, trackModel.collision.groundMaterials);

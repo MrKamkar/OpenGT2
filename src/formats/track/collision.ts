@@ -235,6 +235,9 @@ const DECAL_VERTEX_TOUCH_MIN_GAP_METERS = -0.01;
 const DECAL_MIN_NORMAL_DOT = 0.94;
 const DECAL_XZ_EPSILON = 1e-4;
 const TRO_SURFACE_CODE_ASPHALT = 0;
+/** Minimum normal alignment (20 deg dihedral) for averaging adjacent asphalt vertex normals. */
+const SMOOTH_ASPHALT_MIN_NORMAL_DOT = Math.cos((20 * Math.PI) / 180);
+const COPLANAR_NORMAL_DOT_THRESHOLD = 1 - 1e-10;
 
 interface CandidateTriangle {
   readonly verts: readonly [number, number, number, number, number, number, number, number, number];
@@ -406,6 +409,137 @@ function markStackedDecalTriangles(
     if (!changed) break;
   }
   return flags;
+}
+
+/**
+ * Computes area-weighted smoothed per-triangle-vertex unit normals for continuous asphalt
+ * ground triangles (`surfaceCode === 0`) within a 20 deg dihedral threshold. Coplanar
+ * neighborhoods preserve bit-exact face normals, and non-asphalt/wall/ceiling triangles keep
+ * their flat face normals.
+ */
+function buildSmoothAsphaltVertexNormals(
+  vertices: Float32Array,
+  normals: Float32Array,
+  surfaceTypes: Uint8Array,
+  groundMaterials: Uint8Array,
+  triangleCount: number,
+  unitsPerMeter: number,
+): Float32Array {
+  const out = new Float32Array(triangleCount * 9);
+  const vertTris = new Map<string, number[]>();
+  const areas = new Float32Array(triangleCount);
+  const makeQuantizedKey = (x: number, y: number, z: number): string =>
+    `${String(Math.round(x * unitsPerMeter))},${String(Math.round(y * unitsPerMeter))},${String(Math.round(z * unitsPerMeter))}`;
+
+  for (let ti = 0; ti < triangleCount; ti += 1) {
+    const nb = ti * 3;
+    const nx = normals[nb] ?? 0;
+    const ny = normals[nb + 1] ?? 1;
+    const nz = normals[nb + 2] ?? 0;
+    const vb = ti * 9;
+    out[vb] = nx;
+    out[vb + 1] = ny;
+    out[vb + 2] = nz;
+    out[vb + 3] = nx;
+    out[vb + 4] = ny;
+    out[vb + 5] = nz;
+    out[vb + 6] = nx;
+    out[vb + 7] = ny;
+    out[vb + 8] = nz;
+
+    if (
+      surfaceTypes[ti] !== COLLISION_SURFACE_GROUND ||
+      groundMaterials[ti] !== TRO_SURFACE_CODE_ASPHALT
+    ) {
+      continue;
+    }
+
+    const x0 = vertices[vb] ?? 0;
+    const y0 = vertices[vb + 1] ?? 0;
+    const z0 = vertices[vb + 2] ?? 0;
+    const e1x = (vertices[vb + 3] ?? 0) - x0;
+    const e1y = (vertices[vb + 4] ?? 0) - y0;
+    const e1z = (vertices[vb + 5] ?? 0) - z0;
+    const e2x = (vertices[vb + 6] ?? 0) - x0;
+    const e2y = (vertices[vb + 7] ?? 0) - y0;
+    const e2z = (vertices[vb + 8] ?? 0) - z0;
+    const cx = e1y * e2z - e1z * e2y;
+    const cy = e1z * e2x - e1x * e2z;
+    const cz = e1x * e2y - e1y * e2x;
+    areas[ti] = 0.5 * Math.hypot(cx, cy, cz);
+
+    for (let k = 0; k < 3; k += 1) {
+      const key = makeQuantizedKey(
+        vertices[vb + k * 3] ?? 0,
+        vertices[vb + k * 3 + 1] ?? 0,
+        vertices[vb + k * 3 + 2] ?? 0,
+      );
+      const list = vertTris.get(key);
+      if (list === undefined) {
+        vertTris.set(key, [ti]);
+      } else {
+        list.push(ti);
+      }
+    }
+  }
+
+  for (let ti = 0; ti < triangleCount; ti += 1) {
+    if (
+      surfaceTypes[ti] !== COLLISION_SURFACE_GROUND ||
+      groundMaterials[ti] !== TRO_SURFACE_CODE_ASPHALT
+    ) {
+      continue;
+    }
+    const nb = ti * 3;
+    const fnx = normals[nb] ?? 0;
+    const fny = normals[nb + 1] ?? 1;
+    const fnz = normals[nb + 2] ?? 0;
+    const vb = ti * 9;
+
+    for (let k = 0; k < 3; k += 1) {
+      const key = makeQuantizedKey(
+        vertices[vb + k * 3] ?? 0,
+        vertices[vb + k * 3 + 1] ?? 0,
+        vertices[vb + k * 3 + 2] ?? 0,
+      );
+      const neighbors = vertTris.get(key);
+      if (neighbors === undefined || neighbors.length <= 1) {
+        continue;
+      }
+
+      let allMatch = true;
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (const oi of neighbors) {
+        const onb = oi * 3;
+        const onx = normals[onb] ?? 0;
+        const ony = normals[onb + 1] ?? 1;
+        const onz = normals[onb + 2] ?? 0;
+        const dot = fnx * onx + fny * ony + fnz * onz;
+        if (dot >= SMOOTH_ASPHALT_MIN_NORMAL_DOT) {
+          if (dot < COPLANAR_NORMAL_DOT_THRESHOLD) {
+            allMatch = false;
+          }
+          const weight = Math.max(0.05, areas[oi] ?? 0);
+          sx += onx * weight;
+          sy += ony * weight;
+          sz += onz * weight;
+        }
+      }
+
+      if (!allMatch) {
+        const len = Math.hypot(sx, sy, sz);
+        if (len > 1e-6) {
+          out[vb + k * 3] = sx / len;
+          out[vb + k * 3 + 1] = sy / len;
+          out[vb + k * 3 + 2] = sz / len;
+        }
+      }
+    }
+  }
+
+  return out;
 }
 /**
  * Builds a deterministic `CollisionMesh` from the E3 primary renderable track geometry
@@ -683,15 +817,30 @@ export function buildCollisionMesh(
     });
   }
 
+  const vertices = new Float32Array(verticesList);
+  const normals = new Float32Array(normalsList);
+  const surfaceTypes = new Uint8Array(surfaceTypesList);
+  const groundMaterials = new Uint8Array(groundMaterialsList);
+  const segmentIndices = new Uint16Array(segmentIndicesList);
+  const smoothVertexNormals = buildSmoothAsphaltVertexNormals(
+    vertices,
+    normals,
+    surfaceTypes,
+    groundMaterials,
+    triangleCount,
+    unitsPerMeter,
+  );
+
   return {
     source: 'render-geometry',
     triangleCount,
     bounds: finalizeBox(globalBox),
-    vertices: new Float32Array(verticesList),
-    normals: new Float32Array(normalsList),
-    surfaceTypes: new Uint8Array(surfaceTypesList),
-    groundMaterials: new Uint8Array(groundMaterialsList),
-    segmentIndices: new Uint16Array(segmentIndicesList),
+    vertices,
+    normals,
+    smoothVertexNormals,
+    surfaceTypes,
+    groundMaterials,
+    segmentIndices,
     segments,
     wallBarriers,
   };

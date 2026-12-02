@@ -19,7 +19,7 @@ import {
   solveSuspension,
 } from '../../src/physics/suspension';
 import type { WheelSlotTuple } from '../../src/physics/types';
-import { buildSyntheticTro } from '../fixtures/buildTro';
+import { type SyntheticSegmentSpec, buildSyntheticTro } from '../fixtures/buildTro';
 
 function createTestCarSpec() {
   const entry: CarCatalogEntry = {
@@ -347,5 +347,96 @@ describe('4-wheel spring-damper suspension (M9.4)', () => {
       expect(w.contactNormal.y).toBeGreaterThan(0.985);
       expect(w.normalForce).toBeLessThanOrEqual(cornerWeight * KERB_MAX_FORCE_WEIGHT_MULTIPLIER + 1e-3);
     }
+  });
+
+  it('smooths asphalt polygon seams with interpolated vertex normals and resets tyre envelope cleanly (M9.40)', () => {
+    const spec = createTestCarSpec();
+    // Build a multi-segment curved asphalt ramp with ~2 deg dihedral facet bends every 4 m (256 raw units)
+    const segSpecs: SyntheticSegmentSpec[] = [];
+    let yRaw = 0;
+    let zRaw = 0;
+    for (let i = 0; i < 8; i += 1) {
+      const nextY = yRaw + 256;
+      const slopeStep = i * 9; // progressively curving vertical profile (~1.4..2 deg bend per segment)
+      const nextZ = zRaw + slopeStep;
+      segSpecs.push({
+        centerRaw: [0, Math.round((yRaw + nextY) * 0.5), Math.round((zRaw + nextZ) * 0.5)],
+        subMesh0: {
+          localVertices: [
+            [-640, yRaw, zRaw],
+            [-640, nextY, nextZ],
+            [640, nextY, nextZ],
+            [640, yRaw, zRaw],
+          ],
+          polygons: [{ listIndex: 2, vertices: [0, 1, 2, 3], colors: [{ r: 90, g: 90, b: 90 }] }],
+        },
+        subMesh1: { localVertices: [], polygons: [] },
+      });
+      yRaw = nextY;
+      zRaw = nextZ;
+    }
+
+    const mesh = buildCollisionMesh(parseTro(buildSyntheticTro({ uvEntries: [], segments: segSpecs })));
+    expect(mesh.smoothVertexNormals).toBeDefined();
+    expect(mesh.smoothVertexNormals!.length).toBe(mesh.triangleCount * 9);
+
+    const index = new CollisionIndex(mesh);
+    // Walk at 30 m/s (0.25 m/step) across interior asphalt seams (z = -6 m to -26 m)
+    let prevNormal = null as { readonly x: number; readonly y: number; readonly z: number } | null;
+    let maxSmoothNormalJumpDeg = 0;
+    for (let step = 0; step < 80; step += 1) {
+      const z = -6 - step * 0.25;
+      const h = index.raycastWheelDown({ x: 0, y: 10, z }, { x: 0, y: -1, z: 0 }, 20);
+      expect(h).not.toBeNull();
+      if (prevNormal !== null) {
+        const dot = Math.max(
+          -1,
+          Math.min(1, prevNormal.x * h!.normal.x + prevNormal.y * h!.normal.y + prevNormal.z * h!.normal.z),
+        );
+        maxSmoothNormalJumpDeg = Math.max(maxSmoothNormalJumpDeg, (Math.acos(dot) * 180) / Math.PI);
+      }
+      prevNormal = h!.normal;
+    }
+    expect(maxSmoothNormalJumpDeg).toBeLessThan(0.25);
+
+    // Verify envelope state reset on airborne, non-asphalt transition, and > 1.5 m teleport
+    const flatIndex = createFlatGroundIndex();
+    const body = createRigidBodyState({ x: 0, y: spec.comHeightMeters, z: 0 });
+    body.linearVelocity = { x: 0, y: 0, z: -25 };
+    const steadyHits = castSuspensionRays(body, spec, flatIndex);
+    let susp = solveSuspension(body, spec, steadyHits, createInitialSuspensionStates(spec), FIXED_DT);
+    expect(susp[0].smoothedRoadY).toBeCloseTo(0, 4);
+
+    // 1. Transition onto kerb clears asphalt envelope state immediately
+    const kerbHits = steadyHits.map((h) => ({ ...h!, surfaceType: 'kerb' as const }));
+    susp = solveSuspension(
+      body,
+      spec,
+      [kerbHits[0]!, kerbHits[1]!, kerbHits[2]!, kerbHits[3]!],
+      susp,
+      FIXED_DT,
+    );
+    expect(susp[0].smoothedRoadY).toBeUndefined();
+    expect(susp[0].prevAsphaltX).toBeUndefined();
+
+    // 2. Return to asphalt + teleport > 1.5 m adopts new road height immediately without lag
+    const teleportHits = steadyHits.map((h) => ({
+      ...h!,
+      point: { x: h!.point.x + 5.0, y: 0.03, z: h!.point.z },
+      distance: h!.distance - 0.03,
+    }));
+    susp = solveSuspension(
+      body,
+      spec,
+      [teleportHits[0]!, teleportHits[1]!, teleportHits[2]!, teleportHits[3]!],
+      susp,
+      FIXED_DT,
+    );
+    expect(susp[0].smoothedRoadY).toBeCloseTo(0.03, 4);
+
+    // 3. Airborne clears envelope state cleanly
+    susp = solveSuspension(body, spec, [null, null, null, null], susp, FIXED_DT);
+    expect(susp[0].grounded).toBe(false);
+    expect(susp[0].smoothedRoadY).toBeUndefined();
   });
 });
