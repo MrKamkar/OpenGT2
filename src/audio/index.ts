@@ -1,0 +1,15 @@
+export {
+  AudioLoopError,
+  applyLoopPoints,
+  buildAudioLoopSpec,
+  createAudioBufferFromDecodedAdpcm,
+  decodeSpuAdpcmToAudioBuffer,
+  isWebAudioAvailable,
+  type AudioBufferFactory,
+  type AudioBufferLike,
+  type AudioBufferSourceLike,
+  type AudioLoopErrorCode,
+  type AudioLoopSpec,
+  type DecodeSpuAdpcmToAudioBufferOptions,
+  type LoopableAudioBuffer,
+} from './audioBuffer';
