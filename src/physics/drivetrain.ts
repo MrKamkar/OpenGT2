@@ -98,6 +98,27 @@ export const IDLE_GOVERNOR_MAX_THROTTLE = 0.22;
 /** Viscous damping coefficient (N·m·s/rad) used by the LSD differential torque transfer model. */
 export const LSD_SPEED_DAMPING_NM_S_PER_RAD = 35;
 
+/** Subtle viscous axle speed damping (N·m·s/rad) for open differentials during straight-line drive to prevent single-wheel runaway. */
+export const OPEN_DIFF_VISCOUS_DAMPING_NM_S_PER_RAD = 6.0;
+
+/** Wheel speed difference deadband (rad/s) for straight-line open-differential viscous stabilization. */
+export const OPEN_DIFF_VISCOUS_DEADBAND_RAD_S = 2.0;
+
+/** Maximum drive-torque fraction transferred by open-differential viscous stabilization (distinct from LSD). */
+export const OPEN_DIFF_MAX_TRANSFER_FRACTION = 0.3;
+
+/** Absolute torque transfer cap (N·m) for open-differential viscous stabilization. */
+export const OPEN_DIFF_MAX_TRANSFER_NM = 150;
+
+/** Minimum fraction of redline RPM allowed for dynamic torque-crossover WOT automatic upshifts. */
+export const AUTO_UPSHIFT_MIN_REDLINE_FRACTION = 0.78;
+
+/** Cornering/slide traction modulation onset slip ratio when steering or carrying body slip. */
+export const CORNER_TRACTION_SLIP_THRESHOLD = 0.24;
+
+/** Minimum throttle multiplier applied under severe cornering/slide driven wheelspin. */
+export const CORNER_TRACTION_MIN_THROTTLE_SCALE = 0.22;
+
 /** Conversion factors between RPM and rad/s. */
 export const RPM_TO_RAD_S = Math.PI / 30;
 export const RAD_S_TO_RPM = 30 / Math.PI;
@@ -248,6 +269,7 @@ function distributeAxleTorque(
   leftOmega: number,
   rightOmega: number,
   spec: CarPhysicsSpec,
+  steerAbs: number,
 ): readonly [number, number] {
   if (Math.abs(axleTorqueNm) <= 1e-9 && spec.drivetrain.differentialKind === 'open') {
     return [0, 0];
@@ -258,7 +280,31 @@ function distributeAxleTorque(
     spec.drivetrain.differentialKind === 'open' ||
     spec.drivetrain.lsdLockingFactor <= 0
   ) {
-    return [half, half];
+    if (Math.abs(axleTorqueNm) <= 1e-6) {
+      return [half, half];
+    }
+    // Fade open-diff viscous stabilization out smoothly while steering so cornering preserves
+    // authentic open-differential load distribution while straight-line launches never 1-wheel peel.
+    const straightBlend = clamp(1 - (steerAbs - 0.04) / 0.16, 0, 1);
+    const openDeltaOmega = leftOmega - rightOmega;
+    const excessDelta = Math.max(0, Math.abs(openDeltaOmega) - OPEN_DIFF_VISCOUS_DEADBAND_RAD_S);
+    if (straightBlend <= 0 || excessDelta <= 0) {
+      return [half, half];
+    }
+    const openMaxTransfer =
+      Math.min(
+        OPEN_DIFF_MAX_TRANSFER_NM,
+        Math.abs(axleTorqueNm) * OPEN_DIFF_MAX_TRANSFER_FRACTION,
+      ) * straightBlend;
+    const openTransfer = clamp(
+      Math.sign(openDeltaOmega) *
+        excessDelta *
+        OPEN_DIFF_VISCOUS_DAMPING_NM_S_PER_RAD *
+        straightBlend,
+      -openMaxTransfer,
+      openMaxTransfer,
+    );
+    return [half - openTransfer, half + openTransfer];
   }
 
   const lock = spec.drivetrain.lsdLockingFactor;
@@ -273,6 +319,33 @@ function distributeAxleTorque(
 
   // Slower wheel receives additional torque while faster wheel loses the same amount
   return [half - transfer, half + transfer];
+}
+
+function findPeakPowerRpm(spec: CarPhysicsSpec): number {
+  const idle = spec.engine.idleRpm;
+  const redline = spec.engine.redlineRpm;
+  let bestRpm = Math.max(idle + 500, redline * 0.85);
+  let bestPower = -1;
+
+  for (const pt of spec.engine.torqueCurve) {
+    if (pt.rpm < idle || pt.rpm > redline) {
+      continue;
+    }
+    const pwr = pt.torqueNm * pt.rpm;
+    if (pwr > bestPower) {
+      bestPower = pwr;
+      bestRpm = pt.rpm;
+    }
+  }
+
+  for (let rpm = Math.max(idle, 500); rpm <= redline; rpm += 50) {
+    const pwr = sampleEngineTorqueNm(spec, rpm) * rpm;
+    if (pwr > bestPower) {
+      bestPower = pwr;
+      bestRpm = rpm;
+    }
+  }
+  return clamp(bestRpm, idle + 500, redline);
 }
 
 function computeAutoDownshiftRpm(
@@ -298,6 +371,63 @@ function computeAutoDownshiftRpm(
 }
 
 /**
+ * Computes the per-gear wide-open-throttle automatic upshift RPM from the sanitized engine
+ * torque curve and adjacent gear ratios (`gear -> gear + 1`), shifting near the wheel-torque
+ * crossover while strictly bounded against premature low-RPM shifts and post-shift hunting.
+ */
+export function computeAutoWotUpshiftRpm(spec: CarPhysicsSpec, gear: number): number {
+  const redline = spec.engine.redlineRpm;
+  const idle = spec.engine.idleRpm;
+  const maxGear = spec.drivetrain.gearRatios.length;
+  const hardCeilingRpm = Math.max(idle + 1000, redline * AUTO_UPSHIFT_RPM_FRACTION);
+
+  if (gear < 1 || gear >= maxGear) {
+    return hardCeilingRpm;
+  }
+
+  const currRatio = Math.abs(getGearRatio(spec, gear));
+  const nextRatio = Math.abs(getGearRatio(spec, gear + 1));
+  if (currRatio <= 1e-6 || nextRatio <= 1e-6 || nextRatio >= currRatio) {
+    return hardCeilingRpm;
+  }
+
+  const ratioStep = nextRatio / currRatio;
+  const peakPowerRpm = findPeakPowerRpm(spec);
+  const gearFrac = maxGear > 2 ? clamp((gear - 1) / (maxGear - 2), 0, 1) : 0;
+  // Weight progression nonlinearly toward upper gears (G3+) where aero drag slows high-RPM pull,
+  // while keeping G1-G2 launch pulls crisp and close to exact wheel-torque crossover.
+  const upperGearWeight = Math.pow(gearFrac, 1.5);
+
+  const crossoverMargin = lerp(1.06, 0.955, upperGearWeight);
+  const searchStart = clamp(peakPowerRpm * 0.96, idle + 1000, hardCeilingRpm);
+  let crossoverRpm = hardCeilingRpm;
+  for (let rpm = searchStart; rpm <= redline; rpm += 25) {
+    const currWheelTq = sampleEngineTorqueNm(spec, rpm) * currRatio;
+    const nextWheelTq = sampleEngineTorqueNm(spec, rpm * ratioStep) * nextRatio;
+    if (nextWheelTq >= currWheelTq * crossoverMargin) {
+      crossoverRpm = rpm;
+      break;
+    }
+  }
+
+  const maxRedlineFraction = lerp(AUTO_UPSHIFT_RPM_FRACTION, 0.89, upperGearWeight);
+  const peakPowerCeilingRpm = peakPowerRpm * lerp(1.22, 1.07, upperGearWeight);
+  const desiredRpm = Math.min(crossoverRpm, redline * maxRedlineFraction, peakPowerCeilingRpm);
+
+  // Guard strictly above next gear's downshift floor (+ hysteresis) and powerband minimum
+  const nextGearDownshiftRpm = computeAutoDownshiftRpm(spec, gear + 1, hardCeilingRpm);
+  const antiHuntFloorRpm = (nextGearDownshiftRpm + AUTO_MIN_SHIFT_HYSTERESIS_RPM) / ratioStep;
+  const minPowerbandFloorRpm = Math.max(
+    idle + 1000,
+    peakPowerRpm * 0.98,
+    redline * AUTO_UPSHIFT_MIN_REDLINE_FRACTION,
+  );
+  const safeFloorRpm = Math.min(hardCeilingRpm, Math.max(minPowerbandFloorRpm, antiHuntFloorRpm));
+
+  return clamp(desiredRpm, safeFloorRpm, hardCeilingRpm);
+}
+
+/**
  * Advances engine RPM, rev limiter, clutch coupling, gearbox (automatic hysteresis+cooldown or manual),
  * and FF/FR/MR/4WD open/LSD wheel torque distribution by `dt` seconds.
  */
@@ -309,6 +439,8 @@ export function stepDrivetrain(
   forwardSpeedMps: number,
   dt: number,
   drivenWheelSlipRatio = 0,
+  corneringTractionDemand = 0,
+  maxDrivenWheelSlipRatio = drivenWheelSlipRatio,
 ): void {
   if (!Number.isFinite(dt) || dt <= 0) {
     return;
@@ -371,9 +503,13 @@ export function stepDrivetrain(
         }
       } else {
         state.reverseHoldTimer = 0;
-        const wotUpshiftRpm = Math.max(
-          spec.engine.idleRpm + 1000,
-          spec.engine.redlineRpm * AUTO_UPSHIFT_RPM_FRACTION,
+        const wotUpshiftRpm = computeAutoWotUpshiftRpm(spec, state.gear);
+        const partialUpshiftRpm = Math.min(
+          wotUpshiftRpm,
+          Math.max(
+            spec.engine.idleRpm + 1000,
+            spec.engine.redlineRpm * AUTO_UPSHIFT_PARTIAL_THROTTLE_RPM_FRACTION,
+          ),
         );
         const throttleDemand = clamp(
           (throttle - AUTO_UPSHIFT_MIN_THROTTLE) /
@@ -381,15 +517,7 @@ export function stepDrivetrain(
           0,
           1,
         );
-        const upshiftFraction = lerp(
-          AUTO_UPSHIFT_PARTIAL_THROTTLE_RPM_FRACTION,
-          AUTO_UPSHIFT_RPM_FRACTION,
-          throttleDemand,
-        );
-        const upshiftRpm = Math.max(
-          spec.engine.idleRpm + 1000,
-          spec.engine.redlineRpm * upshiftFraction,
-        );
+        const upshiftRpm = lerp(partialUpshiftRpm, wotUpshiftRpm, throttleDemand);
 
         if (
           state.gear < maxGear &&
@@ -430,11 +558,18 @@ export function stepDrivetrain(
               predictedNextRoadRpm > nextGearDownshiftRpm + AUTO_UPSHIFT_POST_SHIFT_MARGIN_RPM;
             const approachingLimiter =
               state.engineRpm >= spec.engine.redlineRpm - AUTO_UPSHIFT_LIMITER_APPROACH_OFFSET_RPM;
+            const isCorneringHang =
+              corneringTractionDemand > 0.1 || Math.abs(controls.steer) > 0.1;
             const sustainedLimiterHang =
               approachingLimiter &&
               state.highRpmHangTimer >= AUTO_UPSHIFT_LIMITER_HANG_TIME_SECONDS &&
-              roadRpm >= upshiftRpm * AUTO_UPSHIFT_LIMITER_ROAD_RPM_FRACTION;
+              roadRpm >=
+                upshiftRpm *
+                  (isCorneringHang
+                    ? AUTO_UPSHIFT_LIMITER_ROAD_RPM_FRACTION
+                    : AUTO_UPSHIFT_ROAD_RPM_FRACTION);
             const sustainedCornerHang =
+              isCorneringHang &&
               approachingLimiter &&
               state.highRpmHangTimer >= AUTO_UPSHIFT_HANG_TIME_SECONDS &&
               roadRpm >= upshiftRpm * AUTO_UPSHIFT_HANG_ROAD_RPM_FRACTION;
@@ -458,7 +593,8 @@ export function stepDrivetrain(
             state.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
             state.highRpmHangTimer = 0;
           } else if (state.gear > 1) {
-            const downshiftRpm = computeAutoDownshiftRpm(spec, state.gear, wotUpshiftRpm);
+            const prevGearWotUpshiftRpm = computeAutoWotUpshiftRpm(spec, state.gear - 1);
+            const downshiftRpm = computeAutoDownshiftRpm(spec, state.gear, prevGearWotUpshiftRpm);
             const effectiveDownshiftRpm =
               forwardSpeedMps > 2.0 ? Math.min(state.engineRpm, roadRpm) : state.engineRpm;
             if (effectiveDownshiftRpm <= downshiftRpm) {
@@ -498,17 +634,30 @@ export function stepDrivetrain(
     );
     effectiveThrottle = Math.max(engineThrottle, idleErrorFrac * IDLE_GOVERNOR_MAX_THROTTLE);
   }
+  const cornerDemand = clamp(corneringTractionDemand, 0, 1);
+  const tractionSlipSignal = lerp(
+    drivenWheelSlipRatio,
+    Math.max(drivenWheelSlipRatio, maxDrivenWheelSlipRatio),
+    cornerDemand,
+  );
+  const activeSlipThreshold = lerp(
+    LAUNCH_TRACTION_SLIP_THRESHOLD,
+    CORNER_TRACTION_SLIP_THRESHOLD,
+    cornerDemand,
+  );
+  const activeMinThrottleScale = lerp(
+    LAUNCH_TRACTION_MIN_THROTTLE_SCALE,
+    CORNER_TRACTION_MIN_THROTTLE_SCALE,
+    cornerDemand,
+  );
   if (
-    engineThrottle > 0.45 &&
+    engineThrottle > 0.3 &&
     state.gear >= 1 &&
-    drivenWheelSlipRatio > LAUNCH_TRACTION_SLIP_THRESHOLD
+    tractionSlipSignal > activeSlipThreshold
   ) {
-    const excess = clamp(
-      (drivenWheelSlipRatio - LAUNCH_TRACTION_SLIP_THRESHOLD) / 0.85,
-      0,
-      1,
-    );
-    effectiveThrottle *= lerp(1, LAUNCH_TRACTION_MIN_THROTTLE_SCALE, excess);
+    const excessSpan = lerp(0.85, 0.52, cornerDemand);
+    const excess = clamp((tractionSlipSignal - activeSlipThreshold) / excessSpan, 0, 1);
+    effectiveThrottle *= lerp(1, activeMinThrottleScale, excess);
   }
 
   const softStartRpm = spec.engine.redlineRpm - REV_LIMITER_SOFT_START_OFFSET_RPM;
@@ -635,12 +784,14 @@ export function stepDrivetrain(
   let rl = 0;
   let rr = 0;
 
+  const steerAbs = Math.abs(clamp(controls.steer, -1, 1));
   if (frontSplit > 0) {
     const [leftT, rightT] = distributeAxleTorque(
       totalAxleTorqueNm * frontSplit,
       wheelAngularSpeeds[0],
       wheelAngularSpeeds[1],
       spec,
+      steerAbs,
     );
     fl = leftT;
     fr = rightT;
@@ -652,6 +803,7 @@ export function stepDrivetrain(
       wheelAngularSpeeds[2],
       wheelAngularSpeeds[3],
       spec,
+      steerAbs,
     );
     rl = leftT;
     rr = rightT;

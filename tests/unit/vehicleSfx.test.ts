@@ -397,4 +397,65 @@ describe('M11.5 VehicleSfx authentic INST playback', () => {
     expect(ctx.gains[5]!.gain.lastTimeConstant).toBeCloseTo(VEHICLE_SFX_KERB_ATTACK_TAU_SECONDS, 6);
     sfx.dispose();
   });
+
+  it('silences tyre squeal during normal traction and mild steering, attenuates unloaded wheels, and sounds clearly at limit/drift (M11.9)', () => {
+    const degToRad = Math.PI / 180;
+
+    // 1. Normal straight-line acceleration (slipRatio <= 0.28) and mild steering (slipAngle <= 7.8 deg) stay silent
+    const straightAccel = computeVehicleSfxChannelTargets({
+      speedMps: 28,
+      wheels: [
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.5 * degToRad, normalForce: 3000, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.5 * degToRad, normalForce: 3000, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.25, slipAngleRad: 0.5 * degToRad, normalForce: 3400, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.25, slipAngleRad: 0.5 * degToRad, normalForce: 3400, surfaceType: 'asphalt' },
+      ],
+    });
+    expect(straightAccel.tyreSquealGain).toBe(0);
+
+    const mildSteer = computeVehicleSfxChannelTargets({
+      speedMps: 30,
+      wheels: [
+        { grounded: true, slipRatio: 0.03, slipAngleRad: 6.5 * degToRad, normalForce: 2800, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.03, slipAngleRad: 6.5 * degToRad, normalForce: 3400, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.05, slipAngleRad: 4.5 * degToRad, normalForce: 2600, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.05, slipAngleRad: 4.5 * degToRad, normalForce: 3200, surfaceType: 'asphalt' },
+      ],
+    });
+    expect(mildSteer.tyreSquealGain).toBe(0);
+
+    // 2. Unloaded single wheel (low normalForce) is heavily attenuated compared to a loaded tyre at equal slip
+    const unloadedWheel = computeVehicleSfxChannelTargets({
+      speedMps: 28,
+      wheels: [
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 2 * degToRad, normalForce: 3200, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 2 * degToRad, normalForce: 3200, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.65, slipAngleRad: 2 * degToRad, normalForce: 120, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.05, slipAngleRad: 2 * degToRad, normalForce: 3500, surfaceType: 'asphalt' },
+      ],
+    });
+    const loadedWheel = computeVehicleSfxChannelTargets({
+      speedMps: 28,
+      wheels: [
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 2 * degToRad, normalForce: 3200, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 2 * degToRad, normalForce: 3200, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.65, slipAngleRad: 2 * degToRad, normalForce: 3500, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.05, slipAngleRad: 2 * degToRad, normalForce: 3500, surfaceType: 'asphalt' },
+      ],
+    });
+    expect(loadedWheel.tyreSquealGain).toBeGreaterThan(0.45);
+    expect(unloadedWheel.tyreSquealGain).toBeLessThan(loadedWheel.tyreSquealGain * 0.15);
+
+    // 3. Limit cornering (14 deg slip) and handbrake drift remain clearly audible
+    const limitCorner = computeVehicleSfxChannelTargets({
+      speedMps: 30,
+      wheels: [
+        { grounded: true, slipRatio: 0.05, slipAngleRad: 14 * degToRad, normalForce: 4200, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.05, slipAngleRad: 11 * degToRad, normalForce: 2200, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.08, slipAngleRad: 10 * degToRad, normalForce: 3800, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.08, slipAngleRad: 9 * degToRad, normalForce: 2100, surfaceType: 'asphalt' },
+      ],
+    });
+    expect(limitCorner.tyreSquealGain).toBeGreaterThan(0.35);
+  });
 });

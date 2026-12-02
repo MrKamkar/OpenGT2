@@ -1717,4 +1717,78 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
     expect(rpmCheckedSamples).toBeGreaterThan(40);
     expect(maxRpmErr).toBeLessThan(800);
   });
+
+  it('delivers progressive high-speed steering linearity and monotonic zero-fishtail straight-wheel exit recovery (M11.9)', () => {
+    const index = createFlatAsphaltCollisionIndex(12000, 12000);
+    const frSpec = buildCarPhysicsSpec(createTestEntry(), { driveLayout: 'FR' });
+    const radToDeg = 180 / Math.PI;
+
+    const accelTo100 = () => {
+      const sim = new VehicleSimulation(frSpec, index, {
+        initialPosition: { x: 0, y: frSpec.comHeightMeters + 0.02, z: 0 },
+        transmissionMode: 'auto',
+      });
+      for (let i = 0; i < 40; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      for (let i = 0; i < 1800 && sim.getSnapshot().speedKph < 100; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      return sim;
+    };
+
+    // 1. Progressive steering linearity at 100 km/h (no 15% brick-wall saturation)
+    const wheelAnglesDeg: number[] = [];
+    for (const steerInput of [0.15, 0.25, 0.5, 1.0]) {
+      const sim = accelTo100();
+      for (let i = 0; i < 120; i += 1) {
+        sim.stepFixed({ throttle: 0.35, brake: 0, handbrake: 0, steer: steerInput }, FIXED_DT);
+      }
+      wheelAnglesDeg.push(Math.abs(sim.getSnapshot().wheels[0].steerAngleRad) * radToDeg);
+    }
+    expect(wheelAnglesDeg[1]!).toBeGreaterThan(wheelAnglesDeg[0]! * 1.4);
+    expect(wheelAnglesDeg[2]!).toBeGreaterThan(wheelAnglesDeg[1]! * 1.6);
+    expect(wheelAnglesDeg[3]!).toBeGreaterThan(wheelAnglesDeg[2]! * 1.1);
+
+    // 2. Monotonic straight-wheel exit recovery after handbrake drift (Space+A -> steer=0) with zero tank-slapper
+    for (const exitThrottle of [1, 0]) {
+      const sim = accelTo100();
+      for (let i = 0; i < 66; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 0, handbrake: 1, steer: 1 }, FIXED_DT);
+      }
+      const getBetaDeg = () => {
+        const snap = sim.getSnapshot();
+        const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+        return (
+          Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+          radToDeg
+        );
+      };
+      const initBetaDeg = getBetaDeg();
+      expect(Math.abs(initBetaDeg)).toBeGreaterThan(10);
+
+      let minOppositeOvershootDeg = 0;
+      let settledStep = -1;
+      for (let step = 1; step <= 240; step += 1) {
+        sim.stepFixed({ throttle: exitThrottle, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        const betaDeg = getBetaDeg();
+        const snap = sim.getSnapshot();
+        if (initBetaDeg > 0 && betaDeg < minOppositeOvershootDeg) {
+          minOppositeOvershootDeg = betaDeg;
+        } else if (initBetaDeg < 0 && -betaDeg < minOppositeOvershootDeg) {
+          minOppositeOvershootDeg = -betaDeg;
+        }
+        if (
+          settledStep < 0 &&
+          Math.abs(betaDeg) < 1.2 &&
+          Math.abs(snap.angularVelocity.y * radToDeg) < 5
+        ) {
+          settledStep = step;
+        }
+      }
+      expect(settledStep).toBeGreaterThan(0);
+      expect(settledStep * FIXED_DT).toBeLessThan(1.6);
+      expect(Math.abs(minOppositeOvershootDeg)).toBeLessThan(1.0);
+    }
+  });
 });

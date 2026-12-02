@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { TrackAssetIndex } from '../../src/assets/trackAssetIndex';
 import { WheelAssetIndex } from '../../src/assets/wheelAssetIndex';
+import { computeVehicleSfxChannelTargets } from '../../src/audio';
 import {
   buildCarModel,
   cdpToIndexedImage,
@@ -45,6 +46,7 @@ import {
   VEC3_UP,
   VehicleSimulation,
   buildCarPhysicsSpec,
+  computeAutoWotUpshiftRpm,
   createFlatAsphaltCollisionIndex,
   getDrivenWheelRadiusMeters,
   getGearRatio,
@@ -2596,5 +2598,234 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
       expect(softLimTicks / 120).toBeLessThanOrEqual(tc.maxSoftLimSec);
       expect(downshiftCount).toBe(0);
     }
+  }, 60_000);
+
+  it('verifies M11.9 progressive steering, zero-fishtail exit recovery, quiet mild-steer/straight squeal, and 621-car AT shift bounds', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const cars = catalog.listCars();
+    const assetIndex = buildCarAssetIndex(allEntries);
+
+    // 1. All catalog cars pass dynamic torque-crossover WOT upshift safety bounds with zero violations
+    let checkedTransitions = 0;
+    const g1RedFracs: number[] = [];
+    const upperRedFracs: number[] = [];
+    for (const car of cars) {
+      const spec = buildCarPhysicsSpec(car);
+      const red = spec.engine.redlineRpm;
+      const idle = spec.engine.idleRpm;
+      const nGears = spec.drivetrain.gearRatios.length;
+      for (let g = 1; g < nGears; g += 1) {
+        const up = computeAutoWotUpshiftRpm(spec, g);
+        const ratioStep =
+          Math.abs(getGearRatio(spec, g + 1)) / Math.max(1e-6, Math.abs(getGearRatio(spec, g)));
+        expect(Number.isFinite(up)).toBe(true);
+        expect(up).toBeLessThanOrEqual(red * 0.94 + 1e-3);
+        expect(up).toBeGreaterThanOrEqual(idle + 999);
+        expect(up * ratioStep).toBeGreaterThan(idle + 100);
+        if (g === 1) {
+          g1RedFracs.push(up / red);
+        } else if (g === nGears - 1) {
+          upperRedFracs.push(up / red);
+        }
+        checkedTransitions += 1;
+      }
+    }
+    expect(cars.length).toBeGreaterThanOrEqual(600);
+    expect(checkedTransitions).toBeGreaterThan(2000);
+    g1RedFracs.sort((a, b) => a - b);
+    upperRedFracs.sort((a, b) => a - b);
+    expect(upperRedFracs[Math.floor(upperRedFracs.length / 2)]!).toBeLessThan(
+      g1RedFracs[Math.floor(g1RedFracs.length / 2)]! - 0.03,
+    );
+
+    // 2. Select anonymized Compact FF and Sports FR stock cars
+    const compactEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 60 &&
+        c.engine.ps <= 85 &&
+        c.dimensions.weightKg <= 850 &&
+        assetIndex.resolve(c.carId).dayModel !== null,
+    );
+    const sportsEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 220 &&
+        c.engine.ps <= 310 &&
+        c.dimensions.weightKg >= 1150 &&
+        c.dimensions.weightKg <= 1350 &&
+        assetIndex.resolve(c.carId).dayModel !== null,
+    );
+    expect(compactEntry).toBeDefined();
+    expect(sportsEntry).toBeDefined();
+
+    const loadSpec = async (entry: NonNullable<typeof compactEntry>, driveLayout: 'FF' | 'FR') => {
+      const assets = assetIndex.resolve(entry.carId);
+      const cdoBytes = await gunzip(
+        await cachedSource.read(
+          assets.dayModel!.address,
+          assets.dayModel!.address + assets.dayModel!.size,
+        ),
+      );
+      return buildCarPhysicsSpec(entry, {
+        carModel: buildCarModel(parseCdo(cdoBytes)),
+        driveLayout,
+      });
+    };
+
+    const compactSpec = await loadSpec(compactEntry!, 'FF');
+    const sportsSpec = await loadSpec(sportsEntry!, 'FR');
+    const flat = createFlatAsphaltCollisionIndex(20_000, 20_000);
+    const radToDeg = 180 / Math.PI;
+
+    const accelToSpeed = (spec: typeof sportsSpec, targetKph: number) => {
+      const sim = new VehicleSimulation(spec, flat, {
+        initialPosition: { x: 0, y: spec.comHeightMeters + 0.02, z: 0 },
+        initialYawRad: 0,
+        transmissionMode: 'auto',
+      });
+      for (let i = 0; i < 40; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      const targetMps = targetKph / 3.6;
+      for (let i = 0; i < 120 * 25 && sim.getSnapshot().forwardSpeedMps < targetMps; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      return sim;
+    };
+
+    // 3. Progressive steering linearity @ 100 km/h + zero mild-steer squeal (25%/50% @ 80/120 km/h)
+    const sportsSteerAngles: number[] = [];
+    for (const steer of [0.15, 0.25, 0.5, 1.0]) {
+      const sim = accelToSpeed(sportsSpec, 100);
+      for (let i = 0; i < 120; i += 1) {
+        sim.stepFixed({ throttle: 0.35, brake: 0, handbrake: 0, steer }, FIXED_DT);
+      }
+      sportsSteerAngles.push(Math.abs(sim.getSnapshot().wheels[0].steerAngleRad) * radToDeg);
+    }
+    expect(sportsSteerAngles[1]!).toBeGreaterThan(sportsSteerAngles[0]! * 1.4);
+    expect(sportsSteerAngles[2]!).toBeGreaterThan(sportsSteerAngles[1]! * 1.6);
+    expect(sportsSteerAngles[3]!).toBeGreaterThan(sportsSteerAngles[2]! * 1.1);
+
+    for (const spec of [compactSpec, sportsSpec]) {
+      for (const speedKph of [80, 120]) {
+        for (const steer of [0.25, 0.5]) {
+          const sim = accelToSpeed(spec, speedKph);
+          let maxMildSqueal = 0;
+          for (let i = 0; i < 180; i += 1) {
+            sim.stepFixed({ throttle: 0.4, brake: 0, handbrake: 0, steer }, FIXED_DT);
+            const snap = sim.getSnapshot();
+            const sfx = computeVehicleSfxChannelTargets({
+              speedMps: snap.speedMps,
+              wheels: snap.wheels,
+            });
+            maxMildSqueal = Math.max(maxMildSqueal, sfx.tyreSquealGain);
+          }
+          expect(maxMildSqueal).toBeLessThanOrEqual(0.01);
+        }
+      }
+    }
+
+    // 4. Clean monotonic straight-wheel exit recovery after handbrake slide (zero opposite-sign tank-slapper)
+    for (const spec of [compactSpec, sportsSpec]) {
+      const sim = accelToSpeed(spec, 100);
+      for (let i = 0; i < 66; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 0, handbrake: 1, steer: 1 }, FIXED_DT);
+      }
+      const getBetaDeg = () => {
+        const snap = sim.getSnapshot();
+        const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+        return (
+          Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+          radToDeg
+        );
+      };
+      const initBetaDeg = getBetaDeg();
+      expect(Math.abs(initBetaDeg)).toBeGreaterThan(14);
+      let minOppBetaDeg = 0;
+      let settled = false;
+      for (let step = 1; step <= 220; step += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        const betaDeg = getBetaDeg();
+        const snap = sim.getSnapshot();
+        if (initBetaDeg > 0 && betaDeg < minOppBetaDeg) {
+          minOppBetaDeg = betaDeg;
+        }
+        if (Math.abs(betaDeg) < 1.2 && Math.abs(snap.angularVelocity.y * radToDeg) < 5) {
+          settled = true;
+          break;
+        }
+      }
+      expect(settled).toBe(true);
+      expect(Math.abs(minOppBetaDeg)).toBeLessThan(1.0);
+    }
+
+    // 5. Catalog Track #0 Seg 0 straight launch: open-diff stabilization eliminates sustained single-wheel peel
+    const track0 = new TrackAssetIndex(allEntries).listTracks()[0]!;
+    const tro = parseTro(
+      await gunzip(
+        await cachedSource.read(
+          track0.troEntry.address,
+          track0.troEntry.address + track0.troEntry.size,
+        ),
+      ),
+    );
+    const trackCol = new CollisionIndex(buildCollisionMesh(tro));
+    const segCenter = (idx: number) =>
+      troRawToEngineVec3(
+        tro.segments[idx]!.centerlineCenterRaw.x,
+        tro.segments[idx]!.centerlineCenterRaw.y,
+        tro.segments[idx]!.centerlineCenterRaw.z,
+      );
+    const p0 = segCenter(0);
+    const p1 = segCenter(tro.segments[0]!.nextSegment);
+    const yaw0 = Math.atan2(-(p1.x - p0.x), -(p1.z - p0.z));
+    const groundHit = trackCol.raycastWheelDown(
+      { x: p0.x, y: p0.y + 8, z: p0.z },
+      { x: 0, y: -1, z: 0 },
+      30,
+    );
+    expect(groundHit).not.toBeNull();
+
+    const trackSim = new VehicleSimulation(sportsSpec, trackCol, {
+      initialPosition: { x: p0.x, y: groundHit!.point.y + sportsSpec.comHeightMeters + 0.02, z: p0.z },
+      initialYawRad: yaw0,
+      transmissionMode: 'auto',
+    });
+    let squealAfter45Ticks = 0;
+    let maxLrSlipDeltaAfter45 = 0;
+    for (let i = 0; i < 600; i += 1) {
+      trackSim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      const snap = trackSim.getSnapshot();
+      if (snap.speedKph >= 45) {
+        const sfx = computeVehicleSfxChannelTargets({
+          speedMps: snap.speedMps,
+          wheels: snap.wheels,
+        });
+        if (sfx.tyreSquealGain > 0.01) {
+          squealAfter45Ticks += 1;
+        }
+        maxLrSlipDeltaAfter45 = Math.max(
+          maxLrSlipDeltaAfter45,
+          Math.abs(snap.wheels[2].slipRatio - snap.wheels[3].slipRatio),
+        );
+      }
+    }
+    expect(squealAfter45Ticks * FIXED_DT).toBeLessThan(0.8);
+    expect(maxLrSlipDeltaAfter45).toBeLessThan(0.4);
   }, 60_000);
 });

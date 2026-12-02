@@ -5,11 +5,14 @@ import {
   buildCarPhysicsSpec,
 } from '../../src/physics/carSpec';
 import {
+  AUTO_MIN_SHIFT_HYSTERESIS_RPM,
   AUTO_REVERSE_HOLD_SECONDS,
   AUTO_SHIFT_COOLDOWN_SECONDS,
   AUTO_UPSHIFT_HANG_TIME_SECONDS,
+  AUTO_UPSHIFT_MIN_REDLINE_FRACTION,
   AUTO_UPSHIFT_PARTIAL_THROTTLE_HOLD_SECONDS,
   AUTO_UPSHIFT_RPM_FRACTION,
+  computeAutoWotUpshiftRpm,
   createDrivetrainState,
   getGearRatio,
   resolveDrivetrainPedals,
@@ -681,5 +684,110 @@ describe('Drivetrain model (M9.5)', () => {
     }
     expect(partialState.gear).toBe(2);
     expect(partialState.highRpmHangTimer).toBe(0);
+  });
+
+  it('computes safe torque-crossover WOT upshift RPMs across gears and edge-case ratios/curves (M11.9)', () => {
+    const baseSpec = createTestSpec();
+    const g1Shift = computeAutoWotUpshiftRpm(baseSpec, 1);
+    const g2Shift = computeAutoWotUpshiftRpm(baseSpec, 2);
+    const g3Shift = computeAutoWotUpshiftRpm(baseSpec, 3);
+    const g4Shift = computeAutoWotUpshiftRpm(baseSpec, 4);
+    const hardCap = baseSpec.engine.redlineRpm * AUTO_UPSHIFT_RPM_FRACTION;
+
+    // Upper gears upshift progressively earlier near torque crossover instead of lingering near redline
+    expect(g1Shift).toBeLessThanOrEqual(hardCap + 1e-6);
+    expect(g4Shift).toBeLessThan(g1Shift);
+    expect(g4Shift).toBeLessThanOrEqual(g3Shift);
+    expect(g3Shift).toBeLessThanOrEqual(g2Shift);
+    expect(g4Shift).toBeGreaterThanOrEqual(baseSpec.engine.redlineRpm * AUTO_UPSHIFT_MIN_REDLINE_FRACTION - 1);
+
+    // Wide gear ratio and flat torque curve stay safely bounded above idle + post-shift downshift hysteresis
+    const wideSpec = createTestSpec({ gearRatios: [4.5, 2.0, 1.15, 0.72] });
+    const flatCurveSpec = {
+      ...baseSpec,
+      engine: {
+        ...baseSpec.engine,
+        torqueCurve: [
+          { rpm: 1000, torqueNm: 260 },
+          { rpm: 4000, torqueNm: 260 },
+          { rpm: 7000, torqueNm: 260 },
+          { rpm: 7500, torqueNm: 260 },
+        ],
+      },
+    };
+    for (const edgeSpec of [wideSpec, flatCurveSpec]) {
+      const nGears = edgeSpec.drivetrain.gearRatios.length;
+      for (let g = 1; g < nGears; g += 1) {
+        const up = computeAutoWotUpshiftRpm(edgeSpec, g);
+        const ratioStep =
+          Math.abs(getGearRatio(edgeSpec, g + 1)) / Math.abs(getGearRatio(edgeSpec, g));
+        expect(Number.isFinite(up)).toBe(true);
+        expect(up).toBeLessThanOrEqual(edgeSpec.engine.redlineRpm * AUTO_UPSHIFT_RPM_FRACTION + 1e-6);
+        expect(up).toBeGreaterThanOrEqual(edgeSpec.engine.idleRpm + 1000);
+        expect(up * ratioStep).toBeGreaterThan(
+          edgeSpec.engine.idleRpm + AUTO_MIN_SHIFT_HYSTERESIS_RPM * 0.5,
+        );
+      }
+    }
+  });
+
+  it('stabilizes straight-line open-diff wheelspin while preserving cornering open-diff split and LSD distinction (M11.9)', () => {
+    const openSpec = createTestSpec({ driveLayout: 'FR', differentialKind: 'open' });
+    const lsdSpec = createTestSpec({
+      driveLayout: 'FR',
+      differentialKind: 'lsd',
+      lsdLockingFactor: 0.5,
+    });
+
+    // Straight-line with one wheel spinning faster (deltaOmega = 18 rad/s > deadband):
+    // open diff applies subtle stabilizing transfer, strictly weaker than LSD
+    const openStraight = createDrivetrainState(openSpec, 'manual');
+    const lsdStraight = createDrivetrainState(lsdSpec, 'manual');
+    openStraight.engineRpm = 4500;
+    lsdStraight.engineRpm = 4500;
+    stepDrivetrain(
+      openStraight,
+      openSpec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0 },
+      [20, 20, 38, 20],
+      6,
+      FIXED_DT,
+    );
+    stepDrivetrain(
+      lsdStraight,
+      lsdSpec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0 },
+      [20, 20, 38, 20],
+      6,
+      FIXED_DT,
+    );
+    const openStraightDiff = openStraight.wheelDriveTorquesNm[3] - openStraight.wheelDriveTorquesNm[2];
+    const lsdStraightDiff = lsdStraight.wheelDriveTorquesNm[3] - lsdStraight.wheelDriveTorquesNm[2];
+    expect(openStraightDiff).toBeGreaterThan(20);
+    expect(lsdStraightDiff).toBeGreaterThan(openStraightDiff * 1.5);
+
+    // Cornering (steer = 0.5): open diff fades stabilization completely back to 50/50 split while LSD stays active
+    const openCorner = createDrivetrainState(openSpec, 'manual');
+    const lsdCorner = createDrivetrainState(lsdSpec, 'manual');
+    openCorner.engineRpm = 4500;
+    lsdCorner.engineRpm = 4500;
+    stepDrivetrain(
+      openCorner,
+      openSpec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0.5 },
+      [20, 20, 38, 20],
+      6,
+      FIXED_DT,
+    );
+    stepDrivetrain(
+      lsdCorner,
+      lsdSpec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0.5 },
+      [20, 20, 38, 20],
+      6,
+      FIXED_DT,
+    );
+    expect(openCorner.wheelDriveTorquesNm[3]).toBeCloseTo(openCorner.wheelDriveTorquesNm[2], 6);
+    expect(lsdCorner.wheelDriveTorquesNm[3] - lsdCorner.wheelDriveTorquesNm[2]).toBeGreaterThan(200);
   });
 });

@@ -109,6 +109,8 @@ export interface VehicleSfxWheelInput {
   readonly slipRatio: number;
   readonly slipAngleRad: number;
   readonly surfaceType: PhysicsSurfaceType;
+  /** Optional vertical contact load (N) used to attenuate unloaded single-wheel squeal spikes. */
+  readonly normalForce?: number;
 }
 
 export interface VehicleSfxUpdateParams {
@@ -307,6 +309,17 @@ export function computeVehicleSfxChannelTargets(params: VehicleSfxUpdateParams):
   let kerbWheels = 0;
   const wheelCount = Math.max(1, params.wheels.length);
 
+  let normalForceSum = 0;
+  let normalForceCount = 0;
+  for (const w of params.wheels) {
+    if (w.grounded && w.normalForce !== undefined && Number.isFinite(w.normalForce) && w.normalForce > 0) {
+      normalForceSum += w.normalForce;
+      normalForceCount += 1;
+    }
+  }
+  const avgGroundedNormalForce =
+    normalForceCount > 0 ? Math.max(1200, normalForceSum / normalForceCount) : 0;
+
   for (const w of params.wheels) {
     if (!w.grounded) {
       continue;
@@ -315,10 +328,15 @@ export function computeVehicleSfxChannelTargets(params: VehicleSfxUpdateParams):
     const slipAngleDeg = Number.isFinite(w.slipAngleRad)
       ? Math.abs(w.slipAngleRad) * (180 / Math.PI)
       : 0;
-    // Normalize longitudinal slip (> 0.14) and lateral slip angle (> 6.0 deg) for progressive squeal onset.
-    const longIntensity = clamp01((slipRatioMag - 0.14) / 0.45);
-    const latIntensity = clamp01((slipAngleDeg - 6.0) / 13.5);
-    const combinedSlip = Math.max(longIntensity, latIntensity);
+    // Gate squeal past normal peak traction (longitudinal > 0.28, lateral > 7.8 deg) so straight
+    // acceleration and mild steering stay silent while limit cornering and drifts sound expressive.
+    const longIntensity = clamp01((slipRatioMag - 0.28) / 0.32);
+    const latIntensity = clamp01((slipAngleDeg - 7.8) / 8.2);
+    const loadWeight =
+      w.normalForce !== undefined && Number.isFinite(w.normalForce) && avgGroundedNormalForce > 0
+        ? clamp01(w.normalForce / (avgGroundedNormalForce * 0.75))
+        : 1.0;
+    const combinedSlip = Math.max(longIntensity, latIntensity) * loadWeight;
 
     if (w.surfaceType === 'asphalt') {
       asphaltSlipPeak = Math.max(asphaltSlipPeak, combinedSlip);
@@ -335,8 +353,8 @@ export function computeVehicleSfxChannelTargets(params: VehicleSfxUpdateParams):
   }
 
   const speedGate = clamp01((speedMps - 1.5) / 3.5);
-  const shapedSlip = asphaltSlipPeak > 0 ? Math.pow(asphaltSlipPeak, 0.85) : 0;
-  const tyreSquealGain = clamp01(shapedSlip * speedGate) * 0.58;
+  const shapedSlip = asphaltSlipPeak > 0 ? Math.pow(asphaltSlipPeak, 1.25) : 0;
+  const tyreSquealGain = clamp01(shapedSlip * speedGate) * 0.6;
   // Couple pitch to both road speed and slip intensity so cornering squeal breathes organically.
   const tyreSquealPitch = 0.86 + speedNorm * 0.14 + asphaltSlipPeak * 0.22;
 

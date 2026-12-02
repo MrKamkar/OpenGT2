@@ -171,12 +171,12 @@ export function computeTyreForces(input: TyreForceInput): TyreForceOutput {
   let lateralE = Math.min(0.45, input.compound.pacejkaE);
   let lateralPeakScale = 1.0;
   if (input.axle === 'front') {
-    lateralB = input.compound.pacejkaB * 1.66;
+    lateralB = input.compound.pacejkaB * 1.7;
     lateralC = Math.min(1.34, input.compound.pacejkaC);
     lateralE = Math.min(-0.02, input.compound.pacejkaE);
     lateralPeakScale = TYRE_FRONT_LATERAL_PEAK_SCALE;
   } else if (input.axle === 'rear') {
-    lateralB = input.compound.pacejkaB * 1.72;
+    lateralB = input.compound.pacejkaB * 1.74;
     lateralC = Math.min(1.3, input.compound.pacejkaC);
     lateralE = -0.1;
     lateralPeakScale = TYRE_REAR_LATERAL_PEAK_SCALE;

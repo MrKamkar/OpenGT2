@@ -1,3 +1,4 @@
+import { computeMaxSteeringForSpeed } from '../core/input';
 import { GRAVITY_MPS2, type CarPhysicsSpec } from './carSpec';
 import { type CollisionIndex } from './collisionIndex';
 import {
@@ -114,16 +115,6 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   }
   const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
   return t * t * (3 - 2 * t);
-}
-
-function softLimitSlip(slip: number, limit: number): number {
-  const linearKnee = limit * 0.72;
-  const absSlip = Math.abs(slip);
-  if (absSlip <= linearKnee) {
-    return slip;
-  }
-  const headroom = Math.max(1e-4, limit - linearKnee);
-  return Math.sign(slip) * (linearKnee + headroom * Math.tanh((absSlip - linearKnee) / headroom));
 }
 
 /**
@@ -441,14 +432,21 @@ export class VehicleSimulation {
         1.8,
         Math.abs((this.spec.wheels[2]?.localPosition.z ?? 1.3) - (this.spec.wheels[0]?.localPosition.z ?? -1.3)),
       );
-      const latAccelTarget = this.spec.tyres.front.peakMuAsphalt * GRAVITY_MPS2 * 1.24;
+      const latAccelTarget = this.spec.tyres.front.peakMuAsphalt * GRAVITY_MPS2 * 1.25;
       const speedClamped = Math.max(forwardSpeedMps, 6.0);
-      const alphaMarginRad = clamp(0.76 / speedClamped, 0.029, 0.052);
+      const alphaMarginRad = clamp(0.79 / speedClamped, 0.03, 0.055);
       const maxWheelSteerRad = Math.min(
         this.spec.maxSteerAngleRad,
         (wheelbaseMeters * latAccelTarget) / (speedClamped * speedClamped) + alphaMarginRad,
       );
-      const cappedSteerRad = softLimitSlip(rawSteerAngleRad, maxWheelSteerRad);
+      // Map steering progressively across maxWheelSteerRad relative to InputManager's speed scale
+      // so partial steering retains full modulation instead of saturating at ~15% input.
+      const inputSpeedScale = Math.max(
+        0.2,
+        computeMaxSteeringForSpeed(Math.max(0, forwardSpeedMps)),
+      );
+      const normalizedSteer = clamp(steer / inputSpeedScale, -1, 1);
+      const cappedSteerRad = normalizedSteer * maxWheelSteerRad;
       const counterFade = 1 - smoothstep(0.03, 0.15, -steer * preStepBodySlipRad);
       const capWeight = speedBlend * hbBlend * counterFade;
       shapedSteerAngleRad = rawSteerAngleRad * (1 - capWeight) + cappedSteerRad * capWeight;
@@ -458,11 +456,16 @@ export class VehicleSimulation {
         const releaseFactor = 1 - smoothstep(0.02, 0.25, Math.abs(steer));
         const counterFactor = smoothstep(0.02, 0.12, -steer * preStepBodySlipRad);
         const assistMix = Math.max(releaseFactor, counterFactor);
-        const csaThreshold = 0.26 - 0.13 * assistMix;
+        const csaThreshold = 0.26 - 0.12 * assistMix;
         const csaRamp = smoothstep(csaThreshold, csaThreshold + 0.3, Math.abs(preStepBodySlipRad));
-        const csaWeight = csaRamp * (0.25 + 0.45 * assistMix) * csaSpeedBlend * hbBlend;
+        // Keep hands-off CSA subtle so front tyres retain restoring lateral bite instead of
+        // zeroing front slip angle and crabbing sideways after straightening wheels.
+        const csaTargetWeight =
+          0.18 + 0.06 * releaseFactor + 0.44 * counterFactor * (1 - releaseFactor);
+        const csaWeight = csaRamp * csaTargetWeight * csaSpeedBlend * hbBlend;
+        const csaAngle = clamp(-preStepBodySlipRad, -0.22, 0.22);
         shapedSteerAngleRad =
-          shapedSteerAngleRad * (1 - csaWeight) + -preStepBodySlipRad * csaWeight;
+          shapedSteerAngleRad * (1 - csaWeight) + csaAngle * csaWeight;
       }
     }
 
@@ -475,7 +478,7 @@ export class VehicleSimulation {
       Math.abs(shapedSteerAngleRad) < Math.abs(this.currentSteerAngleRad) ||
       shapedSteerAngleRad * this.currentSteerAngleRad < 0 ||
       handbrake > 0.1;
-    const turnInRackRate = 3.9 - 2.2 * smoothstep(14.0, 42.0, forwardSpeedMps);
+    const turnInRackRate = 4.2 - 1.8 * smoothstep(14.0, 42.0, forwardSpeedMps);
     const maxRackStep =
       (isReturningOrCountering ? MAX_STEER_RACK_RATE_RAD_S : turnInRackRate) * dt;
     const steerAngleRad = clamp(
@@ -490,6 +493,25 @@ export class VehicleSimulation {
     const frontSlipAvg = (this.wheelSlipRatios[0] + this.wheelSlipRatios[1]) * 0.5;
     const rearSlipAvg = (this.wheelSlipRatios[2] + this.wheelSlipRatios[3]) * 0.5;
     const drivenSlipRatio = frontSlipAvg * frontSplit + rearSlipAvg * rearSplit;
+    const frontSlipMax = Math.max(this.wheelSlipRatios[0], this.wheelSlipRatios[1]);
+    const rearSlipMax = Math.max(this.wheelSlipRatios[2], this.wheelSlipRatios[3]);
+    const maxDrivenSlipRatio =
+      frontSplit > 0.01 && rearSplit > 0.01
+        ? Math.max(frontSlipMax, rearSlipMax)
+        : frontSplit > 0.5
+          ? frontSlipMax
+          : rearSlipMax;
+    // Engage progressive traction modulation on straightened-wheel slide recovery (from ~3 deg slip)
+    // and only at deep oversteer (> ~11 deg) while steering, keeping Space drift initiation crisp.
+    const centerRecoveryBlend = 1 - smoothstep(0.04, 0.25, Math.abs(steer));
+    const exitSlipDemand =
+      centerRecoveryBlend * smoothstep(0.05, 0.16, Math.abs(preStepBodySlipRad));
+    const cornerSlipDemand = smoothstep(0.2, 0.34, Math.abs(preStepBodySlipRad));
+    const corneringTractionDemand = clamp(
+      Math.max(exitSlipDemand, cornerSlipDemand) * (1 - smoothstep(0.0, 0.2, handbrake)),
+      0,
+      1,
+    );
 
     stepDrivetrain(
       this.drivetrain,
@@ -511,6 +533,8 @@ export class VehicleSimulation {
       forwardSpeedMps,
       dt,
       drivenSlipRatio,
+      corneringTractionDemand,
+      maxDrivenSlipRatio,
     );
 
     const effectiveBrake = this.drivetrain.effectiveBrake;
@@ -705,33 +729,41 @@ export class VehicleSimulation {
     const hbDampFade = 1 - smoothstep(0.0, 0.2, handbrake);
     if (groundedCount >= 2 && hbDampFade > 0 && forwardSpeedMps > 3.0) {
       const yawRate = this.body.angularVelocity.y;
-      if (Math.abs(yawRate) > 1e-4) {
-        const frontSlipAbs =
-          (Math.abs(this.wheelSlipAngles[0]) + Math.abs(this.wheelSlipAngles[1])) * 0.5;
-        const rearSlipAbs =
-          (Math.abs(this.wheelSlipAngles[2]) + Math.abs(this.wheelSlipAngles[3])) * 0.5;
-        const absBodySlip = Math.abs(preStepBodySlipRad);
-        const oversteerExcess = Math.max(0, rearSlipAbs - frontSlipAbs - 0.06);
+      const frontSlipAbs =
+        (Math.abs(this.wheelSlipAngles[0]) + Math.abs(this.wheelSlipAngles[1])) * 0.5;
+      const rearSlipAbs =
+        (Math.abs(this.wheelSlipAngles[2]) + Math.abs(this.wheelSlipAngles[3])) * 0.5;
+      const absBodySlip = Math.abs(preStepBodySlipRad);
+      const oversteerExcess = Math.max(0, rearSlipAbs - frontSlipAbs - 0.06);
 
-        const centerBlend = 1 - smoothstep(0.02, 0.22, Math.abs(steer));
-        const centerGain = 2.0 * centerBlend;
-        const counterBlend = smoothstep(0.02, 0.15, -steer * yawRate);
-        const counterGain = 2.2 * counterBlend;
-        const excessSlipGain =
-          smoothstep(0.22, 0.44, absBodySlip) * 1.8 +
-          smoothstep(0.05, 0.22, oversteerExcess) * smoothstep(0.16, 0.3, absBodySlip) * 1.6;
-        const gain = Math.min(2.6, Math.max(centerGain, counterGain) + excessSlipGain) * hbDampFade;
+      const centerBlend = 1 - smoothstep(0.02, 0.22, Math.abs(steer));
+      const centerGain = 3.6 * centerBlend;
+      const counterBlend = smoothstep(0.02, 0.15, -steer * yawRate);
+      const counterGain = 2.5 * counterBlend;
+      const excessSlipGain =
+        smoothstep(0.22, 0.44, absBodySlip) * 1.8 +
+        smoothstep(0.05, 0.22, oversteerExcess) * smoothstep(0.16, 0.3, absBodySlip) * 1.6;
+      const gain = Math.min(3.8, Math.max(centerGain, counterGain) + excessSlipGain) * hbDampFade;
 
-        if (gain > 0) {
-          const speedFactor = clamp(forwardSpeedMps / 25, 0.35, 1.4);
-          const maxAccel = 6.0 * this.spec.inertiaLocal.y;
-          const yawStabilityTorque = clamp(
-            -yawRate * gain * speedFactor * this.spec.inertiaLocal.y,
-            -maxAccel,
-            maxAccel,
-          );
-          applyWorldTorque(this.body, { x: 0, y: yawStabilityTorque, z: 0 });
-        }
+      // On straightened wheels (centerBlend), damp toward an overdamped slip-aligning target yaw
+      // rate (-k * beta: +beta means nose left of velocity -> -yawRate aligns nose onto velocity)
+      // so exits settle monotonically to beta -> 0 without sideways crabbing or tank-slappers.
+      const alignBlend = centerBlend * smoothstep(0.015, 0.06, absBodySlip) * hbDampFade;
+      const yawTarget =
+        alignBlend > 0
+          ? -clamp(preStepBodySlipRad * 0.85, -0.65, 0.65) * alignBlend
+          : 0;
+      const yawError = yawRate - yawTarget;
+
+      if (gain > 0 && Math.abs(yawError) > 1e-4) {
+        const speedFactor = clamp(forwardSpeedMps / 25, 0.45, 1.4);
+        const maxAccel = 8.0 * this.spec.inertiaLocal.y;
+        const yawStabilityTorque = clamp(
+          -yawError * gain * speedFactor * this.spec.inertiaLocal.y,
+          -maxAccel,
+          maxAccel,
+        );
+        applyWorldTorque(this.body, { x: 0, y: yawStabilityTorque, z: 0 });
       }
     }
     integrateRigidBody(this.body, this.rbParams, dt);
