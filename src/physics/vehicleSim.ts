@@ -166,6 +166,50 @@ export function stabilizeChassisTilt(
   return vec3Add(angularVelocity, vec3Scale(axis, nextWAxis - wAxis));
 }
 
+export interface TyreForceApplicationHeights {
+  readonly lateralLiftMeters: number;
+  readonly antiDiveLiftMeters: number;
+  readonly antiSquatLiftMeters: number;
+}
+
+/**
+ * Computes effective roll-center + glasshouse-CoG lateral lift and pitch anti-dive/anti-squat
+ * force application offsets along `contactNormal` without altering `CarPhysicsSpec`.
+ */
+export function computeTyreForceApplicationHeights(
+  spec: CarPhysicsSpec,
+): TyreForceApplicationHeights {
+  const frontTrack = Math.abs(spec.wheels[1].localPosition.x - spec.wheels[0].localPosition.x);
+  const rearTrack = Math.abs(spec.wheels[3].localPosition.x - spec.wheels[2].localPosition.x);
+  const avgTrack = Math.max(0.8, 0.5 * (frontTrack + rearTrack));
+  const avgWheelRadius =
+    0.25 *
+    (spec.wheels[0].radiusMeters +
+      spec.wheels[1].radiusMeters +
+      spec.wheels[2].radiusMeters +
+      spec.wheels[3].radiusMeters);
+
+  // Tall cabins are mostly hollow glasshouse above the beltline; drivetrain/chassis mass stays low.
+  const effectiveComH = Math.min(
+    spec.comHeightMeters,
+    0.44 + 0.14 * Math.max(0, spec.heightMeters - 1.25),
+  );
+  const tallness = clamp((spec.heightMeters / avgTrack - 0.9) / 0.55, 0, 1);
+  const rollCenterH = clamp(0.2 * avgWheelRadius + 0.02 * tallness, 0.05, 0.12);
+  const effectiveRollArm = Math.min(Math.max(0.18, effectiveComH - rollCenterH), 0.46 * avgTrack);
+  const lateralLiftMeters = clamp(
+    spec.comHeightMeters - effectiveRollArm,
+    0,
+    spec.comHeightMeters * 0.72,
+  );
+
+  return {
+    lateralLiftMeters,
+    antiDiveLiftMeters: spec.comHeightMeters * 0.32,
+    antiSquatLiftMeters: spec.comHeightMeters * 0.15,
+  };
+}
+
 export interface WheelSimulationSnapshot {
   readonly grounded: boolean;
   readonly compression: number;
@@ -220,6 +264,7 @@ export class VehicleSimulation {
   private readonly spec: CarPhysicsSpec;
   private readonly collisionIndex: CollisionIndex;
   private readonly rbParams: RigidBodyParams;
+  private readonly tyreForceHeights: TyreForceApplicationHeights;
   private readonly loop: FixedTimestepLoop;
 
   private body: RigidBodyState;
@@ -246,6 +291,7 @@ export class VehicleSimulation {
     this.spec = spec;
     this.collisionIndex = collisionIndex;
     this.rbParams = createRigidBodyParamsFromSpec(spec);
+    this.tyreForceHeights = computeTyreForceApplicationHeights(spec);
     this.loop = new FixedTimestepLoop({
       fixedDt: options.fixedDt ?? FIXED_DT,
       maxFrameDt: options.maxFrameDt ?? MAX_FRAME_DT,
@@ -389,7 +435,7 @@ export class VehicleSimulation {
       );
       const latAccelTarget = this.spec.tyres.front.peakMuAsphalt * GRAVITY_MPS2 * 1.18;
       const speedClamped = Math.max(forwardSpeedMps, 6.0);
-      const alphaMarginRad = clamp(0.56 / speedClamped, 0.0155, 0.045);
+      const alphaMarginRad = clamp(0.55 / speedClamped, 0.022, 0.044);
       const maxWheelSteerRad = Math.min(
         this.spec.maxSteerAngleRad,
         (wheelbaseMeters * latAccelTarget) / (speedClamped * speedClamped) + alphaMarginRad,
@@ -581,11 +627,25 @@ export class VehicleSimulation {
       this.wheelLongForces[i] = tyreOut.longitudinalForceN;
       this.wheelLatForces[i] = tyreOut.lateralForceN;
 
-      const worldTyreForce = vec3Add(
-        vec3Scale(contactForward, tyreOut.longitudinalForceN),
-        vec3Scale(contactRight, tyreOut.lateralForceN),
+      const lateralPoint = vec3Add(
+        susp.contactPoint,
+        vec3Scale(normal, this.tyreForceHeights.lateralLiftMeters),
       );
-      applyWorldForceAtPoint(this.body, worldTyreForce, susp.contactPoint);
+      const longLift =
+        tyreOut.longitudinalForceN < 0
+          ? this.tyreForceHeights.antiDiveLiftMeters
+          : this.tyreForceHeights.antiSquatLiftMeters;
+      const longPoint = vec3Add(susp.contactPoint, vec3Scale(normal, longLift));
+      applyWorldForceAtPoint(
+        this.body,
+        vec3Scale(contactRight, tyreOut.lateralForceN),
+        lateralPoint,
+      );
+      applyWorldForceAtPoint(
+        this.body,
+        vec3Scale(contactForward, tyreOut.longitudinalForceN),
+        longPoint,
+      );
 
       // When ABS is On, modulate per-wheel footbrake torque with steering-aware slip targets and floored CBC;
       // when ABS is Off, apply raw unmodulated footbrake torque. Rear handbrake stays strictly unmodulated.

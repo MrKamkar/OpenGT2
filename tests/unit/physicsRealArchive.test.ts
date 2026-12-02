@@ -49,7 +49,10 @@ import {
   getDrivenWheelRadiusMeters,
   getGearRatio,
   quatRotateVec3,
+  vec3Dot,
 } from '../../src/physics';
+import { InputManager } from '../../src/core/input';
+import { DriveControlAdapter } from '../../src/physics/driveControls';
 import {
   CAR_WHEEL_CDP_PALETTE_INDEX,
   OrbitCamera,
@@ -1635,5 +1638,203 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
     expect(unfiltered.maxNormalForce).toBeGreaterThan(10000);
     expect(filtered.maxDeltaY).toBeLessThan(0.025);
     expect(filtered.maxNormalForce).toBeLessThan(6000);
+  }, 60_000);
+
+  it('keeps stock GT2.VOL street cars planted with positive understeer across FF/4WD/FR (M9.37)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const cars = catalog.listCars();
+    const assetIndex = buildCarAssetIndex(allEntries);
+
+    const pickStreetCar = (minPs: number, maxPs: number) =>
+      cars.find(
+        (c) =>
+          c.carData.specialCar === 0 &&
+          c.engine !== null &&
+          c.dimensions !== null &&
+          c.engine.ps >= minPs &&
+          c.engine.ps <= maxPs &&
+          c.dimensions.height < 1450 &&
+          assetIndex.resolve(c.carId).dayModel !== null,
+      );
+
+    const streetSamples = [pickStreetCar(85, 115), pickStreetCar(240, 280)];
+    expect(streetSamples[0]).toBeDefined();
+    expect(streetSamples[1]).toBeDefined();
+
+    const flat = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+
+    for (const carEntry of streetSamples) {
+      const assets = assetIndex.resolve(carEntry!.carId);
+      const cdoBytes = await gunzip(
+        await cachedSource.read(assets.dayModel!.address, assets.dayModel!.address + assets.dayModel!.size),
+      );
+      const carModel = buildCarModel(parseCdo(cdoBytes));
+
+      for (const layout of ['FF', '4WD', 'FR'] as const) {
+        const spec = buildCarPhysicsSpec(carEntry!, { carModel, driveLayout: layout });
+        for (const coast of [false, true]) {
+          const input = new InputManager({ initialContext: 'race' });
+          const adapter = new DriveControlAdapter({
+            inputManager: input,
+            gamepadProvider: () => [],
+          });
+          const sim = new VehicleSimulation(spec, flat, {
+            initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+          });
+          input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+          for (let i = 0; i < 3600 && sim.getSnapshot().speedKph < 100; i += 1) {
+            sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+          }
+          if (coast) {
+            input.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+          }
+          input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+          let maxBetaDeg = 0;
+          let sumSlipDiff = 0;
+          let steadySamples = 0;
+          for (let i = 0; i < 240; i += 1) {
+            sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+            const snap = sim.getSnapshot();
+            const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+            const betaDeg = Math.abs(
+              Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+                radToDeg,
+            );
+            maxBetaDeg = Math.max(maxBetaDeg, betaDeg);
+            if (i >= 60) {
+              const af =
+                0.5 *
+                (Math.abs(snap.wheels[0].slipAngleRad) + Math.abs(snap.wheels[1].slipAngleRad)) *
+                radToDeg;
+              const ar =
+                0.5 *
+                (Math.abs(snap.wheels[2].slipAngleRad) + Math.abs(snap.wheels[3].slipAngleRad)) *
+                radToDeg;
+              sumSlipDiff += af - ar;
+              steadySamples += 1;
+            }
+          }
+
+          expect(maxBetaDeg).toBeLessThan(8);
+          expect(sumSlipDiff / Math.max(1, steadySamples)).toBeGreaterThan(1.0);
+        }
+      }
+    }
+  }, 60_000);
+
+  it('keeps the tallest narrowest GT2.VOL kei-class vehicles 4-wheel grounded with < 15 deg roll in 60-90 km/h turns (M9.37)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const cars = catalog.listCars();
+    const assetIndex = buildCarAssetIndex(allEntries);
+
+    const candidates: {
+      readonly catalogIndex: number;
+      readonly ssf: number;
+      readonly hwRatio: number;
+      readonly spec: ReturnType<typeof buildCarPhysicsSpec>;
+    }[] = [];
+
+    for (let idx = 0; idx < cars.length; idx += 1) {
+      const car = cars[idx]!;
+      if (car.dimensions === null || car.engine === null) continue;
+      if (car.dimensions.height < 1600) continue;
+      const assets = assetIndex.resolve(car.carId);
+      if (assets.dayModel === null) continue;
+      const cdoBytes = await gunzip(
+        await cachedSource.read(assets.dayModel.address, assets.dayModel.address + assets.dayModel.size),
+      );
+      const spec = buildCarPhysicsSpec(car, {
+        carModel: buildCarModel(parseCdo(cdoBytes)),
+        driveLayout: '4WD',
+      });
+      const track =
+        0.5 *
+        (Math.abs(spec.wheels[1].localPosition.x - spec.wheels[0].localPosition.x) +
+          Math.abs(spec.wheels[3].localPosition.x - spec.wheels[2].localPosition.x));
+      const ssf = track / (2 * spec.comHeightMeters);
+      const hwRatio = spec.heightMeters / spec.widthMeters;
+      if (ssf < 1.05) {
+        candidates.push({ catalogIndex: idx, ssf, hwRatio, spec });
+      }
+    }
+
+    candidates.sort((a, b) => a.ssf - b.ssf || b.hwRatio - a.hwRatio);
+    expect(candidates.length).toBeGreaterThanOrEqual(3);
+
+    const flat = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+    let verifiedKeiCount = 0;
+
+    for (const candidate of candidates) {
+      if (verifiedKeiCount >= 3) break;
+      const spec = candidate.spec;
+
+      // Skip entries whose stock curve cannot reach 60 km/h cleanly under straight throttle
+      const probeSim = new VehicleSimulation(spec, flat, {
+        initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+      });
+      for (let i = 0; i < 3600 && probeSim.getSnapshot().speedKph < 90; i += 1) {
+        probeSim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      if (probeSim.getSnapshot().speedKph < 88) {
+        continue;
+      }
+
+      verifiedKeiCount += 1;
+      for (const targetKph of [60, 90]) {
+        const input = new InputManager({ initialContext: 'race' });
+        const adapter = new DriveControlAdapter({
+          inputManager: input,
+          gamepadProvider: () => [],
+        });
+        const sim = new VehicleSimulation(spec, flat, {
+          initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+        });
+        for (let i = 0; i < 3600 && sim.getSnapshot().speedKph < targetKph; i += 1) {
+          sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        }
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+        let minGrounded = 4;
+        let maxRollDeg = 0;
+        for (let i = 0; i < 240; i += 1) {
+          sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+          const snap = sim.getSnapshot();
+          minGrounded = Math.min(minGrounded, snap.wheels.filter((w) => w.grounded).length);
+          const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+          const up = quatRotateVec3(snap.pose.orientation, VEC3_UP);
+          maxRollDeg = Math.max(maxRollDeg, Math.abs(Math.atan2(right.y, up.y) * radToDeg));
+        }
+
+        expect(minGrounded).toBe(4);
+        expect(maxRollDeg).toBeGreaterThanOrEqual(3.5);
+        expect(maxRollDeg).toBeLessThan(15);
+      }
+    }
+
+    expect(verifiedKeiCount).toBe(3);
   }, 60_000);
 });

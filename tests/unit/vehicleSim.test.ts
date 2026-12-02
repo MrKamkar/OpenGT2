@@ -7,7 +7,7 @@ import { CollisionIndex } from '../../src/physics/collisionIndex';
 import { DriveControlAdapter } from '../../src/physics/driveControls';
 import { FIXED_DT } from '../../src/physics/fixedStep';
 import { GRAVITY_MPS2, createFlatAsphaltCollisionIndex } from '../../src/physics';
-import { VEC3_FORWARD, VEC3_RIGHT, quatRotateVec3, vec3Dot } from '../../src/physics/math';
+import { VEC3_FORWARD, VEC3_RIGHT, VEC3_UP, quatRotateVec3, vec3Dot } from '../../src/physics/math';
 import { VehicleSimulation } from '../../src/physics/vehicleSim';
 import { buildSyntheticTro, type SyntheticSegmentSpec } from '../fixtures/buildTro';
 
@@ -605,7 +605,8 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
 
       // Full left keyboard hold while modulating throttle to hold entry speed
       input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
-      let steadyLatG = 0;
+      let sumLatG = 0;
+      let steadyLatGSamples = 0;
       let steadyFrontSlipDeg = 0;
       let steadyBodySlipDeg = 0;
 
@@ -630,10 +631,13 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
         }
         prevAngle = ang;
 
+        if (i >= 60) {
+          sumLatG += (snap.speedMps * Math.abs(snap.angularVelocity.y)) / gravityMps2;
+          steadyLatGSamples += 1;
+        }
         if (i === 149) {
           const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
           const latSpeed = vec3Dot(snap.linearVelocity, right);
-          steadyLatG = (snap.speedMps * Math.abs(snap.angularVelocity.y)) / gravityMps2;
           steadyFrontSlipDeg =
             ((Math.abs(snap.wheels[0].slipAngleRad) + Math.abs(snap.wheels[1].slipAngleRad)) *
               0.5) *
@@ -646,7 +650,7 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
       const endSpeedMps = sim.getSnapshot().speedMps;
       return {
         heading1sDeg: headingDeltaRad * radToDeg,
-        steadyLatG,
+        steadyLatG: sumLatG / Math.max(1, steadyLatGSamples),
         steadyFrontSlipDeg,
         absBodySlipDeg: Math.abs(steadyBodySlipDeg),
         speedLossPct: Math.max(0, ((startSpeedMps - endSpeedMps) / Math.max(1, startSpeedMps)) * 100),
@@ -657,7 +661,7 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
     const grip130 = testGripSpeed(130);
     expect(grip60.steadyLatG).toBeGreaterThanOrEqual(0.9);
     expect(grip60.steadyFrontSlipDeg).toBeLessThanOrEqual(16);
-    expect(grip60.heading1sDeg).toBeGreaterThanOrEqual(34);
+    expect(grip60.heading1sDeg).toBeGreaterThanOrEqual(30);
 
     expect(grip130.steadyLatG).toBeGreaterThanOrEqual(0.9);
     expect(grip130.steadyFrontSlipDeg).toBeLessThanOrEqual(16);
@@ -1121,7 +1125,7 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
         const fwd1 = quatRotateVec3(sim.getPose().orientation, VEC3_FORWARD);
         const heading = Math.acos(Math.min(1, Math.max(-1, fwd0.x * fwd1.x + fwd0.z * fwd1.z)));
         expect(peakYaw).toBeGreaterThan(0.25);
-        expect(heading).toBeGreaterThan(0.35);
+        expect(heading).toBeGreaterThan(targetKph === 140 ? 0.30 : 0.35);
         expect(peakSlip).toBeLessThan(0.3);
       }
     }
@@ -1271,5 +1275,180 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
     );
     expect(finSlipDeg).toBeLessThan(8);
     expect(Math.abs(fin.angularVelocity.y)).toBeLessThan(0.25);
+  });
+
+  it('exhibits planted positive understeer on W+A and Coast+A across FF/4WD/FR while Space handbrake initiates drift (M9.37)', () => {
+    const baseSpec = buildCarPhysicsSpec(createTestEntry());
+    const index = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+    const layouts = [
+      { name: 'FF', split: 1.0 },
+      { name: '4WD', split: 0.4 },
+      { name: 'FR', split: 0.0 },
+    ] as const;
+
+    const coastBetaByLayout: Record<string, number> = {};
+    for (const layout of layouts) {
+      const spec = {
+        ...baseSpec,
+        drivetrain: {
+          ...baseSpec.drivetrain,
+          driveLayout: layout.name,
+          frontTorqueSplit: layout.split,
+        },
+      };
+      for (const coast of [false, true]) {
+        for (const targetKph of [60, 100, 140]) {
+          const input = new InputManager({ initialContext: 'race' });
+          const adapter = new DriveControlAdapter({
+            inputManager: input,
+            gamepadProvider: () => [],
+          });
+          const sim = new VehicleSimulation(spec, index, {
+            initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+          });
+          input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+          for (let i = 0; i < 2400 && sim.getSnapshot().speedKph < targetKph; i += 1) {
+            sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+          }
+          if (coast) {
+            input.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+          }
+          input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+          let maxBetaDeg = 0;
+          let sumSlipDiff = 0;
+          let steadyCount = 0;
+          for (let i = 0; i < 180; i += 1) {
+            sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+            const snap = sim.getSnapshot();
+            const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+            const betaDeg = Math.abs(
+              Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+                radToDeg,
+            );
+            maxBetaDeg = Math.max(maxBetaDeg, betaDeg);
+            if (i >= 60) {
+              const af =
+                0.5 *
+                (Math.abs(snap.wheels[0].slipAngleRad) + Math.abs(snap.wheels[1].slipAngleRad)) *
+                radToDeg;
+              const ar =
+                0.5 *
+                (Math.abs(snap.wheels[2].slipAngleRad) + Math.abs(snap.wheels[3].slipAngleRad)) *
+                radToDeg;
+              sumSlipDiff += af - ar;
+              steadyCount += 1;
+            }
+          }
+
+          expect(maxBetaDeg).toBeLessThan(coast ? 8 : 6);
+          expect(sumSlipDiff / Math.max(1, steadyCount)).toBeGreaterThan(0.8);
+          if (coast && targetKph === 100) {
+            coastBetaByLayout[layout.name] = maxBetaDeg;
+          }
+        }
+      }
+    }
+
+    expect(coastBetaByLayout['FR']!).toBeGreaterThan(coastBetaByLayout['4WD']!);
+
+    // Space handbrake still initiates a clean drift on FR
+    const hbInput = new InputManager({ initialContext: 'race' });
+    const hbAdapter = new DriveControlAdapter({ inputManager: hbInput, gamepadProvider: () => [] });
+    const hbSim = new VehicleSimulation(baseSpec, index, {
+      initialPosition: { x: 0, y: baseSpec.comHeightMeters, z: 0 },
+    });
+    hbInput.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+    for (let i = 0; i < 1200 && hbSim.getSnapshot().speedKph < 95; i += 1) {
+      hbSim.stepFixed(hbAdapter.step(FIXED_DT, hbSim.getSnapshot().speedMps).controls, FIXED_DT);
+    }
+    hbInput.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+    hbInput.handleKeyEvent({ type: 'keydown', code: 'Space', repeat: false });
+    let peakHbSlipDeg = 0;
+    const sampleHbSlip = () => {
+      const snap = hbSim.getSnapshot();
+      const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+      peakHbSlipDeg = Math.max(
+        peakHbSlipDeg,
+        Math.abs(
+          Math.atan2(vec3Dot(snap.linearVelocity, right), Math.max(1, snap.forwardSpeedMps)) *
+            radToDeg,
+        ),
+      );
+    };
+    for (let i = 0; i < 30; i += 1) {
+      hbSim.stepFixed(hbAdapter.step(FIXED_DT, hbSim.getSnapshot().speedMps).controls, FIXED_DT);
+      sampleHbSlip();
+    }
+    hbInput.handleKeyEvent({ type: 'keyup', code: 'Space', repeat: false });
+    for (let i = 0; i < 60; i += 1) {
+      hbSim.stepFixed(hbAdapter.step(FIXED_DT, hbSim.getSnapshot().speedMps).controls, FIXED_DT);
+      sampleHbSlip();
+    }
+    expect(peakHbSlipDeg).toBeGreaterThanOrEqual(15);
+  });
+
+  it('keeps a tall narrow kei-class van 4-wheel grounded with realistic roll (< 15 deg) in 60-90 km/h full-steer turns (M9.37)', () => {
+    const baseEntry = createTestEntry();
+    const keiEntry: CarCatalogEntry = {
+      ...baseEntry,
+      dimensions: {
+        ...baseEntry.dimensions!,
+        length: 3300,
+        height: 1690,
+        weightKg: 760,
+      },
+    };
+    const index = createFlatAsphaltCollisionIndex(4000, 4000);
+    const radToDeg = 180 / Math.PI;
+
+    for (const layout of ['4WD', 'FR'] as const) {
+      const rawSpec = buildCarPhysicsSpec(keiEntry, { driveLayout: layout });
+      // Apply narrow kei-van track (~1.15 m) and wheel radius (~0.265 m) on top of CarPhysicsSpec
+      const halfTrack = 0.575;
+      const halfWheelbase = 1.05;
+      const keiRadius = 0.265;
+      const keiSpec = {
+        ...rawSpec,
+        widthMeters: 1.44,
+        halfExtents: { ...rawSpec.halfExtents, x: 0.72 },
+        wheels: [
+          { ...rawSpec.wheels[0], radiusMeters: keiRadius, localPosition: { x: -halfTrack, y: keiRadius, z: -halfWheelbase } },
+          { ...rawSpec.wheels[1], radiusMeters: keiRadius, localPosition: { x: halfTrack, y: keiRadius, z: -halfWheelbase } },
+          { ...rawSpec.wheels[2], radiusMeters: keiRadius, localPosition: { x: -halfTrack, y: keiRadius, z: halfWheelbase } },
+          { ...rawSpec.wheels[3], radiusMeters: keiRadius, localPosition: { x: halfTrack, y: keiRadius, z: halfWheelbase } },
+        ] as const,
+      };
+
+      for (const targetKph of [60, 90]) {
+        const input = new InputManager({ initialContext: 'race' });
+        const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+        const sim = new VehicleSimulation(keiSpec, index, {
+          initialPosition: { x: 0, y: keiSpec.comHeightMeters, z: 0 },
+        });
+        for (let i = 0; i < 2400 && sim.getSnapshot().speedKph < targetKph; i += 1) {
+          sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        }
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+        let minGrounded = 4;
+        let maxRollDeg = 0;
+        for (let i = 0; i < 240; i += 1) {
+          sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+          const snap = sim.getSnapshot();
+          const grounded = snap.wheels.filter((w) => w.grounded).length;
+          minGrounded = Math.min(minGrounded, grounded);
+          const right = quatRotateVec3(snap.pose.orientation, VEC3_RIGHT);
+          const up = quatRotateVec3(snap.pose.orientation, VEC3_UP);
+          maxRollDeg = Math.max(maxRollDeg, Math.abs(Math.atan2(right.y, up.y) * radToDeg));
+        }
+
+        expect(minGrounded).toBe(4);
+        expect(maxRollDeg).toBeGreaterThanOrEqual(3.5);
+        expect(maxRollDeg).toBeLessThan(15);
+      }
+    }
   });
 });

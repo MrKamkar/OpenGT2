@@ -230,6 +230,45 @@ function evaluateWheelSuspension(
   };
 }
 
+export function computeAxleAntiRollScales(spec: CarPhysicsSpec): {
+  readonly front: number;
+  readonly rear: number;
+} {
+  let frontBias: number;
+  let rearBias: number;
+  switch (spec.drivetrain.driveLayout) {
+    case 'FF':
+      frontBias = 1.22;
+      rearBias = 0.78;
+      break;
+    case '4WD':
+      frontBias = 1.14;
+      rearBias = 0.86;
+      break;
+    case 'MR':
+      frontBias = 1.03;
+      rearBias = 0.97;
+      break;
+    case 'FR':
+    default:
+      frontBias = 1.08;
+      rearBias = 0.92;
+      break;
+  }
+
+  const frontTrack = Math.abs(spec.wheels[1].localPosition.x - spec.wheels[0].localPosition.x);
+  const rearTrack = Math.abs(spec.wheels[3].localPosition.x - spec.wheels[2].localPosition.x);
+  const avgTrack = Math.max(0.8, 0.5 * (frontTrack + rearTrack));
+  const heightToTrack = spec.heightMeters / avgTrack;
+  // Scale down ARB load-transfer sensitivity on tall narrow bodies so inside wheels remain planted during roll.
+  const tallScale = 1 - 0.58 * clamp((heightToTrack - 1.05) / 0.45, 0, 1);
+
+  return {
+    front: frontBias * tallScale,
+    rear: rearBias * tallScale,
+  };
+}
+
 /**
  * Computes per-wheel spring-damper forces, progressive bump stops, and axle anti-roll bar load
  * transfer (`Fz >= 0`, zero pulling force when airborne), and applies resulting forces to `body`.
@@ -297,15 +336,18 @@ export function solveSuspension(
   ];
 
   // Axle anti-roll bar transfer only when both wheels on the axle are grounded
+  const arbScales = computeAxleAntiRollScales(spec);
   const frontArb =
     rawEvals[0].grounded && rawEvals[1].grounded
       ? (rawEvals[0].compression - rawEvals[1].compression) *
-        spec.suspension.front.antiRollStiffnessNPerM
+        spec.suspension.front.antiRollStiffnessNPerM *
+        arbScales.front
       : 0;
   const rearArb =
     rawEvals[2].grounded && rawEvals[3].grounded
       ? (rawEvals[2].compression - rawEvals[3].compression) *
-        spec.suspension.rear.antiRollStiffnessNPerM
+        spec.suspension.rear.antiRollStiffnessNPerM *
+        arbScales.rear
       : 0;
 
   const arbForces: readonly [number, number, number, number] = [
