@@ -135,6 +135,33 @@ export const FORMAT_REGISTRY: readonly FormatRegistryEntry[] = [
     notes:
       'GT2 skybox/background container signature ("BG\\0\\0") verified on 34 files in GT2.VOL (M8.1); internal payload unparsed.',
   },
+  {
+    id: 'engn',
+    ext: ['.es'],
+    magic: [0x45, 0x4e, 0x47, 0x4e],
+    formatName: 'GT2 Engine Sound Bank (ENGN)',
+    evidence: 'E3',
+    notes:
+      'GT2 engine sound bank ("ENGN") containing raw 16 B PS1 SPU-ADPCM loops; verified 2,747 files in GT2.VOL (M11.1).',
+  },
+  {
+    id: 'inst',
+    ext: ['.ins'],
+    magic: [0x49, 0x4e, 0x53, 0x54],
+    formatName: 'GT2 Audio Instrument/SFX Bank (INST)',
+    evidence: 'E3',
+    notes:
+      'GT2 instrument/SFX bank ("INST") containing tone/program tables and raw 16 B PS1 SPU-ADPCM samples; verified 5 files in GT2.VOL (M11.1).',
+  },
+  {
+    id: 'seqg',
+    ext: ['.seq'],
+    magic: [0x53, 0x45, 0x51, 0x47],
+    formatName: 'GT2 Sequenced Music (SEQG)',
+    evidence: 'E2',
+    notes:
+      'GT2 16-track sequenced music container ("SEQG") verified on 10 files in GT2.VOL (M11.1); event bytecodes unparsed.',
+  },
 ];
 
 function extractNormalizedExtension(path: string | undefined): string | null {

@@ -117,6 +117,30 @@ describe('file format classifier registry (M3.4)', () => {
     expect(bso.id).toBe('bso');
     expect(bso.evidence).toBe('E2');
     expect(bso.matchedBy).toBe('magic+ext');
+
+    const engn = classifyFile({
+      path: 'engine/sample.es',
+      headBytes: new Uint8Array([0x45, 0x4e, 0x47, 0x4e, 0x00, 0x00, 0x00, 0x00]),
+    });
+    expect(engn.id).toBe('engn');
+    expect(engn.evidence).toBe('E3');
+    expect(engn.matchedBy).toBe('magic+ext');
+
+    const inst = classifyFile({
+      path: 'sound/sample.ins',
+      headBytes: new Uint8Array([0x49, 0x4e, 0x53, 0x54, 0x00, 0x00, 0x00, 0x00]),
+    });
+    expect(inst.id).toBe('inst');
+    expect(inst.evidence).toBe('E3');
+    expect(inst.matchedBy).toBe('magic+ext');
+
+    const seqg = classifyFile({
+      path: 'sound/sample.seq',
+      headBytes: new Uint8Array([0x53, 0x45, 0x51, 0x47, 0x00, 0x00, 0x00, 0x00]),
+    });
+    expect(seqg.id).toBe('seqg');
+    expect(seqg.evidence).toBe('E2');
+    expect(seqg.matchedBy).toBe('magic+ext');
   });
 
   it('does not misclassify plain data with misleading .gz extension', () => {

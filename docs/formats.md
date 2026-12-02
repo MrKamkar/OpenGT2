@@ -314,7 +314,7 @@ All structs are packed (`#include <pshpack1.h>`) little-endian records matching 
 | `0x04` | 2 B | `uint16` LE | `engineTypeNameIndex` | Index into `unistrdb` (`engineTypeName`) | **E2** |
 | `0x06` | 2 B | `uint16` LE | `engineTypeName2Index` | Index into `unistrdb` (`engineTypeName2`) | **E2** |
 | `0x08` | 2 B | `uint16` LE | `unk_0x08` | `unk3` in `structs.h` | **E0** |
-| `0x0A` | 2 B | `uint16` LE | `unk_0x0a` | `unk4` in `structs.h` | **E0** |
+| `0x0A` | 2 B | `uint16` LE | `unk_0x0a` | `unk4` in `structs.h`; empirically matches `engine/<5-digit>.es` on `4,678 / 4,678` (`100%`) rows across all `13` DB files (`M11.1`, kept **E1** pending reference confirmation) | **E1** |
 | `0x0C` | 32 B | `uint16[16]` LE | `bandAcceleration` | Torque/power curve sample values (`0xFFFF` = unused) | **E2** |
 | `0x2C` | 2 B | `uint16` LE | `engineCc` | Nominal displacement in cc (observed `0–25230`) | **E3** |
 | `0x2E` | 2 B | `uint16` LE | `ps` | Base power in PS (observed `23–1030`) | **E3** |
@@ -466,7 +466,7 @@ encodeCarId(code):
 | `.cclatain` & `.ccjapanese` | `2` | `uint16[1164]` offset table + strings | `1,164` null-terminated paint name strings (`1,164/1,164`); `.carcolor` `uint16` values fall strictly in `[0, 1163]` | **E1** |
 | `carwheel/<pat>.tim` | `192` | PS1 `TIM` (raw) | Filename patterns `LLDDD--L.tim` (`38`), `LLDDD-DL.tim` (`154`); linkage to `CarData.rimsCode3` unverified | **E1** |
 | `carlogo/<pat>.tim` | `3,346` | PS1 `TIM` (raw) | Manufacturer/car logo badges; DB linkage unverified | **E1** |
-| `engine/*.es` | `2,747` | `"ENGN"` (raw) | `0` direct 5-char `carId` matches; stems match `DDDDD` (`305`), `DDDDD_LD` (`2,440`), `LLL_L` (`2`) (deferred to M11) | **E1** |
+| `engine/*.es` | `2,747` | `"ENGN"` (raw) | `305 × 9` numeric stems (`DDDDD` + `_n0.._n3`, `_t0.._t3`) + `2` non-numeric (`LLL_L`); `CarEngineData[+0x0A]` matches `4,678 / 4,678` rows (`283/305` IDs) across all `13` DB files (see M11.1 section below) | **E3** (container) / **E1** (DB link) |
 
 - **Production Rule (§3):** Only **E3**-verified `carparam/*.dat.gz` (`CarData`, `CarRacingModification`, etc.) and `carobj/*.{cdo,cno,cdp,cnp}.gz` paths are used in `CarCatalog` and `CarAssetIndex`. **E1** auxiliary root files (`.carcolor`, `.cclatain`, `.ccjapanese`, `.carinfo*`) are documented for reference only without production coupling.
 
@@ -716,3 +716,94 @@ Each `32 B` entry holds two `16 B` records (`+0x00` hi-res, `+0x10` mipmap):
 - **Bounded M8.8 Check:**
   - `0/34` `bgsobj/` stems match `crsobj/` stems, and `0/126` decompressed `.tro` files contain ASCII references to any `.bso` stem.
   - No verified fog distance/color table or `.tro` → `.bso` sky index was established at `E2`/`E3`. Per §1.1/§3, production track rendering keeps a plain clear background color with zero procedural skyboxes or fog.
+
+---
+
+## GT2 Audio Formats: `ENGN`, `INST`, and `SEQG` (M11.1)
+
+- **Confidence:** **E3** for archive-wide audio inventory, `ENGN` container framing/table offsets/SPU-ADPCM streams (`2,747 / 2,747` files, `13,232` unique streams, `6,703,078` 16 B blocks), and `INST` container framing/tone offsets/program index tables/SPU-ADPCM streams (`5 / 5` files, `319` tones, `62` programs, `51,948` 16 B blocks) verified via `tests/unit/volAudioInventory.test.ts`; **E2** for `SEQG` magic/role (`10 / 10` files) and PS1 SPU-ADPCM hardware codec rules (PSX-SPX / ROADMAP Appendix B.6); **E1** for `ENGN` RPM/gain/pitch fields, `INST` tone pitch/pan/ADSR fields, `SEQG` track header fields, and `CarEngineData[+0x0A]` → `engine/<5-digit>.es` linkage; **E0** for reserved zero header fields and `SEQG` event bytecodes.
+- **Endianness:** Little-endian (`DataView(..., true)`) across all audio container headers and tables (**E3**).
+- **Compression & Standard PS1 Containers:** `100%` (`2,762 / 2,762`) audio files in `GT2.VOL` are uncompressed raw binaries. There are **`0`** standard `VAGp`, `pBAV`/`VABp`, `SEQp`, `XA`, or `STR` streams inside `GT2.VOL` (**E3**; streamed race music is stored outside `GT2.VOL`). Both `ENGN` and `INST` embed **headerless 16-byte PS1 SPU-ADPCM blocks** directly.
+
+### 1. Archive Audio Inventory (`local_assets/GT2.VOL`, `11,578` Total Files)
+
+| Directory / Anonymized Pattern | Count | Compression | Magic (`0x00`) | Size Range | Role / Summary | Confidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| `engine/<5-digit>[_{n,t}{0..3}].es` (`305 × 9`) + `2` non-numeric (`<3-char>_<1-char>.es`) | `2,747` | raw | `"ENGN"` (`45 4E 47 4E`) | `4,080–90,080 B` | Engine & exhaust looping SPU-ADPCM banks (`2..10` sample entries per bank; `14,258` entries, `13,232` unique streams, `6,703,078` ADPCM blocks) | **E3** (framing/ADPCM) / **E1** (RPM/pitch/gain) |
+| `sound/*.ins` | `5` | raw | `"INST"` (`49 4E 53 54`) | `34,600–383,296 B` | UI/SFX/sequencer SPU-ADPCM instrument banks (`319` tone entries, `62` programs, `51,948` ADPCM blocks) | **E3** (framing/offsets/ADPCM) / **E1** (tone params) |
+| `sound/*.seq` | `10` | raw | `"SEQG"` (`53 45 51 47`) | `4,267–23,755 B` | Proprietary 16-track sequenced music paired with `INST` banks | **E2** (magic/role) / **E1** (track table) / **E0** (events) |
+
+### 2. `ENGN` Engine Sound Bank (`engine/*.es`, `2,747 / 2,747`)
+
+#### 2.1 Fixed Header (`0x00..0x2F`, `48` bytes)
+
+| Offset | Size | Type | Name / Meaning | Confidence |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 B | `char[4]` | Magic `"ENGN"` (`45 4E 47 4E`) | **E3** |
+| `0x04` | 4 B | `uint32` LE | `unk_0x04`: observed `0` across `2,747 / 2,747` files | **E0** |
+| `0x08` | 4 B | `uint32` LE | `headerSize`: equals `adpcmOffset` on `2,747 / 2,747` files (`0x30 + sampleCount * 16`) | **E3** |
+| `0x0C` | 4 B | `uint32` LE | `unk_0x0c`: observed `0` across `2,747 / 2,747` files | **E0** |
+| `0x10` | 4 B | `uint32` LE | `adpcmSize`: exact byte size of raw SPU-ADPCM payload (`adpcmSize % 16 === 0`, `adpcmOffset + adpcmSize === fileSize` on `2,747 / 2,747`) | **E3** |
+| `0x14` | 4 B | `uint32` LE | `adpcmOffset`: start offset of raw SPU-ADPCM payload (`=== headerSize` on `2,747 / 2,747`) | **E3** |
+| `0x18` | 4 B | `uint32` LE | `sampleCount`: number of 16 B sample table records (observed `2..10`: `2:1028, 4:19, 5:68, 6:386, 7:586, 8:574, 9:84, 10:2`) | **E3** |
+| `0x1C` | 4 B | `uint32` LE | `tableOffset`: byte offset of sample table (`0x30` on `2,747 / 2,747`) | **E3** |
+| `0x20` | 8 B | `uint32[2]` LE | `unk_0x20`: observed `[0, 0]` across `2,747 / 2,747` files | **E0** |
+| `0x28` | 4 B | `uint32` LE | `unk_0x28`: observed `127` (`0x7F`, candidate master volume) across `2,747 / 2,747` | **E1** |
+| `0x2C` | 4 B | `uint32` LE | `unk_0x2c`: observed `127` (`0x7F`, candidate master volume) across `2,747 / 2,747` | **E1** |
+
+- **Sample header (`ENGN` smallest file, `4,080 B`, `48 B`):** `454e474e000000005000000000000000a00f000050000000020000003000000000000000000000007f0000007f000000`.
+
+#### 2.2 Sample Table Record (`16` bytes each at `tableOffset + i * 0x10`, `14,258` records)
+
+| Relative Offset | Size | Type | Name / Meaning | Confidence |
+| --- | --- | --- | --- | --- |
+| `+0x00` | 2 B | `uint16` LE | `unk_0x00`: candidate base/reference RPM (`0..9572`; equals `+0x02` on `11,511 / 11,511` non-first entries) | **E1** |
+| `+0x02` | 2 B | `uint16` LE | `unk_0x02`: candidate min RPM (`0` on `2,747 / 2,747` first entries) | **E1** |
+| `+0x04` | 2 B | `uint16` LE | `unk_0x04`: candidate max RPM (`0x7FFF` = `32767` on `2,747 / 2,747` last entries) | **E1** |
+| `+0x06` | 2 B | `uint16` LE | `unk_0x06`: observed `0..16384` (`0x0000..0x4000`, `6` zero entries; candidate layer volume/gain) | **E1** |
+| `+0x08` | 2 B | `uint16` LE | `unk_0x08`: observed `445..4467` (`6` zero entries; candidate PS1 SPU pitch word `pitch / 4096 * 44100 Hz`) | **E1** |
+| `+0x0A` | 2 B | `uint16` LE | `pad_0x0a`: observed `0` across `14,258 / 14,258` entries | **E3** |
+| `+0x0C` | 4 B | `uint32` LE | `adpcmRelOffset`: byte offset relative to `adpcmOffset` (`% 16 === 0` on `14,258 / 14,258`; `6` files have non-monotonic entry order and `1,026` entries share a sub-stream offset) | **E3** |
+
+- **SPU-ADPCM Sub-Stream Invariants (**E3**):** Deduplicating `adpcmRelOffset` yields `13,232` unique streams across `2,747` files. `13,232 / 13,232 (100%)` start with a 16 B all-zero lead-in block, carry `flags = 0x06` (`LOOP_START | LOOP_REPEAT`) at block `>= 1`, and terminate on `flags = 0x03` (`LOOP_END | LOOP_REPEAT`) at the exact next unique offset / `adpcmSize`. Because `6` files store non-monotonic entry offsets and `1,026` entries share offsets, stream lengths MUST be determined by scanning 16 B blocks until `flags & 0x01`, not by `offsets[i + 1] - offsets[i]`. Across all `6,703,078` blocks (`100%` of `adpcmSize`): `0` filters `> 4`, `0` shifts `> 12`.
+
+### 3. `INST` Instrument / SFX Bank (`sound/*.ins`, `5 / 5`)
+
+#### 3.1 Fixed Header (`0x00..0x27`, `40` bytes)
+
+| Offset | Size | Type | Name / Meaning | Confidence |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 B | `char[4]` | Magic `"INST"` (`49 4E 53 54`) | **E3** |
+| `0x04` | 4 B | `uint32` LE | `unk_0x04`: observed `0` across `5 / 5` files | **E0** |
+| `0x08` | 4 B | `uint32` LE | `headerSize`: equals `adpcmOffset` on `5 / 5` files | **E3** |
+| `0x0C` | 4 B | `uint32` LE | `unk_0x0c`: observed `0` across `5 / 5` files | **E0** |
+| `0x10` | 4 B | `uint32` LE | `adpcmSize`: exact byte size of raw SPU-ADPCM payload (`adpcmSize % 16 === 0`, `adpcmOffset + adpcmSize === fileSize` on `5 / 5`) | **E3** |
+| `0x14` | 4 B | `uint32` LE | `adpcmOffset`: start offset of raw SPU-ADPCM payload (`=== headerSize` on `5 / 5`) | **E3** |
+| `0x18` | 4 B | `uint32` LE | `toneCount`: number of `20 B` tone records (`11, 18, 22, 42, 226` = `319` total) | **E3** |
+| `0x1C` | 4 B | `uint32` LE | `toneTableOffset`: observed `0x28` on `5 / 5` (`toneTableOffset + toneCount * 20 === programTableOffset`) | **E3** |
+| `0x20` | 4 B | `uint32` LE | `programCount`: number of program pointer entries (`1, 2, 4, 11, 44` = `62` total) | **E3** |
+| `0x24` | 4 B | `uint32` LE | `programTableOffset`: start of `uint32[programCount]` program pointers | **E3** |
+
+- **Sample header (`INST` smallest file, `34,600 B`, `40 B`):** `494e535400000000180100000000000010860000180100000b000000280000000100000004010000`.
+- **Tone Table (`toneCount × 20 B` at `0x28`, **E3** offset / **E1** metadata):** `+0x00` `uint16 LE adpcmOffsetDiv8` stores the SPU-RAM-style 8-byte-scaled relative offset (`adpcmOffsetDiv8 * 8` is `16 B`-aligned and in bounds on `319 / 319` tones; `184` unique offsets across `5` files). Remaining `18 B` (`+0x02..+0x13`) store pitch/pan/note-range/PS1-ADSR parameters (**E1**, unparsed until M11.5).
+- **Program Table (`programCount` pointers at `programTableOffset`, **E3**):** Each `uint32 LE` offset points inside `[programTableOffset + programCount * 4, adpcmOffset)` to a variable-length record `{ uint8 toneRefCount, uint8 unk_0x01, uint8 unk_0x02, uint8 unk_0x03, uint8 toneIndices[toneRefCount] }`. Across `5 / 5` files (`62 / 62` programs), all `toneIndices < toneCount` and `Σ toneRefCount === toneCount`.
+- **SPU-ADPCM Sub-Streams (`51,948` blocks, **E3**):** `0` filters `> 4`, `0` shifts `> 12`. `319 / 319` tones start with a 16 B all-zero block and terminate on `flags & 0x01`: looping tones use `0x06 -> 0x03`, while one-shot tones use `0x04 -> 0x01` immediately followed by a standard PS1 SDK silent sentinel block (`00 07 77 77 77 77 77 77 77 77 77 77 77 77 77 77`). Stopping decoding at the first `flags & 0x01` block avoids bleeding into sentinel blocks or adjacent tones.
+
+### 4. `SEQG` Sequenced Music (`sound/*.seq`, `10 / 10`)
+
+| Offset | Size | Type | Name / Meaning | Confidence |
+| --- | --- | --- | --- | --- |
+| `0x00` | 4 B | `char[4]` | Magic `"SEQG"` (`53 45 51 47`) | **E2** |
+| `0x04` | 4 B | `uint32` LE | `unk_0x04`: observed `0` across `10 / 10` files | **E0** |
+| `0x08` | 4 B | `uint32` LE | `unk_0x08`: observed `1` across `10 / 10` files | **E1** |
+| `0x0C` | 4 B | `uint32` LE | `unk_0x0c`: observed `0x4000` across `10 / 10` files | **E1** |
+| `0x10` | 4 B | `uint32` LE | `unk_0x10`: observed `956,172–2,909,088` (candidate tempo/tick length) | **E1** |
+| `0x14` | `64` B | `uint32[16]` LE | `trackOffsets`: `16` monotonically non-decreasing file offsets (`trackOffsets[0] === 0x54`, `trackOffsets[15] < fileSize` across `10 / 10`) | **E1** |
+| `0x54` | variable | `uint8[]` | Sequence event streams (unparsed; deferred to M11.6) | **E0** |
+
+- **Sample header (`SEQG` smallest file, `4,267 B`, `32 B`):** `53455147000000000100000000400000a0632c00540000008f0600007f0e0000`.
+
+### 5. Car Database → Engine Sound Linkage (M11.1 Empirical Finding)
+
+- Across all `13 / 13` car database files (`7` `gtmode_data`, `3` `arcade_data`, `3` `license_data`, `4,678` total `CarEngineData` rows), `CarEngineData[+0x0A]` (`uint16 LE`, `unk_0x0a`) maps **`4,678 / 4,678` (`100.0%`, `0` missing)** to a 5-digit zero-padded engine sound bank ID `engine/<id:05d>.es` (and its `8` variant files `_n0.._n3`, `_t0.._t3`), covering `283 / 305` numeric IDs (`22` unreferenced in DBs).
+- **Production Rule (§3):** Kept as **E1** until independent reference confirmation in `M11.4`; production `M11.1–M11.3` modules do not couple to `CarEngineData[+0x0A]` or any **E1** header field.
