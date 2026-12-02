@@ -65,6 +65,16 @@ export interface TyreForceOutput {
   readonly effectiveMu: number;
 }
 
+export interface GroundedWheelSpinAbsConfig {
+  readonly baseFootBrakeTorqueNm: number;
+  readonly handbrakeTorqueNm: number;
+  readonly targetSlipRatio: number;
+  readonly releaseBand: number;
+  readonly minTorqueScale: number;
+  readonly gripTorqueCapMultiplier: number;
+  readonly minSpeedMps: number;
+}
+
 export interface GroundedWheelSpinInput {
   readonly wheelOmegaRadS: number;
   readonly driveTorqueNm: number;
@@ -77,6 +87,7 @@ export interface GroundedWheelSpinInput {
   readonly compound: TyreCompoundPreset;
   readonly surfaceType: PhysicsSurfaceType;
   readonly dt: number;
+  readonly absConfig?: GroundedWheelSpinAbsConfig;
 }
 
 function pacejkaMagicFormula(x: number, b: number, c: number, e: number): number {
@@ -302,8 +313,15 @@ export function stepWheelSpinGrounded(input: GroundedWheelSpinInput): number {
     input.normalForceN *
     rrFade;
 
+  const absConfig = input.absConfig;
+  const absActive =
+    absConfig !== undefined &&
+    absConfig.baseFootBrakeTorqueNm > 0 &&
+    Math.abs(input.patchForwardSpeedMps) > absConfig.minSpeedMps;
   const canClampOvershoot =
-    input.brakeTorqueNm <= 0 && Math.abs(input.driveTorqueNm) < 0.2 * peakForce * radius;
+    !absActive &&
+    input.brakeTorqueNm <= 0 &&
+    Math.abs(input.driveTorqueNm) < 0.2 * peakForce * radius;
   const localStiffnessK =
     (peakForce * input.compound.pacejkaB * input.compound.pacejkaC * radius * radius) / vRef;
   const wEq = omegaRoad + (input.driveTorqueNm - rollingResistanceN * radius) / Math.max(1e-6, localStiffnessK);
@@ -330,6 +348,23 @@ export function stepWheelSpinGrounded(input: GroundedWheelSpinInput): number {
       fx *= peakForce / totalMag;
     }
 
+    let stepBrakeTorqueNm = input.brakeTorqueNm;
+    if (absActive) {
+      const brakingSlip = Math.max(0, -slipRatio * Math.sign(input.patchForwardSpeedMps));
+      let footBrakeTorque = absConfig.baseFootBrakeTorqueNm;
+      if (brakingSlip > absConfig.targetSlipRatio) {
+        const absScale = clamp(
+          1 - (brakingSlip - absConfig.targetSlipRatio) / absConfig.releaseBand,
+          absConfig.minTorqueScale,
+          1,
+        );
+        footBrakeTorque *= absScale;
+      }
+      const gripTorqueCap = peakForce * radius * absConfig.gripTorqueCapMultiplier;
+      footBrakeTorque = Math.min(footBrakeTorque, gripTorqueCap);
+      stepBrakeTorqueNm = Math.max(footBrakeTorque, absConfig.handbrakeTorqueNm);
+    }
+
     const netTorqueNoBrake = input.driveTorqueNm - fx * radius;
     let nextOmega = omega + (netTorqueNoBrake / inertia) * subDt;
 
@@ -337,8 +372,8 @@ export function stepWheelSpinGrounded(input: GroundedWheelSpinInput): number {
       nextOmega = wEq;
     }
 
-    if (input.brakeTorqueNm > 0) {
-      const maxBrakeDelta = (input.brakeTorqueNm / inertia) * subDt;
+    if (stepBrakeTorqueNm > 0) {
+      const maxBrakeDelta = (stepBrakeTorqueNm / inertia) * subDt;
       if (Math.abs(nextOmega) <= maxBrakeDelta) {
         nextOmega = 0;
       } else {
@@ -346,6 +381,22 @@ export function stepWheelSpinGrounded(input: GroundedWheelSpinInput): number {
       }
       if (Math.abs(input.driveTorqueNm) < 1e-4 && Math.abs(input.patchForwardSpeedMps) < 0.15) {
         nextOmega = 0;
+      }
+      // Prevent passive braking wheels from overshooting past road speed into forward thrust on low-speed high-load substeps.
+      if (
+        input.patchForwardSpeedMps > 0.15 &&
+        input.driveTorqueNm <= 0 &&
+        omega <= omegaRoad &&
+        nextOmega > omegaRoad
+      ) {
+        nextOmega = omegaRoad;
+      } else if (
+        input.patchForwardSpeedMps < -0.15 &&
+        input.driveTorqueNm >= 0 &&
+        omega >= omegaRoad &&
+        nextOmega < omegaRoad
+      ) {
+        nextOmega = omegaRoad;
       }
     }
 

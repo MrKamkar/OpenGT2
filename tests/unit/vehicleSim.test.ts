@@ -1626,4 +1626,95 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
       }
     }
   });
+
+  it('maintains smooth low-speed ABS braking without forward thrust, prevents ABS-Off rear lockup, and keeps RPM coupled under braking (M9.41)', () => {
+    const index = createFlatAsphaltCollisionIndex(8000, 400);
+
+    // Heavy 1,640 kg AWD car: previously suffered 60 Hz ABS Nyquist dip to 0.023 g and +5,857 N forward push at ~9.2 km/h
+    const baseEntry = createTestEntry();
+    const heavyEntry: CarCatalogEntry = {
+      ...baseEntry,
+      dimensions: {
+        ...baseEntry.dimensions!,
+        weightKg: 1640,
+        length: 4820,
+        height: 1300,
+      },
+    };
+    const heavySpec = buildCarPhysicsSpec(heavyEntry, { driveLayout: '4WD' });
+    const absSim = new VehicleSimulation(heavySpec, index, {
+      initialPosition: { x: 0, y: heavySpec.comHeightMeters, z: 0 },
+      absEnabled: true,
+    });
+    for (let i = 0; i < 60; i += 1) {
+      absSim.stepFixed({ throttle: 0, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+    }
+    for (let i = 0; i < 1200 && absSim.getSnapshot().speedKph < 55; i += 1) {
+      absSim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+    }
+
+    let prevV = absSim.getSnapshot().forwardSpeedMps;
+    let minDecelG = Infinity;
+    let maxFrontSr = -Infinity;
+    let maxFrontLongN = -Infinity;
+    for (let step = 0; step < 300; step += 1) {
+      absSim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      const snap = absSim.getSnapshot();
+      const v = snap.forwardSpeedMps;
+      const decelG = (prevV - v) / (FIXED_DT * GRAVITY_MPS2);
+      prevV = v;
+      if (step >= 10 && v > 2.5) {
+        minDecelG = Math.min(minDecelG, decelG);
+        maxFrontSr = Math.max(maxFrontSr, snap.wheels[0].slipRatio, snap.wheels[1].slipRatio);
+        maxFrontLongN = Math.max(
+          maxFrontLongN,
+          snap.wheels[0].longitudinalForceN + snap.wheels[1].longitudinalForceN,
+        );
+      }
+      if (v <= 0.1) break;
+    }
+
+    expect(minDecelG).toBeGreaterThanOrEqual(0.85);
+    expect(maxFrontSr).toBeLessThanOrEqual(0);
+    expect(maxFrontLongN).toBeLessThan(0);
+
+    // Sports FR car with ABS Off: front locks cleanly while rear stays well above lockup and RPM tracks gear
+    const frSpec = buildCarPhysicsSpec(baseEntry, { driveLayout: 'FR' });
+    const absOffSim = new VehicleSimulation(frSpec, index, {
+      initialPosition: { x: 0, y: frSpec.comHeightMeters, z: 0 },
+      absEnabled: false,
+    });
+    for (let i = 0; i < 60; i += 1) {
+      absOffSim.stepFixed({ throttle: 0, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+    }
+    for (let i = 0; i < 1800 && absOffSim.getSnapshot().speedKph < 105; i += 1) {
+      absOffSim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+    }
+
+    let minFrontSrOff = 0;
+    let minRearSrOff = 0;
+    let rpmCheckedSamples = 0;
+    let maxRpmErr = 0;
+    for (let step = 0; step < 480; step += 1) {
+      absOffSim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      const snap = absOffSim.getSnapshot();
+      if (step >= 20 && snap.forwardSpeedMps > 5.0) {
+        minFrontSrOff = Math.min(minFrontSrOff, snap.wheels[0].slipRatio, snap.wheels[1].slipRatio);
+        minRearSrOff = Math.min(minRearSrOff, snap.wheels[2].slipRatio, snap.wheels[3].slipRatio);
+        const gearRatio = frSpec.drivetrain.gearRatios[snap.gear - 1] ?? 1;
+        const rearOmega = 0.5 * (snap.wheels[2].angularSpeedRadS + snap.wheels[3].angularSpeedRadS);
+        const expectedRpm = (rearOmega * gearRatio * frSpec.drivetrain.finalDriveRatio * 30) / Math.PI;
+        if (expectedRpm >= frSpec.engine.idleRpm * 1.1) {
+          maxRpmErr = Math.max(maxRpmErr, Math.abs(snap.engineRpm - expectedRpm));
+          rpmCheckedSamples += 1;
+        }
+      }
+      if (snap.forwardSpeedMps <= 0.1) break;
+    }
+
+    expect(minFrontSrOff).toBeLessThan(-0.85);
+    expect(minRearSrOff).toBeGreaterThan(-0.35);
+    expect(rpmCheckedSamples).toBeGreaterThan(40);
+    expect(maxRpmErr).toBeLessThan(800);
+  });
 });

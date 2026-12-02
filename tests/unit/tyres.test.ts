@@ -297,4 +297,82 @@ describe('Grounded sub-stepped wheel spin (M9.35)', () => {
     }
     expect(brakeOmega).toBe(0);
   });
+
+  it('tracks low-speed high-load ABS slip cleanly inside substeps without positive-slip reversal (M9.41)', () => {
+    const stock = TYRE_TYPE_PRESETS[0];
+    const radius = 0.319;
+    const speedMps = 2.8; // ~10.1 km/h where explicit 120 Hz ABS previously reversed slip positive
+    const omegaRoad = speedMps / radius;
+    let omega = omegaRoad * 0.85;
+
+    let maxSlipRatio = -Infinity;
+    let minSlipRatio = Infinity;
+    let signFlips = 0;
+    let prevSr = 0;
+
+    for (let i = 0; i < 60; i += 1) {
+      omega = stepWheelSpinGrounded({
+        wheelOmegaRadS: omega,
+        driveTorqueNm: 0,
+        brakeTorqueNm: 2130,
+        normalForceN: 5200,
+        lateralForceN: 0,
+        wheelRadiusMeters: radius,
+        wheelInertiaKgM2: 0.916,
+        patchForwardSpeedMps: speedMps,
+        compound: stock,
+        surfaceType: 'asphalt',
+        dt: FIXED_DT,
+        absConfig: {
+          baseFootBrakeTorqueNm: 2130,
+          handbrakeTorqueNm: 0,
+          targetSlipRatio: 0.14,
+          releaseBand: 0.1,
+          minTorqueScale: 0.04,
+          gripTorqueCapMultiplier: 1.08,
+          minSpeedMps: 2.5,
+        },
+      });
+      const sr = (omega * radius - speedMps) / speedMps;
+      maxSlipRatio = Math.max(maxSlipRatio, sr);
+      minSlipRatio = Math.min(minSlipRatio, sr);
+      if (i > 0 && sr * prevSr < 0) {
+        signFlips += 1;
+      }
+      prevSr = sr;
+    }
+
+    expect(maxSlipRatio).toBeLessThanOrEqual(0);
+    expect(maxSlipRatio).toBeLessThan(-0.1);
+    expect(minSlipRatio).toBeGreaterThan(-0.25);
+    expect(signFlips).toBe(0);
+
+    // Reverse braking zero-crossing guard: wheel cannot overshoot past negative road speed into reverse thrust
+    const revSpeedMps = -2.8;
+    const revOmegaRoad = revSpeedMps / radius;
+    const revOmega = stepWheelSpinGrounded({
+      wheelOmegaRadS: revOmegaRoad * 0.85,
+      driveTorqueNm: 0,
+      brakeTorqueNm: 2130,
+      normalForceN: 5200,
+      lateralForceN: 0,
+      wheelRadiusMeters: radius,
+      wheelInertiaKgM2: 0.916,
+      patchForwardSpeedMps: revSpeedMps,
+      compound: stock,
+      surfaceType: 'asphalt',
+      dt: FIXED_DT,
+      absConfig: {
+        baseFootBrakeTorqueNm: 2130,
+        handbrakeTorqueNm: 0,
+        targetSlipRatio: 0.14,
+        releaseBand: 0.1,
+        minTorqueScale: 0.04,
+        gripTorqueCapMultiplier: 1.08,
+        minSpeedMps: 2.5,
+      },
+    });
+    expect(revOmega).toBeGreaterThanOrEqual(revOmegaRoad);
+    expect(revOmega).toBeLessThan(0);
+  });
 });

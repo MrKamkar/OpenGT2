@@ -462,4 +462,88 @@ describe('Drivetrain model (M9.5)', () => {
     );
     expect(autoState.gear).toBe(2);
   });
+
+  it('keeps clutch coupled and RPM synced during forward braking while declutching on lockup or standstill (M9.41)', () => {
+    const spec = createTestSpec();
+    const speedMps = 25;
+    const omega = speedMps / spec.wheels[2].radiusMeters;
+    const g3Ratio = getGearRatio(spec, 3) * spec.drivetrain.finalDriveRatio;
+    const g3RoadRpm = (omega * g3Ratio * 30) / Math.PI;
+
+    // 1. Forward braking at speed: clutch stays engaged, RPM tracks shaft speed, and engine drag is tapered
+    const brakeState = createDrivetrainState(spec, 'manual');
+    brakeState.gear = 3;
+    brakeState.engineRpm = g3RoadRpm;
+    for (let i = 0; i < 15; i += 1) {
+      stepDrivetrain(
+        brakeState,
+        spec,
+        { throttle: 0, brake: 1, handbrake: 0, steer: 0 },
+        [omega, omega, omega, omega],
+        speedMps,
+        FIXED_DT,
+      );
+    }
+    expect(brakeState.clutchEngagement).toBe(1);
+    expect(Math.abs(brakeState.engineRpm - g3RoadRpm)).toBeLessThan(150);
+    expect(brakeState.wheelDriveTorquesNm[2]).toBeLessThan(0);
+
+    // Compare against off-throttle coasting (brake=0): coasting retains full engine braking
+    const coastState = createDrivetrainState(spec, 'manual');
+    coastState.gear = 3;
+    coastState.engineRpm = g3RoadRpm;
+    stepDrivetrain(
+      coastState,
+      spec,
+      { throttle: 0, brake: 0, handbrake: 0, steer: 0 },
+      [omega, omega, omega, omega],
+      speedMps,
+      FIXED_DT,
+    );
+    expect(Math.abs(coastState.wheelDriveTorquesNm[2])).toBeGreaterThan(
+      Math.abs(brakeState.wheelDriveTorquesNm[2]) * 4,
+    );
+
+    // 2. Downshifting during braking (G3 -> G2) rev-matches without a negative shift-lock torque spike
+    stepDrivetrain(
+      brakeState,
+      spec,
+      { throttle: 0, brake: 1, handbrake: 0, steer: 0, shiftDown: true },
+      [omega, omega, omega, omega],
+      speedMps,
+      FIXED_DT,
+    );
+    expect(brakeState.gear).toBe(2);
+    expect(brakeState.clutchEngagement).toBe(1);
+    expect(Math.abs(brakeState.wheelDriveTorquesNm[2])).toBeLessThan(100);
+
+    // 3. Locked driven wheels at speed (ABS Off) cleanly disengage clutch to prevent engine stall
+    const lockState = createDrivetrainState(spec, 'manual');
+    lockState.gear = 2;
+    lockState.engineRpm = 3500;
+    stepDrivetrain(
+      lockState,
+      spec,
+      { throttle: 0, brake: 1, handbrake: 0, steer: 0 },
+      [0, 0, 0, 0],
+      20,
+      FIXED_DT,
+    );
+    expect(lockState.clutchEngagement).toBe(0);
+    expect(lockState.wheelDriveTorquesNm).toEqual([0, 0, 0, 0]);
+
+    // 4. Standstill braking disengages clutch with zero creep torque
+    const stopState = createDrivetrainState(spec, 'manual');
+    stopState.gear = 1;
+    stepDrivetrain(
+      stopState,
+      spec,
+      { throttle: 0, brake: 1, handbrake: 0, steer: 0 },
+      [0.1, 0.1, 0.1, 0.1],
+      0.1,
+      FIXED_DT,
+    );
+    expect(stopState.clutchEngagement).toBe(0);
+    expect(stopState.wheelDriveTorquesNm).toEqual([0, 0, 0, 0]);
+  });
 });

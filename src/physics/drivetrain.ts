@@ -421,8 +421,12 @@ export function stepDrivetrain(
     0,
     1,
   );
+  // Under heavy footbraking, taper wheel-side engine drag so rear-biased/AWD axles do not stack
+  // full engine braking on top of near-peak rear hydraulic brake torque (preventing ABS-Off rear lockup),
+  // while coasting (serviceBrake === 0) retains 100% engine braking.
+  const brakeEngineDragScale = 1 - clamp(serviceBrake, 0, 1) * 0.88;
   const engineBrakingNm =
-    spec.engine.engineBrakingTorqueNm * offThrottleFactor * rpmAboveIdleFrac;
+    spec.engine.engineBrakingTorqueNm * offThrottleFactor * rpmAboveIdleFrac * brakeEngineDragScale;
   const netEngineInternalTorqueNm = combustionTorqueNm - engineBrakingNm;
   state.engineTorqueNm = netEngineInternalTorqueNm;
 
@@ -430,16 +434,18 @@ export function stepDrivetrain(
   const gearRatio = getGearRatio(spec, state.gear);
   const totalRatio = gearRatio * spec.drivetrain.finalDriveRatio;
   const shaftOmega = computeDrivenShaftOmega(spec, wheelAngularSpeeds, totalRatio);
+  const shaftRpm = shaftOmega * RAD_S_TO_RPM;
   const engineOmega = state.engineRpm * RPM_TO_RAD_S;
   const lockThresholdRpm =
     spec.engine.idleRpm * 0.95 + (engineThrottle > 0.2 ? 550 * engineThrottle : 0);
 
   let clutchEngagement = 0;
   const holdingStillWithBrake =
-    engineThrottle < 0.05 && (serviceBrake > 0.05 || Math.abs(forwardSpeedMps) < 0.35);
+    engineThrottle < 0.05 &&
+    (Math.abs(forwardSpeedMps) < REVERSE_ENGAGE_MAX_SPEED_MPS ||
+      (serviceBrake > 0.05 && (state.gear < 0 || shaftRpm < lockThresholdRpm)));
 
   if (state.gear !== 0 && !holdingStillWithBrake) {
-    const shaftRpm = shaftOmega * RAD_S_TO_RPM;
     if (shaftRpm >= lockThresholdRpm) {
       clutchEngagement = 1.0;
     } else {
@@ -466,8 +472,11 @@ export function stepDrivetrain(
 
     if (clutchEngagement >= 0.95) {
       const rawClutchTorque = slipOmega * effectiveClutchGain;
-      // Transmit full net engine torque once locked; drivetrainEfficiency handles mechanical losses
-      const blendedTorque = netEngineInternalTorqueNm + rawClutchTorque;
+      // Transmit full net engine torque once locked; under off-throttle braking bound negative
+      // downshift slip impulses so automatic downshifts rev-match smoothly without rear shift-lock.
+      const boundedSlipTorque =
+        engineThrottle < 0.05 && serviceBrake > 0.05 ? Math.max(0, rawClutchTorque) : rawClutchTorque;
+      const blendedTorque = netEngineInternalTorqueNm + boundedSlipTorque;
       clutchTorqueNm = clamp(
         blendedTorque,
         -spec.drivetrain.clutchMaxTorqueNm,
@@ -491,7 +500,6 @@ export function stepDrivetrain(
     engineOmega + (flywheelTorqueNm / spec.engine.flywheelInertiaKgM2) * dt;
 
   // Keep locked clutch tightly coupled to wheel speed across the full lockup band
-  const shaftRpm = shaftOmega * RAD_S_TO_RPM;
   if (clutchEngagement >= 0.95 && shaftRpm >= lockThresholdRpm) {
     nextEngineOmega = lerp(nextEngineOmega, shaftOmega, 0.94);
   }

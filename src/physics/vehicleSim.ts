@@ -57,7 +57,12 @@ import {
   type VehiclePose,
   type WheelSlotTuple,
 } from './types';
-import { computeTyreForces, stepWheelSpin, stepWheelSpinGrounded } from './tyres';
+import {
+  type GroundedWheelSpinAbsConfig,
+  computeTyreForces,
+  stepWheelSpin,
+  stepWheelSpinGrounded,
+} from './tyres';
 
 /** Stationary brake-hold horizontal speed threshold (m/s) preventing creep on flat/banked ground. */
 export const BRAKE_HOLD_SPEED_THRESHOLD_MPS = 0.18;
@@ -547,6 +552,7 @@ export class VehicleSimulation {
       readonly effectiveWheelInertia: number;
       readonly contactForward: PhysicsVec3;
       readonly lateralForceN: number;
+      readonly absConfig?: GroundedWheelSpinAbsConfig;
     }
     const wheelSpinSteps: [
       WheelSpinStepData | null,
@@ -650,9 +656,10 @@ export class VehicleSimulation {
         longPoint,
       );
 
-      // When ABS is On, modulate per-wheel footbrake torque with steering-aware slip targets and floored CBC;
-      // when ABS is Off, apply raw unmodulated footbrake torque. Rear handbrake stays strictly unmodulated.
-      let effectiveFootBrakeTorque = rawFootBrakeTorque;
+      // When ABS is On, pass steering-aware slip targets and floored CBC into the 960 Hz wheel-spin
+      // substep loop so low-speed ABS modulation never suffers 120 Hz Nyquist slip reversal.
+      // When ABS is Off, apply raw unmodulated footbrake torque. Rear handbrake stays strictly unmodulated.
+      let absConfig: GroundedWheelSpinAbsConfig | undefined;
       if (
         this.absEnabled &&
         rawFootBrakeTorque > 0 &&
@@ -661,34 +668,26 @@ export class VehicleSimulation {
       ) {
         const isFront = wheelSpec.axle === 'front';
         const isOuterFront = isFront && steerDemand > 0 && i === outerFrontIdx;
+        const cornerScale =
+          isFront && steerDemand > 0
+            ? frontCornerPressureScale * (isOuterFront ? outerFrontCbcScale : 1)
+            : 1;
         const targetSlip = isFront
           ? ABS_STRAIGHT_TARGET_SLIP_RATIO +
             (ABS_CORNER_FRONT_TARGET_SLIP_RATIO - ABS_STRAIGHT_TARGET_SLIP_RATIO) * steerDemand
           : ABS_STRAIGHT_TARGET_SLIP_RATIO;
 
-        if (isFront && steerDemand > 0) {
-          effectiveFootBrakeTorque *= frontCornerPressureScale * (isOuterFront ? outerFrontCbcScale : 1);
-        }
-
-        const brakingSlip = Math.max(0, -tyreOut.slipRatio * Math.sign(patchForwardSpeed));
-        if (brakingSlip > targetSlip) {
-          const absScale = clamp(
-            1 - (brakingSlip - targetSlip) / ABS_RELEASE_BAND,
-            ABS_MIN_TORQUE_SCALE,
-            1,
-          );
-          effectiveFootBrakeTorque *= absScale;
-        }
-
-        const capMult = isFront
-          ? ABS_GRIP_TORQUE_CAP_MULTIPLIER *
-            frontCornerPressureScale *
-            (isOuterFront ? outerFrontCbcScale : 1)
-          : ABS_GRIP_TORQUE_CAP_MULTIPLIER;
-        const gripTorqueCap = susp.normalForce * tyreOut.effectiveMu * wheelSpec.radiusMeters * capMult;
-        effectiveFootBrakeTorque = Math.min(effectiveFootBrakeTorque, gripTorqueCap);
+        absConfig = {
+          baseFootBrakeTorqueNm: rawFootBrakeTorque * cornerScale,
+          handbrakeTorqueNm: handbrakeTorque,
+          targetSlipRatio: targetSlip,
+          releaseBand: ABS_RELEASE_BAND,
+          minTorqueScale: ABS_MIN_TORQUE_SCALE,
+          gripTorqueCapMultiplier: ABS_GRIP_TORQUE_CAP_MULTIPLIER * cornerScale,
+          minSpeedMps: ABS_MIN_SPEED_MPS,
+        };
       }
-      const appliedBrakeTorque = Math.max(effectiveFootBrakeTorque, handbrakeTorque);
+      const appliedBrakeTorque = Math.max(rawFootBrakeTorque, handbrakeTorque);
       wheelSpinSteps[i] = {
         grounded: true,
         driveTorque,
@@ -696,6 +695,7 @@ export class VehicleSimulation {
         effectiveWheelInertia,
         contactForward,
         lateralForceN: tyreOut.lateralForceN,
+        ...(absConfig !== undefined ? { absConfig } : {}),
       };
     }
 
@@ -769,6 +769,7 @@ export class VehicleSimulation {
           compound: this.spec.tyres[wheelSpec.axle],
           surfaceType: susp.surfaceType,
           dt,
+          ...(spinData.absConfig !== undefined ? { absConfig: spinData.absConfig } : {}),
         });
       }
       this.wheelAngularSpeeds[i] = nextOmega;

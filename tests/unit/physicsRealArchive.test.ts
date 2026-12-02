@@ -2290,4 +2290,205 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
     expect(t4Dip40.rmsDeltaDf).toBeLessThan(110);
     expect(t4Dip40.minGrounded).toBeGreaterThanOrEqual(3);
   }, 60_000);
+
+  it('verifies oscillation-free low-speed ABS, authentic stopping distances, ABS-Off rear stability, and trail-braking across 4 anonymized stock cars (M9.41)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const cars = catalog.listCars();
+    const assetIndex = buildCarAssetIndex(allEntries);
+
+    const compactEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 60 &&
+        c.engine.ps <= 85 &&
+        c.dimensions.weightKg <= 850,
+    );
+    const sportsEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 220 &&
+        c.engine.ps <= 310 &&
+        c.dimensions.weightKg >= 1150 &&
+        c.dimensions.weightKg <= 1350,
+    );
+    const heavyEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.dimensions.weightKg >= 1550 &&
+        c.dimensions.weightKg <= 1850 &&
+        c.engine.ps >= 220 &&
+        c.engine.ps <= 350,
+    );
+    const highPowerEntry = cars.find(
+      (c) =>
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 480 &&
+        c.engine.ps <= 780,
+    );
+    expect(compactEntry).toBeDefined();
+    expect(sportsEntry).toBeDefined();
+    expect(heavyEntry).toBeDefined();
+    expect(highPowerEntry).toBeDefined();
+
+    const loadSpec = async (
+      entry: NonNullable<typeof compactEntry>,
+      driveLayout: 'FF' | 'FR' | '4WD',
+    ) => {
+      const assets = assetIndex.resolve(entry.carId);
+      expect(assets.dayModel).not.toBeNull();
+      const cdoBytes = await gunzip(
+        await cachedSource.read(
+          assets.dayModel!.address,
+          assets.dayModel!.address + assets.dayModel!.size,
+        ),
+      );
+      return buildCarPhysicsSpec(entry, {
+        carModel: buildCarModel(parseCdo(cdoBytes)),
+        driveLayout,
+      });
+    };
+
+    const fleet = [
+      await loadSpec(compactEntry!, 'FF'),
+      await loadSpec(sportsEntry!, 'FR'),
+      await loadSpec(heavyEntry!, '4WD'),
+      await loadSpec(highPowerEntry!, 'FR'),
+    ];
+    const flatIndex = createFlatAsphaltCollisionIndex(20_000, 400);
+
+    const bringToKph = (spec: (typeof fleet)[number], targetKph: number, absEnabled: boolean) => {
+      const sim = new VehicleSimulation(spec, flatIndex, {
+        initialPosition: { x: 0, y: spec.comHeightMeters + 0.02, z: 0 },
+        initialYawRad: 0,
+        transmissionMode: 'auto',
+        absEnabled,
+      });
+      for (let i = 0; i < 60; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      const targetMps = targetKph / 3.6;
+      for (let i = 0; i < 120 * 40 && sim.getSnapshot().forwardSpeedMps < targetMps; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      return sim;
+    };
+
+    for (const spec of fleet) {
+      // 1. Low-speed 50 -> 0 km/h ABS On: smooth decel >= 0.88 g, zero forward-pushing front Fx
+      const lowSim = bringToKph(spec, 50, true);
+      let prevV = lowSim.getSnapshot().forwardSpeedMps;
+      let minDecelG = Infinity;
+      let maxFrontSr = -Infinity;
+      let maxFrontFx = -Infinity;
+      for (let s = 0; s < 300; s += 1) {
+        lowSim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+        const snap = lowSim.getSnapshot();
+        const v = snap.forwardSpeedMps;
+        const g = (prevV - v) / (FIXED_DT * GRAVITY_MPS2);
+        prevV = v;
+        if (s >= 10 && v > 2.5) {
+          minDecelG = Math.min(minDecelG, g);
+          maxFrontSr = Math.max(maxFrontSr, snap.wheels[0].slipRatio, snap.wheels[1].slipRatio);
+          maxFrontFx = Math.max(
+            maxFrontFx,
+            snap.wheels[0].longitudinalForceN + snap.wheels[1].longitudinalForceN,
+          );
+        }
+        if (v <= 0.1) break;
+      }
+      expect(minDecelG).toBeGreaterThanOrEqual(0.88);
+      expect(maxFrontSr).toBeLessThanOrEqual(0);
+      expect(maxFrontFx).toBeLessThan(0);
+
+      // 2. Straight-line 100 -> 0 km/h (keyboard ramp): authentic 1990s street-car distances + ABS Off rear stability
+      const run100 = (absEnabled: boolean) => {
+        const sim = bringToKph(spec, 100, absEnabled);
+        const startPos = sim.getSnapshot().pose.position;
+        const input = new InputManager({ initialContext: 'race' });
+        const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyS', repeat: false });
+        let stopDist = Infinity;
+        let minRearSr = 0;
+        let minFrontSr = 0;
+        for (let s = 0; s < 120 * 10; s += 1) {
+          const pre = sim.getSnapshot();
+          const { controls } = adapter.step(FIXED_DT, pre.speedMps);
+          sim.stepFixed(controls, FIXED_DT);
+          const snap = sim.getSnapshot();
+          if (snap.forwardSpeedMps > 2.5 && controls.brake >= 0.99) {
+            minFrontSr = Math.min(minFrontSr, snap.wheels[0].slipRatio, snap.wheels[1].slipRatio);
+            minRearSr = Math.min(minRearSr, snap.wheels[2].slipRatio, snap.wheels[3].slipRatio);
+          }
+          if (snap.forwardSpeedMps <= 0.1) {
+            stopDist = Math.hypot(
+              snap.pose.position.x - startPos.x,
+              snap.pose.position.z - startPos.z,
+            );
+            break;
+          }
+        }
+        return { stopDist, minFrontSr, minRearSr };
+      };
+
+      const resOn = run100(true);
+      const resOff = run100(false);
+      expect(resOn.stopDist).toBeGreaterThanOrEqual(37.0);
+      expect(resOn.stopDist).toBeLessThanOrEqual(42.5);
+      expect(resOn.minFrontSr).toBeGreaterThan(-0.3);
+      expect(resOff.stopDist).toBeGreaterThan(resOn.stopDist + 1.0);
+      expect(resOff.minFrontSr).toBeLessThan(-0.85);
+      expect(resOff.minRearSr).toBeGreaterThan(-0.3);
+
+      // 3. 120 km/h trail-braking (S + A, 1.0 s hold): ABS On preserves crisp turn-in vs ABS Off lockup
+      const runTrail = (absEnabled: boolean) => {
+        const sim = bringToKph(spec, 120, absEnabled);
+        const startFwd = quatRotateVec3(sim.getSnapshot().pose.orientation, VEC3_FORWARD);
+        let prevAng = Math.atan2(-startFwd.x, -startFwd.z);
+        let dHdgRad = 0;
+        let minFrontSr = 0;
+        const input = new InputManager({ initialContext: 'race' });
+        const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyS', repeat: false });
+        input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+        for (let s = 0; s < 120; s += 1) {
+          const { controls } = adapter.step(FIXED_DT, sim.getSnapshot().speedMps);
+          sim.stepFixed(controls, FIXED_DT);
+          const snap = sim.getSnapshot();
+          minFrontSr = Math.min(minFrontSr, snap.wheels[0].slipRatio, snap.wheels[1].slipRatio);
+          const fwd = quatRotateVec3(snap.pose.orientation, VEC3_FORWARD);
+          const ang = Math.atan2(-fwd.x, -fwd.z);
+          let d = ang - prevAng;
+          if (d > Math.PI) d -= Math.PI * 2;
+          if (d < -Math.PI) d += Math.PI * 2;
+          dHdgRad += d;
+          prevAng = ang;
+        }
+        return { dHdgDeg: (dHdgRad * 180) / Math.PI, minFrontSr };
+      };
+
+      const tbOn = runTrail(true);
+      const tbOff = runTrail(false);
+      expect(tbOn.dHdgDeg).toBeGreaterThanOrEqual(19.0);
+      expect(tbOn.minFrontSr).toBeGreaterThan(-0.25);
+      expect(tbOff.minFrontSr).toBeLessThan(-0.85);
+      expect(tbOff.dHdgDeg).toBeLessThan(tbOn.dHdgDeg - 6.0);
+    }
+  }, 60_000);
 });
