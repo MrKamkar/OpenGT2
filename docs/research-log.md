@@ -746,3 +746,32 @@ Poniższa procedura porządkuje pracę badawczą nad nieznanymi plikami z `GT2.V
   - Tall kei-class vans (`60–90 km/h` full-steer `4WD`): `Catalog #440` `32.0°` (`minGrounded = 2`) -> **`4.46°`** (`minGrounded = 4`); `Catalog #431` `51.1°` (`minGrounded = 2`) -> **`4.69°`** (`minGrounded = 4`); `Catalog #618` `42.6°` (`minGrounded = 2`) -> **`3.91°`** (`minGrounded = 4`).
   - `M9.10` benchmarks (`FR`, `Stock`): Compact `0–100` `+2.3%` / Top `+0.8%`; Sports `0–100` `+0.2%` / Top `-0.6%`; HighPower `0–100` `+0.7%` / Top `-3.2%` (all within `±3.2%`).
 
+### M9.38 Track Road-Marking Clipping & Car Decal Z-Fighting Fix
+
+- **Root causes (`local_assets/GT2.VOL`):**
+  1. **Tight depth range:** `ChaseCamera` and `FreeCamera` used `near = 0.15 m` / `far = 1800–2000 m`, wasting ~92% of 24-bit depth resolution in the first few meters while the largest `.tro` diagonal across all `126` tracks reaches `2,352.2 m` (`Catalog Track #70`).
+  2. **Track road-marking clipping:** Across `126/126` `.tro` tracks, `83,414 / 86,624` (`96.3%`) stacked ground pairs satisfy `(upper.unk5 & 7) > (lower.unk5 & 7)` (`6 > 3`: `66,871`), yet `14,802` pairs are coplanar and `4,677` dip below the rendered asphalt quad diagonal chord (`Catalog Track #0` alone has `1,978` ground `6` over `3` pairs with `377` vertices dipping down to `-2.21 cm`, plus warped base quads on `seg 73/142/155` up to `14.6 cm`). Base asphalt and markings were drawn unsorted in one depth-tested pass.
+  3. **Car decal Z-fighting:** Across `200` `.cdo` LOD0 models, `197/200` contain coplanar overlaps (`1,077 / 1,377` shared-vertex `SS` over `DS` pairs; `444 / 454` `.cdp`-sampled `SS` faces are `64%–95%` transparent cutout layers over `422 / 454` opaque `DS` body panels). `buildCarMeshData` previously drew `singleSided` before `doubleSided`, letting `DS` overwrite/Z-fight coplanar decals.
+- **Fixes (`src/renderer/{chaseCamera,freecam,camera,meshData,mesh,trackMesh}.ts`, `src/formats/track/{types,trackModel}.ts`):**
+  - Raised `ChaseCamera`/`FreeCamera` defaults to `near = 0.5 m`, `far = 2800 m` (`<= 5,600:1` ratio) and updated `OrbitCamera.fitToBounds()` near floor (`max(0.08, radius * 0.04)`).
+  - Classified centroid-supported higher-`unk5Low3` track ground polygons (`[-0.16 m, +0.28 m]`, `dot >= 0.90`) as `renderLayer: 'overlay'`, applied seam-consistent chord-clearance lift (`+1.5 cm` min, `<= 18 cm` cap strictly to dipping/coplanar overlay vertices), and packed `TrackRenderMesh` into base (`ccw`/`none`) then overlay (`ccw`/`none`) with `gl.polygonOffset(-1.5, -3.0)` in both **HD** and **PS1** modes.
+  - Reordered car batches to `doubleSided` (`layer 0`) -> `singleSidedBase` (`layer 1`, `polygonOffset(-1.0, -1.0)`) -> `singleSidedOverlay` (`layer 2`, `paletteIndex === 14`, `polygonOffset(-2.0, -2.0)`), disabling `POLYGON_OFFSET_FILL` after draw.
+- **Verification:** `Catalog Track #0` overlay test confirms all `3,165` overlay vertices clear their base chords (`0` below base or `< +1.0 cm`; `min gap = +1.04 cm`); full gate passed (`107/107` files, `525/525` tests).
+
+### M9.39 Smooth Plowing Suspension, Rigid-Body Wall Scrapes & Kerb Damping
+
+- **Root causes (`local_assets/GT2.VOL`, `carSpec.ts` untouched):**
+  1. **Plowing suspension hopping:** Discrete `0.7°` `.tro` facet steps caused `±853..11,055 N` damper flips across curved segments, while inside corner wheelspin blocked upshifts (`|slipRatio| > 0.35`) and slammed engines into the binary rev-limiter cut cliff (`24 Hz` torque limit cycle).
+  2. **Violent wall-graze bounces:** `collisionIndex.ts` applied unscaled center-of-mass impulse `-(1 + e) * vn` without the rigid-body rotational effective-mass denominator `1/m + (r × n)_y^2 / I_y`, overshooting corner impacts by `~4.16×` (`maxYawRate = 6.00 rad/s`, `maxDv = 14.9–17.6 m/s`).
+  3. **High-speed kerb launches:** Single-ray step discontinuities on `surfaceCode === 1` (`kerb`) bevels spiked `compressionVelocity` and bump stops (`maxFz = 12,160 N`), while Step 6b projected horizontal speed onto tilted kerb bevel normals into `+4.04..+6.41 m/s` upward velocity.
+- **Fixes (`src/physics/{suspension,drivetrain,collisionIndex,vehicleSim}.ts`, `carSpec.ts` untouched):**
+  - `src/physics/suspension.ts`: Smoothed wheel contact normals (`tau = 0.025 s`), kept rigid-body `mountCompVel` unlagged while filtering only the clamped (`±1.2 m/s`) discrete ray derivative (`tau = 0.020 s`), and added finite-tyre kerb filtering (`KERB_NORMAL_TILT_BLEND = 0.30`, `KERB_MAX_COMPRESSION_STEP_RATE_MPS = 1.6`, `KERB_MAX_BUMP_VELOCITY_MPS = 1.6`, `KERB_BUMP_STOP_SPRING_SCALE = 0.35`, `KERB_BUMP_STOP_DAMP_SCALE = 0.45`, `KERB_MAX_FORCE_WEIGHT_MULTIPLIER = 2.6`).
+  - `src/physics/drivetrain.ts`: Replaced the binary rev-limiter cliff with a progressive linear taper `[redlineRpm - 120, redlineRpm + 80]` and allowed near-redline cornering upshifts (`roadRpm >= 0.95 * upshiftRpm` when `|slipRatio| <= 0.75`).
+  - `src/physics/collisionIndex.ts`: Weighted multi-point contact offset `rContact`, applied exact 2D rigid-body effective inverse mass `1/m + (r × n)_y^2 / I_y`, angle-modulated low grazing restitution (`0.02..0.10`), Coulomb wall friction (`0.14..0.24`), and `WALL_MAX_YAW_VELOCITY_DELTA_RAD_S = 3.5`.
+  - `src/physics/vehicleSim.ts`: Projected Step 6b kerb/shallow-bevel underbody contacts against `VEC3_UP` and capped upward `vy` injection (`<= max(0, -preVy + 0.4)`).
+- **Verified Before -> After (`local_assets/GT2.VOL`, `carSpec.ts` untouched):**
+  - **Plowing (`110 km/h W+A`):** Flat `FF`/`FR`/`4WD` `cvFlips = 0` (`maxDf = 97.9–105.2 N`); `Catalog Track #0` curves `Seg 50 / 35` dropped from `9–12` flips (`maxDf` up to `11,055 N`) to `3–4` flips (`1,538–4,842 N`).
+  - **Shallow `±10°` wall grazes (`Catalog Track #0` Seg 0, `60–120 km/h`):** `maxYawRate` dropped from `6.00 rad/s` (`14.9–17.6 m/s`) to **`0.04–2.01 rad/s`** (`maxDv = 0.04–3.47 m/s`, `82–102%` speed retained at `+0.25 s`, `0` wall escapes).
+  - **Kerb strikes (`Catalog Track #0` Seg 9, 14, 15, 17 @ `100–140 km/h`):** `airAll = 0` during kerb crossings, kerb-wheel `maxFz <= 6,693 N` (`2.6×` corner weight), `Seg 17` kerb crossing `maxVy = +0.00..+0.07 m/s`.
+  - **Regression gates:** `M9.10` (`FR`, `Stock`): Compact `+2.3% / +0.8%`, Sports `-0.1% / -0.6%`, HighPower `+0.1% / -3.0%`; `M9.37` street understeer and tall kei-van 4-wheel stability (`verifiedKeiCount = 3`) preserved.
+

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { InputManager } from '../../src/core/input';
 import type { CarCatalogEntry } from '../../src/formats/gtdb';
-import { buildCollisionMesh, parseTro, TRO_SURFACE_ASPHALT, TRO_SURFACE_GRASS } from '../../src/formats/track';
+import { buildCollisionMesh, parseTro, TRO_SURFACE_ASPHALT, TRO_SURFACE_GRASS, TRO_SURFACE_KERB } from '../../src/formats/track';
 import { buildCarPhysicsSpec } from '../../src/physics/carSpec';
 import { CollisionIndex } from '../../src/physics/collisionIndex';
 import { DriveControlAdapter } from '../../src/physics/driveControls';
@@ -1450,5 +1450,88 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
         expect(maxRollDeg).toBeLessThan(15);
       }
     }
+  });
+
+  it('prevents high-speed kerb bevels from converting horizontal speed into upward vertical launch (M9.39)', () => {
+    const spec = buildCarPhysicsSpec(createTestEntry());
+    // 180 m asphalt approach (-Z = +yRaw in TRO) feeding into a 14 deg upward kerb bevel (6.25 cm high) and 220 m top kerb pad
+    const tro = parseTro(
+      buildSyntheticTro({
+        uvEntries: [],
+        segments: [
+          {
+            centerRaw: [0, 0, 0],
+            subMesh0: {
+              localVertices: [
+                [-640, -1280, 0],
+                [-640, 11520, 0],
+                [640, 11520, 0],
+                [640, -1280, 0],
+                [-640, 11520, 0],
+                [-640, 11536, 4],
+                [640, 11536, 4],
+                [640, 11520, 0],
+                [-640, 11536, 4],
+                [-640, 25600, 4],
+                [640, 25600, 4],
+                [640, 11536, 4],
+              ],
+              polygons: [
+                {
+                  listIndex: 2,
+                  vertices: [0, 1, 2, 3],
+                  colors: [{ r: 80, g: 80, b: 80 }],
+                  surfaceCode: TRO_SURFACE_ASPHALT,
+                },
+                {
+                  listIndex: 2,
+                  vertices: [4, 5, 6, 7],
+                  colors: [{ r: 220, g: 50, b: 50 }],
+                  surfaceCode: TRO_SURFACE_KERB,
+                },
+                {
+                  listIndex: 2,
+                  vertices: [8, 9, 10, 11],
+                  colors: [{ r: 220, g: 220, b: 220 }],
+                  surfaceCode: TRO_SURFACE_KERB,
+                },
+              ],
+            },
+            subMesh1: { localVertices: [], polygons: [] },
+          },
+        ],
+      }),
+    );
+    const kerbIndex = new CollisionIndex(buildCollisionMesh(tro));
+    const sim = new VehicleSimulation(spec, kerbIndex, {
+      initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+    });
+
+    // Accelerate toward 110 km/h before reaching z = -180 m kerb bevel, then cruise across it
+    let kerbTouched = false;
+    let airborneSteps = 0;
+    let maxUpwardVy = 0;
+    for (let i = 0; i < 2400; i += 1) {
+      const snapPre = sim.getSnapshot();
+      const throttle = snapPre.speedKph < 115 ? 1 : 0.45;
+      sim.stepFixed({ throttle, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      const snap = sim.getSnapshot();
+      if (snap.wheels.some((w) => w.surfaceType === 'kerb')) {
+        kerbTouched = true;
+      }
+      if (kerbTouched) {
+        if (snap.wheels.every((w) => !w.grounded)) {
+          airborneSteps += 1;
+        }
+        maxUpwardVy = Math.max(maxUpwardVy, snap.linearVelocity.y);
+      }
+      if (snap.pose.position.z < -230) {
+        break;
+      }
+    }
+
+    expect(kerbTouched).toBe(true);
+    expect(airborneSteps).toBe(0);
+    expect(maxUpwardVy).toBeLessThan(0.8);
   });
 });

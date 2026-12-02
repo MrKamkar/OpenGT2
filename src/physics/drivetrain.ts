@@ -23,6 +23,12 @@ export const AUTO_UPSHIFT_ROAD_RPM_FRACTION = 0.9;
 /** Maximum driven-wheel longitudinal slip ratio magnitude allowed for automatic upshift (SI assumption). */
 export const AUTO_UPSHIFT_MAX_SLIP_RATIO = 0.35;
 
+/** Near-redline automatic upshift road RPM fraction when cornering wheelspin exceeds `AUTO_UPSHIFT_MAX_SLIP_RATIO`. */
+export const AUTO_UPSHIFT_NEAR_REDLINE_ROAD_RPM_FRACTION = 0.95;
+
+/** Maximum slip ratio allowed for near-redline automatic upshift so inside corner wheelspin cannot stall shifts into the limiter. */
+export const AUTO_UPSHIFT_NEAR_REDLINE_MAX_SLIP_RATIO = 0.75;
+
 /** Driven-wheel slip ratio above which launch traction modulation gently feathers excessive digital throttle (SI assumption). */
 export const LAUNCH_TRACTION_SLIP_THRESHOLD = 0.42;
 
@@ -41,8 +47,14 @@ export const REVERSE_EXIT_MIN_SPEED_MPS = -0.35;
 /** Duration (s) brake must remain held near standstill before automatic mode shifts into Reverse. */
 export const AUTO_REVERSE_HOLD_SECONDS = 0.18;
 
-/** RPM hysteresis band below `redlineRpm` before the rev limiter re-enables combustion torque. */
+/** RPM hysteresis band below `redlineRpm` before the rev limiter re-enables full flag state. */
 export const REV_LIMITER_HYSTERESIS_RPM = 150;
+
+/** Soft rev-limiter taper start offset (RPM below `redlineRpm`) eliminating discrete combustion cut oscillations. */
+export const REV_LIMITER_SOFT_START_OFFSET_RPM = 120;
+
+/** Soft rev-limiter full-cut offset (RPM above `redlineRpm`) where combustion reaches zero. */
+export const REV_LIMITER_HARD_CUT_OFFSET_RPM = 80;
 
 /** RPM span above `idleRpm` over which the launch clutch smoothly engages. */
 export const CLUTCH_ENGAGE_RPM_BAND = 800;
@@ -311,13 +323,20 @@ export function stepDrivetrain(
           const roadRpm =
             (Math.max(0, forwardSpeedMps) / drivenRadius) * currTotalRatio * RAD_S_TO_RPM;
 
+          const slipAbs = Math.abs(drivenWheelSlipRatio);
+          const canUpshiftOnGrip =
+            roadRpm >= upshiftRpm * AUTO_UPSHIFT_ROAD_RPM_FRACTION &&
+            slipAbs <= AUTO_UPSHIFT_MAX_SLIP_RATIO;
+          const canUpshiftNearRedline =
+            roadRpm >= upshiftRpm * AUTO_UPSHIFT_NEAR_REDLINE_ROAD_RPM_FRACTION &&
+            slipAbs <= AUTO_UPSHIFT_NEAR_REDLINE_MAX_SLIP_RATIO;
+
           if (
             state.gear < maxGear &&
             state.engineRpm >= upshiftRpm &&
             throttle >= AUTO_UPSHIFT_MIN_THROTTLE &&
             forwardSpeedMps > 1.0 &&
-            roadRpm >= upshiftRpm * AUTO_UPSHIFT_ROAD_RPM_FRACTION &&
-            Math.abs(drivenWheelSlipRatio) <= AUTO_UPSHIFT_MAX_SLIP_RATIO
+            (canUpshiftOnGrip || canUpshiftNearRedline)
           ) {
             state.gear += 1;
             state.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
@@ -385,7 +404,17 @@ export function stepDrivetrain(
     effectiveThrottle *= lerp(1, LAUNCH_TRACTION_MIN_THROTTLE_SCALE, excess);
   }
 
-  const combustionTorqueNm = state.revLimiterActive ? 0 : wotTorqueNm * effectiveThrottle;
+  const softStartRpm = spec.engine.redlineRpm - REV_LIMITER_SOFT_START_OFFSET_RPM;
+  const hardCutRpm = spec.engine.redlineRpm + REV_LIMITER_HARD_CUT_OFFSET_RPM;
+  const revLimiterThrottleScale =
+    state.engineRpm <= softStartRpm
+      ? 1
+      : clamp(
+          1 - (state.engineRpm - softStartRpm) / Math.max(1, hardCutRpm - softStartRpm),
+          0,
+          1,
+        );
+  const combustionTorqueNm = wotTorqueNm * effectiveThrottle * revLimiterThrottleScale;
   const offThrottleFactor = clamp(1 - engineThrottle / 0.08, 0, 1);
   const rpmAboveIdleFrac = clamp(
     (state.engineRpm - spec.engine.idleRpm * 0.75) / 1500,

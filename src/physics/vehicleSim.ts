@@ -877,6 +877,7 @@ export class VehicleSimulation {
 
     let maxUnderbodyPen = 0;
     let deepestUnderbodyNormal: PhysicsVec3 = VEC3_UP;
+    let deepestUnderbodySurface: PhysicsSurfaceType = 'asphalt';
     for (const pt of underbodyPoints) {
       const gHit = this.collisionIndex.raycastWheelDown(
         { x: pt.x, y: pt.y + 0.85, z: pt.z },
@@ -890,6 +891,7 @@ export class VehicleSimulation {
       if (pen > maxUnderbodyPen) {
         maxUnderbodyPen = pen;
         deepestUnderbodyNormal = gHit.normal;
+        deepestUnderbodySurface = gHit.surfaceType;
       }
     }
 
@@ -898,13 +900,24 @@ export class VehicleSimulation {
         ...this.body.position,
         y: this.body.position.y + Math.min(maxUnderbodyPen, 0.35),
       };
-      // Project out only velocity directed INTO the sloped road normal so downhill driving is never launched upward.
-      const vIntoGround = vec3Dot(this.body.linearVelocity, deepestUnderbodyNormal);
+      // Prevent discrete kerb bevel slopes from converting forward speed into vertical launches.
+      const projNormal =
+        deepestUnderbodySurface === 'kerb' ||
+        (deepestUnderbodyNormal.y < 0.94 && maxUnderbodyPen < 0.08)
+          ? VEC3_UP
+          : deepestUnderbodyNormal;
+      // Project out only velocity directed INTO the selected normal and cap upward vy injection.
+      const vIntoGround = vec3Dot(this.body.linearVelocity, projNormal);
       if (vIntoGround < 0) {
-        this.body.linearVelocity = vec3Add(
-          this.body.linearVelocity,
-          vec3Scale(deepestUnderbodyNormal, -vIntoGround),
-        );
+        const preVy = this.body.linearVelocity.y;
+        const delta = vec3Scale(projNormal, -vIntoGround);
+        const maxAddedVy = Math.max(0, -preVy + 0.4);
+        const appliedVy = Math.min(delta.y, maxAddedVy);
+        this.body.linearVelocity = {
+          x: this.body.linearVelocity.x + delta.x,
+          y: preVy + appliedVy,
+          z: this.body.linearVelocity.z + delta.z,
+        };
       }
       this.body.angularVelocity = {
         x: this.body.angularVelocity.x * 0.9,

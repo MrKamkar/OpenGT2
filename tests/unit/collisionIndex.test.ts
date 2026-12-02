@@ -9,7 +9,12 @@ import {
   parseTro,
   raycastCollisionMesh,
 } from '../../src/formats/track';
-import { CollisionIndex, mapTroSurfaceCodeToPhysicsSurface } from '../../src/physics/collisionIndex';
+import {
+  CollisionIndex,
+  WALL_COLLISION_RESTITUTION,
+  WALL_MAX_YAW_VELOCITY_DELTA_RAD_S,
+  mapTroSurfaceCodeToPhysicsSurface,
+} from '../../src/physics/collisionIndex';
 import { quatFromAxisAngle, quatIdentity } from '../../src/physics/math';
 import { buildSyntheticTro, type SyntheticSegmentSpec } from '../fixtures/buildTro';
 
@@ -174,10 +179,45 @@ describe('CollisionIndex spatial acceleration & wall collisions (M9.2)', () => {
 
     expect(res.collided).toBe(true);
     expect(res.positionCorrection.z).toBeLessThan(0);
-    expect(res.linearVelocityDelta.z).toBeLessThan(-6); // reverses inward Z component via restitution
+    // Rigid-body effective mass (1/m + r_perp^2 / I_y) scales center-of-mass rebound below 6*(1+e)
+    expect(res.linearVelocityDelta.z).toBeLessThan(-3);
+    expect(Math.abs(res.linearVelocityDelta.z)).toBeLessThanOrEqual(
+      6 * (1 + WALL_COLLISION_RESTITUTION),
+    );
     expect(Number.isFinite(res.angularVelocityDelta.y)).toBe(true);
     // Sliding velocity along X remains positive
     expect(12 + res.linearVelocityDelta.x).toBeGreaterThan(8);
+  });
+
+  it('produces gentle low-restitution rigid-body deflection on shallow 10 deg wall grazes without violent bounce (M9.39)', () => {
+    const mesh = buildMultiSegmentTestMesh();
+    const index = new CollisionIndex(mesh);
+    const speed = 25; // 90 km/h
+    const angle = (10 * Math.PI) / 180;
+    const vx = speed * Math.cos(angle);
+    const vz = speed * Math.sin(angle);
+
+    const res = index.resolveChassisWallCollisions({
+      position: { x: 10, y: 0.6, z: -0.92 },
+      orientation: quatFromAxisAngle({ x: 0, y: 1, z: 0 }, angle),
+      linearVelocity: { x: vx, y: 0, z: vz },
+      angularVelocity: { x: 0, y: 0, z: 0 },
+      halfExtents: { x: 0.9, y: 0.6, z: 2.0 },
+      massKg: 1150,
+      inertiaY: 1850,
+    });
+
+    expect(res.collided).toBe(true);
+    expect(res.positionCorrection.z).toBeLessThan(0);
+    expect(res.linearVelocityDelta.z).toBeLessThan(0);
+    const dvMag = Math.hypot(res.linearVelocityDelta.x, res.linearVelocityDelta.z);
+    expect(dvMag).toBeLessThan(5.0);
+    expect(Math.abs(res.angularVelocityDelta.y)).toBeLessThan(1.5);
+    expect(Math.abs(res.angularVelocityDelta.y)).toBeLessThanOrEqual(
+      WALL_MAX_YAW_VELOCITY_DELTA_RAD_S,
+    );
+    // Retains smooth tangential forward speed along barrier without sticky clamping
+    expect(vx + res.linearVelocityDelta.x).toBeGreaterThan(speed * 0.85);
   });
 
   it('handles dense grids efficiently with bounded query work', () => {

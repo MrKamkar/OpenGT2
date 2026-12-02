@@ -12,6 +12,8 @@ import {
   integrateRigidBody,
 } from '../../src/physics/rigidBody';
 import {
+  KERB_MAX_BUMP_VELOCITY_MPS,
+  KERB_MAX_FORCE_WEIGHT_MULTIPLIER,
   castSuspensionRays,
   createInitialSuspensionStates,
   solveSuspension,
@@ -286,6 +288,64 @@ describe('4-wheel spring-damper suspension (M9.4)', () => {
     for (const w of seamSusp) {
       expect(Math.abs(w.compressionVelocity)).toBeLessThan(2.0);
       expect(w.normalForce).toBeLessThan(spec.massKg * GRAVITY_MPS2 * 0.7);
+    }
+  });
+
+  it('smooths alternating road facet normals and caps kerb step velocity and normal force spikes (M9.39)', () => {
+    const spec = createTestCarSpec();
+    const groundIndex = createFlatGroundIndex();
+    const steadyBody = createRigidBodyState({ x: 0, y: spec.comHeightMeters, z: 0 });
+    const steadyHits = castSuspensionRays(steadyBody, spec, groundIndex);
+    let susp = solveSuspension(
+      steadyBody,
+      spec,
+      steadyHits,
+      createInitialSuspensionStates(spec),
+      FIXED_DT,
+    );
+
+    // Rapid 2-degree road normal facet alternation must stay heavily damped without large damper sign reversals.
+    const sin2 = Math.sin((2 * Math.PI) / 180);
+    const cos2 = Math.cos((2 * Math.PI) / 180);
+    let maxDamperDelta = 0;
+    for (let step = 0; step < 8; step += 1) {
+      const sign = step % 2 === 0 ? 1 : -1;
+      const facetHits = steadyHits.map((hit) => ({
+        ...hit!,
+        normal: { x: sign * sin2, y: cos2, z: 0 },
+      }));
+      const prevDf = susp[0].damperForce;
+      susp = solveSuspension(
+        steadyBody,
+        spec,
+        [facetHits[0]!, facetHits[1]!, facetHits[2]!, facetHits[3]!],
+        susp,
+        FIXED_DT,
+      );
+      maxDamperDelta = Math.max(maxDamperDelta, Math.abs(susp[0].damperForce - prevDf));
+    }
+    expect(maxDamperDelta).toBeLessThan(250);
+
+    // Sudden +8 cm kerb step with tilted bevel normal must be rate-limited, upward-blended, and capped at 2.6x static corner weight.
+    const kerbHits = steadyHits.map((hit) => ({
+      ...hit!,
+      surfaceType: 'kerb' as const,
+      distance: Math.max(0.01, hit!.distance - 0.08),
+      point: { x: hit!.point.x, y: hit!.point.y + 0.08, z: hit!.point.z },
+      normal: { x: 0.35, y: Math.sqrt(1 - 0.35 * 0.35), z: 0 },
+    }));
+    const kerbSusp = solveSuspension(
+      steadyBody,
+      spec,
+      [kerbHits[0]!, kerbHits[1]!, kerbHits[2]!, kerbHits[3]!],
+      susp,
+      FIXED_DT,
+    );
+    const cornerWeight = spec.massKg * GRAVITY_MPS2 * 0.25;
+    for (const w of kerbSusp) {
+      expect(w.compressionVelocity).toBeLessThanOrEqual(KERB_MAX_BUMP_VELOCITY_MPS + 1e-6);
+      expect(w.contactNormal.y).toBeGreaterThan(0.985);
+      expect(w.normalForce).toBeLessThanOrEqual(cornerWeight * KERB_MAX_FORCE_WEIGHT_MULTIPLIER + 1e-3);
     }
   });
 });

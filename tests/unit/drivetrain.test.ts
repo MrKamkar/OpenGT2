@@ -413,4 +413,53 @@ describe('Drivetrain model (M9.5)', () => {
     }
     expect(state.gear).toBe(2);
   });
+
+  it('applies a smooth progressive soft rev-limiter taper across redline and allows near-redline cornering upshifts (M9.39)', () => {
+    const spec = createTestSpec();
+    const roadRpmAtSpeed = (rpm: number) => rpm;
+    const sampleTorqueAtRpm = (rpm: number): number => {
+      const state = createDrivetrainState(spec, 'manual');
+      state.gear = 0; // Neutral avoids shaft coupling drop so combustion torque reads cleanly
+      state.engineRpm = rpm;
+      stepDrivetrain(
+        state,
+        spec,
+        { throttle: 1, brake: 0, handbrake: 0, steer: 0 },
+        [0, 0, 0, 0],
+        0,
+        FIXED_DT,
+      );
+      return state.engineTorqueNm;
+    };
+
+    const redline = spec.engine.redlineRpm;
+    const tqBefore = sampleTorqueAtRpm(redline - 150);
+    const tqMidTaper = sampleTorqueAtRpm(redline - 20);
+    const tqAbove = sampleTorqueAtRpm(redline + 40);
+    const tqHardCut = sampleTorqueAtRpm(redline + 90);
+    expect(roadRpmAtSpeed(1)).toBe(1);
+    expect(tqBefore).toBeGreaterThan(tqMidTaper);
+    expect(tqMidTaper).toBeGreaterThan(tqAbove);
+    expect(tqAbove).toBeGreaterThan(0);
+    expect(tqHardCut).toBeLessThanOrEqual(0);
+
+    // Cornering inside wheelspin (slipRatio = 0.55) near redline (roadRpm >= 0.96 * upshiftRpm) must upshift instead of hanging on limiter
+    const autoState = createDrivetrainState(spec, 'auto');
+    const upshiftSpeedMps =
+      ((redline * 0.96 * Math.PI) / 30) /
+      (spec.drivetrain.gearRatios[0]! * spec.drivetrain.finalDriveRatio) *
+      spec.wheels[2].radiusMeters;
+    const omega = upshiftSpeedMps / spec.wheels[2].radiusMeters;
+    autoState.engineRpm = redline * 0.97;
+    stepDrivetrain(
+      autoState,
+      spec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0 },
+      [omega, omega, omega * 1.55, omega],
+      upshiftSpeedMps,
+      FIXED_DT,
+      0.55,
+    );
+    expect(autoState.gear).toBe(2);
+  });
 });

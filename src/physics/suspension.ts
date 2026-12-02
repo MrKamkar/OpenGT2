@@ -7,6 +7,7 @@ import {
   quatRotateVec3,
   vec3Add,
   vec3Dot,
+  vec3Normalize,
   vec3Scale,
 } from './math';
 import { type RigidBodyState, applyWorldForceAtPoint, getWorldPointVelocity } from './rigidBody';
@@ -27,16 +28,45 @@ export const MAX_SUSPENSION_VELOCITY_MPS = 8.0;
 /** Upward offset (m) lifting wheel raycast origins inside the upper chassis so deep compression never misses ground. */
 export const WHEEL_RAYCAST_ORIGIN_LIFT_METERS = 0.55;
 
+/** First-order time constant (s) smoothing wheel contact normals across `.tro` facet boundaries. */
+export const SUSPENSION_NORMAL_SMOOTH_TAU_S = 0.025;
+
+/** First-order time constant (s) smoothing grounded suspension compression velocity. */
+export const SUSPENSION_VELOCITY_SMOOTH_TAU_S = 0.02;
+
+/** Maximum deviation (m/s) allowed between finite-difference `dc/dt` and rigid-body normal mount velocity. */
+export const SUSPENSION_DERIV_CLAMP_OFFSET_MPS = 1.2;
+
+/** Fraction of raw kerb surface normal tilt retained toward world +Y up (simulates finite tyre envelope). */
+export const KERB_NORMAL_TILT_BLEND = 0.3;
+
+/** Upper bound on positive bump compression velocity (m/s) across discrete kerb steps. */
+export const KERB_MAX_BUMP_VELOCITY_MPS = 1.6;
+
+/** Scale factor on bump-stop damping when rolling over discrete kerb triangles. */
+export const KERB_BUMP_STOP_DAMP_SCALE = 0.45;
+
+/** Maximum upward compression step rate (m/s) when rolling onto discrete kerb polygons. */
+export const KERB_MAX_COMPRESSION_STEP_RATE_MPS = 1.6;
+
+/** Scale factor on bump-stop spring stiffness across discrete kerb steps. */
+export const KERB_BUMP_STOP_SPRING_SCALE = 0.35;
+
+/** Upper clamp on kerb wheel normal force as a multiple of static corner weight. */
+export const KERB_MAX_FORCE_WEIGHT_MULTIPLIER = 2.6;
+
 export interface WheelSuspensionState {
   readonly grounded: boolean;
   readonly compression: number;
   readonly compressionVelocity: number;
+  readonly smoothedDeriv?: number;
   readonly normalForce: number;
   readonly springForce: number;
   readonly damperForce: number;
   readonly antiRollForce: number;
   readonly contactPoint: PhysicsVec3;
   readonly contactNormal: PhysicsVec3;
+  readonly smoothedNormal?: PhysicsVec3;
   readonly surfaceType: PhysicsSurfaceType;
   readonly rayDistance: number;
   readonly wheelCenterWorld: PhysicsVec3;
@@ -50,12 +80,14 @@ export function createInitialSuspensionStates(
     grounded: false,
     compression: 0,
     compressionVelocity: 0,
+    smoothedDeriv: 0,
     normalForce: 0,
     springForce: 0,
     damperForce: 0,
     antiRollForce: 0,
     contactPoint: VEC3_ZERO,
     contactNormal: VEC3_UP,
+    smoothedNormal: VEC3_UP,
     surfaceType: 'asphalt',
     rayDistance: spec.suspension[wheel.axle].maxTravelMeters + wheel.radiusMeters,
     wheelCenterWorld: VEC3_ZERO,
@@ -122,11 +154,13 @@ interface RawWheelSuspensionEval {
   readonly grounded: boolean;
   readonly compression: number;
   readonly compressionVelocity: number;
+  readonly smoothedDeriv: number;
   readonly springForce: number;
   readonly damperForce: number;
   readonly bumpStopForce: number;
   readonly contactPoint: PhysicsVec3;
   readonly contactNormal: PhysicsVec3;
+  readonly smoothedNormal: PhysicsVec3;
   readonly surfaceType: PhysicsSurfaceType;
   readonly rayDistance: number;
   readonly wheelCenterWorld: PhysicsVec3;
@@ -154,11 +188,13 @@ function evaluateWheelSuspension(
       grounded: false,
       compression: 0,
       compressionVelocity: 0,
+      smoothedDeriv: 0,
       springForce: 0,
       damperForce: 0,
       bumpStopForce: 0,
       contactPoint: vec3Add(fullExtCenter, vec3Scale(downDir, wheel.radiusMeters)),
       contactNormal: chassisUp,
+      smoothedNormal: chassisUp,
       surfaceType: 'asphalt',
       rayDistance: maxRayDist,
       wheelCenterWorld: fullExtCenter,
@@ -167,20 +203,57 @@ function evaluateWheelSuspension(
   }
 
   const rawCompression = maxRayDist - hit.distance;
-  const compression = clamp(rawCompression, 0, axleSpec.maxTravelMeters);
+  const isKerb = hit.surfaceType === 'kerb';
+  const effectiveRawCompression =
+    isKerb && prev.grounded && dt > 0
+      ? Math.min(rawCompression, prev.compression + KERB_MAX_COMPRESSION_STEP_RATE_MPS * dt)
+      : rawCompression;
+  const compression = clamp(effectiveRawCompression, 0, axleSpec.maxTravelMeters);
 
-  // Compute chassis contact velocity along hit normal so discrete .tro seam steps cannot inject spikes.
+  // Filter discrete kerb bevel tilts toward +Y up to emulate finite tyre envelope.
+  const targetNormal = isKerb
+    ? vec3Normalize(
+        vec3Add(
+          vec3Scale(VEC3_UP, 1 - KERB_NORMAL_TILT_BLEND),
+          vec3Scale(hit.normal, KERB_NORMAL_TILT_BLEND),
+        ),
+        VEC3_UP,
+      )
+    : hit.normal;
+
+  let effectiveNormal = targetNormal;
+  if (prev.grounded && dt > 0) {
+    const alphaN = 1 - Math.exp(-dt / SUSPENSION_NORMAL_SMOOTH_TAU_S);
+    const prevNormal = prev.smoothedNormal ?? prev.contactNormal;
+    effectiveNormal = vec3Normalize(
+      vec3Add(vec3Scale(prevNormal, 1 - alphaN), vec3Scale(targetNormal, alphaN)),
+      targetNormal,
+    );
+  }
+
+  // Keep rigid-body mount velocity unlagged while filtering only discrete ray-step derivative spikes.
   const mountVel = getWorldPointVelocity(body, hit.point);
-  const mountCompVel = -vec3Dot(mountVel, hit.normal);
+  const mountCompVel = -vec3Dot(mountVel, effectiveNormal);
 
+  let smoothedDeriv = 0;
   let compressionVelocity: number;
   if (prev.grounded && dt > 0) {
     const rawDeriv = (compression - prev.compression) / dt;
-    const clampedDeriv = clamp(rawDeriv, mountCompVel - 2.0, mountCompVel + 2.0);
-    compressionVelocity = 0.55 * mountCompVel + 0.45 * clampedDeriv;
+    const clampedDeriv = clamp(
+      rawDeriv,
+      mountCompVel - SUSPENSION_DERIV_CLAMP_OFFSET_MPS,
+      mountCompVel + SUSPENSION_DERIV_CLAMP_OFFSET_MPS,
+    );
+    const prevDeriv = prev.smoothedDeriv ?? 0;
+    const alphaV = 1 - Math.exp(-dt / SUSPENSION_VELOCITY_SMOOTH_TAU_S);
+    smoothedDeriv = prevDeriv + (clampedDeriv - prevDeriv) * alphaV;
+    compressionVelocity = 0.65 * mountCompVel + 0.35 * smoothedDeriv;
   } else {
     // Smooth touchdown velocity from world contact velocity along hit normal
     compressionVelocity = Math.max(0, mountCompVel);
+  }
+  if (isKerb && compressionVelocity > KERB_MAX_BUMP_VELOCITY_MPS) {
+    compressionVelocity = KERB_MAX_BUMP_VELOCITY_MPS;
   }
   compressionVelocity = clamp(
     compressionVelocity,
@@ -194,18 +267,25 @@ function evaluateWheelSuspension(
   const damperForce = damperCoeff * compressionVelocity;
 
   const bumpZone = Math.max(0.01, axleSpec.maxTravelMeters * BUMP_STOP_ENGAGE_FRACTION);
-  const progressiveExcess = Math.max(0, rawCompression - (axleSpec.maxTravelMeters - bumpZone));
+  const progressiveExcess = Math.max(
+    0,
+    effectiveRawCompression - (axleSpec.maxTravelMeters - bumpZone),
+  );
   const normalizedExcess = progressiveExcess / bumpZone;
+  const bumpStopSpringScale = isKerb ? KERB_BUMP_STOP_SPRING_SCALE : 1;
   const bumpStopSpring =
     progressiveExcess *
     normalizedExcess *
     axleSpec.stiffnessNPerM *
     BUMP_STOP_STIFFNESS_MULTIPLIER *
-    0.65;
+    0.65 *
+    bumpStopSpringScale;
+  const bumpStopDampScale = isKerb ? KERB_BUMP_STOP_DAMP_SCALE : 1;
   const bumpStopDamp =
     compressionVelocity > 0 && progressiveExcess > 0
       ? axleSpec.bumpDampingNPerMps *
         0.75 *
+        bumpStopDampScale *
         clamp(normalizedExcess, 0, 1.5) *
         compressionVelocity
       : 0;
@@ -218,11 +298,13 @@ function evaluateWheelSuspension(
     grounded: true,
     compression,
     compressionVelocity,
+    smoothedDeriv,
     springForce,
     damperForce,
     bumpStopForce,
     contactPoint: hit.point,
-    contactNormal: hit.normal,
+    contactNormal: effectiveNormal,
+    smoothedNormal: effectiveNormal,
     surfaceType: hit.surfaceType,
     rayDistance: hit.distance,
     wheelCenterWorld,
@@ -357,8 +439,9 @@ export function solveSuspension(
     -rearArb,
   ];
 
-  const maxWheelForce =
-    (spec.massKg * GRAVITY_MPS2 * 0.25) * MAX_SUSPENSION_FORCE_WEIGHT_MULTIPLIER;
+  const staticCornerWeight = spec.massKg * GRAVITY_MPS2 * 0.25;
+  const maxWheelForce = staticCornerWeight * MAX_SUSPENSION_FORCE_WEIGHT_MULTIPLIER;
+  const maxKerbWheelForce = staticCornerWeight * KERB_MAX_FORCE_WEIGHT_MULTIPLIER;
 
   const finalizeWheel = (idx: 0 | 1 | 2 | 3): WheelSuspensionState => {
     const raw = rawEvals[idx];
@@ -368,12 +451,14 @@ export function solveSuspension(
         grounded: false,
         compression: 0,
         compressionVelocity: 0,
+        smoothedDeriv: 0,
         normalForce: 0,
         springForce: 0,
         damperForce: 0,
         antiRollForce: 0,
         contactPoint: raw.contactPoint,
         contactNormal: raw.contactNormal,
+        smoothedNormal: raw.smoothedNormal,
         surfaceType: raw.surfaceType,
         rayDistance: raw.rayDistance,
         wheelCenterWorld: raw.wheelCenterWorld,
@@ -382,7 +467,8 @@ export function solveSuspension(
     }
 
     const totalForce = raw.springForce + raw.damperForce + raw.bumpStopForce + arb;
-    const normalForce = clamp(totalForce, 0, maxWheelForce);
+    const forceLimit = raw.surfaceType === 'kerb' ? maxKerbWheelForce : maxWheelForce;
+    const normalForce = clamp(totalForce, 0, forceLimit);
 
     if (normalForce > 0) {
       applyWorldForceAtPoint(
@@ -396,12 +482,14 @@ export function solveSuspension(
       grounded: true,
       compression: raw.compression,
       compressionVelocity: raw.compressionVelocity,
+      smoothedDeriv: raw.smoothedDeriv,
       normalForce,
       springForce: raw.springForce,
       damperForce: raw.damperForce,
       antiRollForce: arb,
       contactPoint: raw.contactPoint,
       contactNormal: raw.contactNormal,
+      smoothedNormal: raw.smoothedNormal,
       surfaceType: raw.surfaceType,
       rayDistance: raw.rayDistance,
       wheelCenterWorld: raw.wheelCenterWorld,

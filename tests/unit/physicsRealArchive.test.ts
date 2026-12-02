@@ -1837,4 +1837,202 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
 
     expect(verifiedKeiCount).toBe(3);
   }, 60_000);
+
+  it('maintains smooth suspension compression during sustained W+A plowing and glides cleanly on shallow wall grazes and kerb strikes (M9.39)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const assetIndex = buildCarAssetIndex(allEntries);
+    const car0 = catalog.listCars()[0]!;
+    const assets0 = assetIndex.resolve(car0.carId);
+    const cdoBytes = await gunzip(
+      await cachedSource.read(assets0.dayModel!.address, assets0.dayModel!.address + assets0.dayModel!.size),
+    );
+    const carModel0 = buildCarModel(parseCdo(cdoBytes));
+    const flat = createFlatAsphaltCollisionIndex(4000, 4000);
+
+    // 1. Flat sustained W+A hard plowing across FF/FR/4WD without 24 Hz limiter pumping or damper hopping
+    for (const layout of ['FF', 'FR', '4WD'] as const) {
+      const spec = buildCarPhysicsSpec(car0, { carModel: carModel0, driveLayout: layout });
+      const sim = new VehicleSimulation(spec, flat, {
+        initialPosition: { x: 0, y: spec.comHeightMeters, z: 0 },
+      });
+      const input = new InputManager({ initialContext: 'race' });
+      const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+      for (let i = 0; i < 2400 && sim.getSnapshot().speedKph < 110; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+      input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+      let fzSpikes = 0;
+      let prevFz = 0;
+      for (let i = 0; i < 240; i += 1) {
+        sim.stepFixed(adapter.step(FIXED_DT, sim.getSnapshot().speedMps).controls, FIXED_DT);
+        const fz = sim.getSnapshot().wheels[1].normalForce;
+        if (i > 40 && Math.abs(fz - prevFz) > 120) {
+          fzSpikes += 1;
+        }
+        prevFz = fz;
+      }
+      expect(fzSpikes).toBe(0);
+    }
+
+    // Load Catalog Track #0 for real curve plowing, shallow wall grazes, and kerb strikes
+    const troEntry = allEntries.find(
+      (e) => e.kind === 'file' && e.path.toLowerCase().startsWith('crsobj/') && e.path.toLowerCase().endsWith('.tro.gz'),
+    )!;
+    const tro = parseTro(
+      await gunzip(await cachedSource.read(troEntry.address, troEntry.address + troEntry.size)),
+    );
+    const trackMesh = buildCollisionMesh(tro);
+    const track0 = new CollisionIndex(trackMesh);
+    const spec0 = buildCarPhysicsSpec(car0, { carModel: carModel0 });
+
+    const getSegPose = (segIdx: number) => {
+      const s = trackMesh.segments[segIdx]!;
+      const sn = trackMesh.segments[(segIdx + 1) % trackMesh.segments.length]!;
+      const p = {
+        x: 0.5 * (s.bounds.min.x + s.bounds.max.x),
+        y: s.bounds.max.y,
+        z: 0.5 * (s.bounds.min.z + s.bounds.max.z),
+      };
+      const pn = {
+        x: 0.5 * (sn.bounds.min.x + sn.bounds.max.x),
+        y: sn.bounds.max.y,
+        z: 0.5 * (sn.bounds.min.z + sn.bounds.max.z),
+      };
+      const hit = track0.raycastWheelDown({ x: p.x, y: p.y + 8, z: p.z }, { x: 0, y: -1, z: 0 }, 30);
+      const yaw = Math.atan2(-(pn.x - p.x), -(pn.z - p.z));
+      return {
+        pos: { x: p.x, y: (hit?.point.y ?? s.bounds.min.y) + spec0.comHeightMeters + 0.02, z: p.z },
+        yaw,
+        dir: { x: -Math.sin(yaw), z: -Math.cos(yaw) },
+      };
+    };
+
+    // 2. Shallow 10 deg wall grazes on Track #0 Seg 0 at 60/90/120 km/h (0 escapes, smooth glide)
+    for (const angleDeg of [10, -10]) {
+      for (const kph of [60, 90, 120]) {
+        const pose = getSegPose(0);
+        const yaw = pose.yaw + (angleDeg * Math.PI) / 180;
+        const dir = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+        const sim = new VehicleSimulation(spec0, track0, {
+          initialPosition: pose.pos,
+          initialYawRad: yaw,
+        });
+        const v = kph / 3.6;
+        (sim as unknown as { body: { linearVelocity: { x: number; y: number; z: number } } }).body.linearVelocity = {
+          x: dir.x * v,
+          y: 0,
+          z: dir.z * v,
+        };
+        let maxYawRate = 0;
+        let maxDv = 0;
+        let hitStep = -1;
+        let post30Kph = 0;
+        let prevWalls = 0;
+        let preVx = dir.x * v;
+        let preVz = dir.z * v;
+        for (let i = 0; i < 420; i += 1) {
+          sim.stepFixed({ throttle: 0.3, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+          const snap = sim.getSnapshot();
+          const dv = Math.hypot(snap.linearVelocity.x - preVx, snap.linearVelocity.z - preVz);
+          if (snap.wallCollisionCount > prevWalls) {
+            if (hitStep < 0) hitStep = i;
+            maxDv = Math.max(maxDv, dv);
+          }
+          if (hitStep >= 0) {
+            maxYawRate = Math.max(maxYawRate, Math.abs(snap.angularVelocity.y));
+            if (i === hitStep + 30) post30Kph = snap.speedKph;
+          }
+          prevWalls = snap.wallCollisionCount;
+          preVx = snap.linearVelocity.x;
+          preVz = snap.linearVelocity.z;
+          expect(snap.pose.position.y).toBeGreaterThan(pose.pos.y - 5);
+        }
+        expect(hitStep).toBeGreaterThanOrEqual(0);
+        expect(maxYawRate).toBeLessThanOrEqual(2.5);
+        expect(maxDv).toBeLessThanOrEqual(6.5);
+        expect(post30Kph).toBeGreaterThanOrEqual(kph * 0.7);
+      }
+    }
+
+    // 3. Real GT2.VOL Track #0 kerb strikes on Seg 9, 14, 15, 17 at 100-120 km/h
+    const maxAllowedKerbFz = spec0.massKg * GRAVITY_MPS2 * 0.25 * 2.6 + 1;
+    for (const segIdx of [9, 14, 15, 17]) {
+      let kx = 0;
+      let ky = 0;
+      let kz = 0;
+      let found = false;
+      for (let ti = 0; ti < trackMesh.triangleCount; ti += 1) {
+        if (
+          trackMesh.segmentIndices[ti] === segIdx &&
+          trackMesh.groundMaterials?.[ti] === 1 &&
+          trackMesh.normals[ti * 3 + 1]! > 0.6
+        ) {
+          const b = ti * 9;
+          kx = (trackMesh.vertices[b]! + trackMesh.vertices[b + 3]! + trackMesh.vertices[b + 6]!) / 3;
+          ky = (trackMesh.vertices[b + 1]! + trackMesh.vertices[b + 4]! + trackMesh.vertices[b + 7]!) / 3;
+          kz = (trackMesh.vertices[b + 2]! + trackMesh.vertices[b + 5]! + trackMesh.vertices[b + 8]!) / 3;
+          found = true;
+          break;
+        }
+      }
+      expect(found).toBe(true);
+      const pose = getSegPose(segIdx);
+      const startX = kx - pose.dir.x * 10;
+      const startZ = kz - pose.dir.z * 10;
+      const gHit = track0.raycastWheelDown({ x: startX, y: ky + 8, z: startZ }, { x: 0, y: -1, z: 0 }, 20);
+      const sim = new VehicleSimulation(spec0, track0, {
+        initialPosition: { x: startX, y: (gHit?.point.y ?? ky) + spec0.comHeightMeters, z: startZ },
+        initialYawRad: pose.yaw,
+      });
+      for (let i = 0; i < 20; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      const kph = segIdx === 17 ? 100 : 120;
+      const v = kph / 3.6;
+      (sim as unknown as { body: { linearVelocity: { x: number; y: number; z: number } } }).body.linearVelocity = {
+        x: pose.dir.x * v,
+        y: 0,
+        z: pose.dir.z * v,
+      };
+      let firstKerb = -1;
+      let airAll = 0;
+      let maxKerbFz = 0;
+      let maxKerbVy = -99;
+      for (let i = 0; i < 90; i += 1) {
+        sim.stepFixed({ throttle: 0.4, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        const snap = sim.getSnapshot();
+        const hasKerb = snap.wheels.some((w) => w.surfaceType === 'kerb');
+        if (hasKerb && firstKerb < 0) firstKerb = i;
+        if (hasKerb) {
+          maxKerbVy = Math.max(maxKerbVy, snap.linearVelocity.y);
+          for (const w of snap.wheels) {
+            if (w.surfaceType === 'kerb') {
+              maxKerbFz = Math.max(maxKerbFz, w.normalForce);
+            }
+          }
+        }
+        if (firstKerb >= 0 && i <= firstKerb + 35 && snap.wheels.every((w) => !w.grounded)) {
+          airAll += 1;
+        }
+      }
+      expect(firstKerb).toBeGreaterThanOrEqual(0);
+      expect(airAll).toBe(0);
+      expect(maxKerbFz).toBeLessThanOrEqual(maxAllowedKerbFz);
+      if (segIdx === 17) {
+        expect(maxKerbVy).toBeLessThan(0.5);
+      }
+    }
+  }, 60_000);
 });

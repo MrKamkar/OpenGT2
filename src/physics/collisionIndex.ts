@@ -49,14 +49,26 @@ export const WALL_MAX_PUSH_OUT_METERS = 1.0;
 /** Segment endpoint capture radius (m) so corners do not snag between adjacent barrier edges. */
 export const WALL_ENDPOINT_RADIUS_METERS = 0.15;
 
-/** Coefficient of restitution against track barrier walls (`0` = pure inelastic slide, `1` = elastic). */
-export const WALL_COLLISION_RESTITUTION = 0.15;
+/** Baseline restitution against track barrier walls (`0` = pure inelastic slide, `1` = elastic). */
+export const WALL_COLLISION_RESTITUTION = 0.1;
 
-/** Tangential wall friction factor applied to inward impact speed during wall scraping. */
-export const WALL_COLLISION_FRICTION = 0.25;
+/** Restitution at shallow grazing wall contact angles so scrapes glide without bouncing off. */
+export const WALL_MIN_GRAZE_RESTITUTION = 0.02;
+
+/** Restitution upper bound for sharp frontal barrier impacts. */
+export const WALL_MAX_IMPACT_RESTITUTION = 0.1;
+
+/** Baseline tangential wall friction factor during wall scraping. */
+export const WALL_COLLISION_FRICTION = 0.18;
+
+/** Minimum Coulomb wall friction on shallow scrapes so barriers glide smoothly without sticking. */
+export const WALL_MIN_GRAZE_FRICTION = 0.14;
+
+/** Maximum Coulomb wall friction on sharp barrier impacts. */
+export const WALL_MAX_IMPACT_FRICTION = 0.24;
 
 /** Maximum single-step yaw angular velocity change (rad/s) induced by a barrier scrape. */
-export const WALL_MAX_YAW_VELOCITY_DELTA_RAD_S = 6.0;
+export const WALL_MAX_YAW_VELOCITY_DELTA_RAD_S = 3.5;
 
 /** Epsilon for ray-triangle intersection and degenerate edge filtering. */
 export const COLLISION_RAYCAST_EPSILON = 1e-7;
@@ -1141,6 +1153,9 @@ export class CollisionIndex {
     let bestContactOffsetZ = 0;
     let sumNormalX = 0;
     let sumNormalZ = 0;
+    let sumContactOffX = 0;
+    let sumContactOffZ = 0;
+    let sumContactPen = 0;
 
     // Phase 1: Continuous swept-segment CCD (prevPosition -> position) on center + 4 corners, ordered by earliest alpha.
     const crossedBarriers = new Set<IndexedWallBarrier>();
@@ -1228,11 +1243,14 @@ export class CollisionIndex {
           totalContacts += 1;
           sumNormalX += b.nx * maxCcdPenForBarrier;
           sumNormalZ += b.nz * maxCcdPenForBarrier;
+          const off = localOffsets[bestOffIdx]!;
+          sumContactOffX += off.x * maxCcdPenForBarrier;
+          sumContactOffZ += off.z * maxCcdPenForBarrier;
+          sumContactPen += maxCcdPenForBarrier;
           if (maxCcdPenForBarrier > deepestPenetration) {
             deepestPenetration = maxCcdPenForBarrier;
             bestNormalX = b.nx;
             bestNormalZ = b.nz;
-            const off = localOffsets[bestOffIdx]!;
             bestContactOffsetX = off.x;
             bestContactOffsetZ = off.z;
           }
@@ -1250,6 +1268,9 @@ export class CollisionIndex {
       let passBestNz = 0;
       let passBestOffX = 0;
       let passBestOffZ = 0;
+      let passSumOffX = 0;
+      let passSumOffZ = 0;
+      let passSumPen = 0;
 
       for (const b of candidates) {
         if (hasPrev && !crossedBarriers.has(b)) {
@@ -1280,6 +1301,9 @@ export class CollisionIndex {
           passContacts += 1;
           passSumNx += b.nx * pen;
           passSumNz += b.nz * pen;
+          passSumOffX += off.x * pen;
+          passSumOffZ += off.z * pen;
+          passSumPen += pen;
 
           if (pen > passDeepest) {
             passDeepest = pen;
@@ -1305,6 +1329,9 @@ export class CollisionIndex {
       totalContacts += passContacts;
       sumNormalX += passSumNx;
       sumNormalZ += passSumNz;
+      sumContactOffX += passSumOffX;
+      sumContactOffZ += passSumOffZ;
+      sumContactPen += passSumPen;
       if (passDeepest > deepestPenetration) {
         deepestPenetration = passDeepest;
         bestNormalX = passBestNx;
@@ -1338,11 +1365,10 @@ export class CollisionIndex {
       z: workingZ - query.position.z,
     };
 
-    const rContact: PhysicsVec3 = {
-      x: bestContactOffsetX,
-      y: 0,
-      z: bestContactOffsetZ,
-    };
+    const rContact: PhysicsVec3 =
+      sumContactPen > 1e-6
+        ? { x: sumContactOffX / sumContactPen, y: 0, z: sumContactOffZ / sumContactPen }
+        : { x: bestContactOffsetX, y: 0, z: bestContactOffsetZ };
     const contactVel = vec3Add(
       query.linearVelocity,
       vec3Cross(query.angularVelocity, rContact),
@@ -1359,26 +1385,56 @@ export class CollisionIndex {
     let angularVelocityDelta = VEC3_ZERO;
 
     if (vn < 0) {
-      const normalImpulseVel = -(1 + WALL_COLLISION_RESTITUTION) * vn;
-      const dvNormal = vec3Scale(contactNormal, normalImpulseVel);
+      const invMass = query.massKg > 1e-3 ? 1 / query.massKg : 0;
+      const invInertiaY = query.inertiaY > 1e-3 ? 1 / query.inertiaY : 0;
 
-      // Tangential friction along wall
+      const inwardSpeed = -vn;
+      const horizSpeed = Math.hypot(contactVelHoriz.x, contactVelHoriz.z);
+      const sinTheta = clamp(inwardSpeed / Math.max(horizSpeed, 0.5), 0, 1);
+      const eEff = clamp(
+        WALL_MIN_GRAZE_RESTITUTION +
+          (WALL_MAX_IMPACT_RESTITUTION - WALL_MIN_GRAZE_RESTITUTION) * sinTheta,
+        WALL_MIN_GRAZE_RESTITUTION,
+        WALL_MAX_IMPACT_RESTITUTION,
+      );
+      const muWall = clamp(
+        WALL_MIN_GRAZE_FRICTION +
+          (WALL_MAX_IMPACT_FRICTION - WALL_MIN_GRAZE_FRICTION) * sinTheta,
+        WALL_MIN_GRAZE_FRICTION,
+        WALL_MAX_IMPACT_FRICTION,
+      );
+
+      // Exact 2D rigid-body effective inverse mass at the weighted wall contact point: 1/m + (r x n)_y^2 / I_y.
+      const rPerpN = rContact.z * contactNormal.x - rContact.x * contactNormal.z;
+      const invMassEffN = invMass + rPerpN * rPerpN * invInertiaY;
+      const normalImpulseScalar = invMassEffN > 1e-9 ? ((1 + eEff) * inwardSpeed) / invMassEffN : 0;
+      const dvNormal = vec3Scale(contactNormal, normalImpulseScalar * invMass);
+
+      // Smooth Coulomb tangential friction along wall
       const vTangent = vec3Sub(contactVelHoriz, vec3Scale(contactNormal, vn));
       const tangentSpeed = vec3Length(vTangent);
       let dvTangent = VEC3_ZERO;
+      let tanImpulseScalar = 0;
+      let tanDir = VEC3_ZERO;
       if (tangentSpeed > 1e-5) {
-        const tanDir = vec3Normalize(vTangent, VEC3_ZERO);
-        const frictionStop = Math.min(tangentSpeed, WALL_COLLISION_FRICTION * (-vn));
-        dvTangent = vec3Scale(tanDir, -frictionStop);
+        tanDir = vec3Normalize(vTangent, VEC3_ZERO);
+        const rPerpT = rContact.z * tanDir.x - rContact.x * tanDir.z;
+        const invMassEffT = invMass + rPerpT * rPerpT * invInertiaY;
+        const maxStopImpulse = invMassEffT > 1e-9 ? tangentSpeed / invMassEffT : 0;
+        tanImpulseScalar = Math.min(maxStopImpulse, muWall * normalImpulseScalar);
+        dvTangent = vec3Scale(tanDir, -tanImpulseScalar * invMass);
       }
 
       linearVelocityDelta = vec3Add(dvNormal, dvTangent);
 
-      // Yaw response from off-center wall impact
-      if (query.inertiaY > 1e-3 && query.massKg > 1e-3) {
-        const impulseWorld = vec3Scale(linearVelocityDelta, query.massKg);
-        const angularImpulse = vec3Cross(rContact, impulseWorld);
-        const rawDeltaYaw = angularImpulse.y / query.inertiaY;
+      // Yaw response from exact combined normal + tangential wall impulse
+      if (invInertiaY > 0) {
+        const impulseWorld = vec3Add(
+          vec3Scale(contactNormal, normalImpulseScalar),
+          vec3Scale(tanDir, -tanImpulseScalar),
+        );
+        const angularImpulseY = rContact.z * impulseWorld.x - rContact.x * impulseWorld.z;
+        const rawDeltaYaw = angularImpulseY * invInertiaY;
         const clampedDeltaYaw = clamp(
           rawDeltaYaw,
           -WALL_MAX_YAW_VELOCITY_DELTA_RAD_S,
