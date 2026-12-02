@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_VEHICLE_SFX_TONE_MAP,
+  VEHICLE_SFX_KERB_ATTACK_TAU_SECONDS,
+  VEHICLE_SFX_TYRE_SQUEAL_ATTACK_TAU_SECONDS,
+  VEHICLE_SFX_TYRE_SQUEAL_DUAL_VOICE_GAIN_SCALE,
+  VEHICLE_SFX_TYRE_SQUEAL_RELEASE_TAU_SECONDS,
+  VEHICLE_SFX_TYRE_SQUEAL_SECONDARY_PITCH_RATIO,
   VEHICLE_SFX_WALL_IMPACT_COOLDOWN_SECONDS,
   VehicleSfx,
+  buildSeamlessSustainLoopPcm,
   computeVehicleSfxChannelTargets,
   type AudioBufferLike,
   type AudioNodeLike,
@@ -15,8 +21,10 @@ import type { InstToneRecord, SerializedInstBank, SerializedInstTone } from '../
 
 class MockParam implements AudioParamLike {
   value = 0;
-  setTargetAtTime(target: number): void {
+  lastTimeConstant = 0;
+  setTargetAtTime(target: number, _startTime: number, timeConstant: number): void {
     this.value = target;
+    this.lastTimeConstant = timeConstant;
   }
 }
 
@@ -57,6 +65,7 @@ class MockSource implements PlaybackAudioBufferSourceLike<MockBuffer> {
   readonly playbackRate = new MockParam();
   onended: (() => void) | null = null;
   started = false;
+  startOffset = 0;
   stopped = false;
   disconnected = false;
   lastDuration: number | undefined;
@@ -67,8 +76,9 @@ class MockSource implements PlaybackAudioBufferSourceLike<MockBuffer> {
   disconnect(): void {
     this.disconnected = true;
   }
-  start(_when?: number, _offset?: number, duration?: number): void {
+  start(_when?: number, offset?: number, duration?: number): void {
     this.started = true;
+    this.startOffset = offset ?? 0;
     this.lastDuration = duration;
   }
   stop(): void {
@@ -229,9 +239,11 @@ describe('M11.5 VehicleSfx authentic INST playback', () => {
 
     const snap = sfx.getSnapshot();
     expect(snap.activeLoopChannels).toBe(5);
+    expect(snap.activeLoopVoices).toBe(6);
     expect(snap.toneMap).toEqual(DEFAULT_VEHICLE_SFX_TONE_MAP);
-    // 1 output gain + 5 persistent loops * 2 = 11 nodes
-    expect(sfx.getActiveNodeCount()).toBe(11);
+    expect(snap.toneMap.gravelRollTone).toBe(12);
+    // 1 output gain + 6 persistent loop voices (2 equal-power tyre squeal + 4 surface/wind) * 2 = 13 nodes
+    expect(sfx.getActiveNodeCount()).toBe(13);
 
     sfx.update({
       speedMps: 35,
@@ -242,16 +254,41 @@ describe('M11.5 VehicleSfx authentic INST playback', () => {
         { grounded: true, slipRatio: 0.55, slipAngleRad: 0.22, surfaceType: 'asphalt' },
       ],
     });
-    expect(ctx.sources.slice(0, 5).every((s) => s.started && s.loop)).toBe(true);
-    // Tyre squeal gain node (index 1 after outputGainNode) is active
-    expect(ctx.gains[1]?.gain.value).toBeGreaterThan(0.2);
+    expect(ctx.sources.slice(0, 6).every((s) => s.started && s.loop)).toBe(true);
+    // Dual tyre-squeal voices start 50% phase-staggered, detuned, and equal-power normalized
+    expect(ctx.sources[1]!.startOffset).toBeGreaterThan(ctx.sources[0]!.startOffset);
+    expect(ctx.sources[1]!.playbackRate.value).toBeCloseTo(
+      ctx.sources[0]!.playbackRate.value * VEHICLE_SFX_TYRE_SQUEAL_SECONDARY_PITCH_RATIO,
+      5,
+    );
+    expect(ctx.gains[1]?.gain.value).toBeGreaterThan(0.18);
+    expect(ctx.gains[2]?.gain.value).toBeCloseTo(ctx.gains[1]!.gain.value, 6);
+    expect(ctx.gains[1]!.gain.lastTimeConstant).toBeCloseTo(
+      VEHICLE_SFX_TYRE_SQUEAL_ATTACK_TAU_SECONDS,
+      6,
+    );
+
+    // Releasing slip uses smoother release time constant on both squeal voices
+    sfx.update({
+      speedMps: 35,
+      wheels: [
+        { grounded: true, slipRatio: 0.01, slipAngleRad: 0.01, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.01, slipAngleRad: 0.01, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.01, slipAngleRad: 0.01, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.01, slipAngleRad: 0.01, surfaceType: 'asphalt' },
+      ],
+    });
+    expect(ctx.gains[1]!.gain.lastTimeConstant).toBeCloseTo(
+      VEHICLE_SFX_TYRE_SQUEAL_RELEASE_TAU_SECONDS,
+      6,
+    );
 
     // Wall impact below threshold is ignored
     expect(sfx.triggerWallImpact(0.8)).toBe(false);
     // Wall impact above threshold plays and enforces cooldown
     expect(sfx.triggerWallImpact(4.0)).toBe(true);
     expect(sfx.getSnapshot().activeOneShotCount).toBe(1);
-    expect(sfx.getActiveNodeCount()).toBe(13);
+    expect(sfx.getActiveNodeCount()).toBe(15);
     // Immediate scrape within cooldown does NOT machine-gun
     ctx.currentTime += VEHICLE_SFX_WALL_IMPACT_COOLDOWN_SECONDS * 0.5;
     expect(sfx.triggerWallImpact(9.0)).toBe(false);
@@ -276,7 +313,7 @@ describe('M11.5 VehicleSfx authentic INST playback', () => {
     expect(sfx.getSnapshot().activeOneShotCount).toBe(3);
 
     // One-shot onended cleans up node count automatically
-    const firstOneShot = ctx.sources[5]!;
+    const firstOneShot = ctx.sources[6]!;
     firstOneShot.triggerEnded();
     expect(sfx.getSnapshot().activeOneShotCount).toBe(2);
     expect(firstOneShot.disconnected).toBe(true);
@@ -292,11 +329,72 @@ describe('M11.5 VehicleSfx authentic INST playback', () => {
     sfx.update({ speedMps: 35, wheels: [], paused: true });
     expect(ctx.gains[0]?.gain.value).toBe(0);
 
-    // Dispose stops/disconnects every persistent loop and remaining one-shot
+    // Dispose stops/disconnects every persistent loop (including both squeal voices) and disconnects all one-shots
     sfx.dispose();
     sfx.dispose();
     expect(sfx.getActiveNodeCount()).toBe(0);
+    expect(ctx.sources.slice(0, 6).every((s) => s.stopped && s.disconnected)).toBe(true);
     expect(ctx.sources.every((s) => s.disconnected)).toBe(true);
     expect(ctx.gains.every((g) => g.disconnected)).toBe(true);
+  });
+
+  it('builds a seamless extended sustain loop from long-body/short-tail PCM and balances kerb/grass/gravel mix (M11.8)', () => {
+    // Realistic T11-like geometry: 14,000 samples @ 11,025 Hz with only [11004..14000] (272 ms) ADPCM loop
+    const sampleRate = 11025;
+    const pcm = new Float32Array(14000);
+    for (let i = 0; i < pcm.length; i += 1) {
+      pcm[i] = 0.25 * Math.sin((2 * Math.PI * 750 * i) / sampleRate);
+    }
+    const extended = buildSeamlessSustainLoopPcm(pcm, sampleRate, 11004, 14000);
+    expect(extended).not.toBeNull();
+    expect(extended!.length / sampleRate).toBeGreaterThan(0.9);
+    expect(extended!.every((s) => Number.isFinite(s))).toBe(true);
+
+    // Already-long or tiny loops return null and keep native ADPCM loop points untouched
+    expect(buildSeamlessSustainLoopPcm(pcm, sampleRate, 56, 14000)).toBeNull();
+    expect(buildSeamlessSustainLoopPcm(new Float32Array(280), sampleRate, 28, 280)).toBeNull();
+
+    // Sub-linear wheel weighting keeps 1-wheel kerb and 2-wheel off-track clearly audible at 100 km/h
+    const kerb1w = computeVehicleSfxChannelTargets({
+      speedMps: 100 / 3.6,
+      wheels: [
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'kerb' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'asphalt' },
+      ],
+    });
+    expect(kerb1w.kerbGain).toBeGreaterThan(0.45);
+
+    const offTrack2w = computeVehicleSfxChannelTargets({
+      speedMps: 100 / 3.6,
+      wheels: [
+        { grounded: true, slipRatio: 0.04, slipAngleRad: 0.03, surfaceType: 'grass' },
+        { grounded: true, slipRatio: 0.04, slipAngleRad: 0.03, surfaceType: 'grass' },
+        { grounded: true, slipRatio: 0.04, slipAngleRad: 0.03, surfaceType: 'gravel' },
+        { grounded: true, slipRatio: 0.04, slipAngleRad: 0.03, surfaceType: 'gravel' },
+      ],
+    });
+    expect(offTrack2w.grassGain).toBeGreaterThan(0.4);
+    expect(offTrack2w.gravelGain).toBeGreaterThan(0.4);
+
+    // Verify snappy kerb attack tau and equal-power gain normalization factor
+    expect(VEHICLE_SFX_TYRE_SQUEAL_DUAL_VOICE_GAIN_SCALE).toBeCloseTo(Math.SQRT1_2, 6);
+    const ctx = new MockSfxContext();
+    const dest = new MockGain();
+    const sfx = new VehicleSfx(ctx, dest, buildMockRaceSfxBank());
+    sfx.update({
+      speedMps: 100 / 3.6,
+      wheels: [
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'kerb' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'asphalt' },
+        { grounded: true, slipRatio: 0.02, slipAngleRad: 0.03, surfaceType: 'asphalt' },
+      ],
+    });
+    // Gain indices: 0=output, 1=squealA, 2=squealB, 3=gravel, 4=grass, 5=kerb, 6=wind
+    expect(ctx.gains[5]!.gain.value).toBeGreaterThan(0.3);
+    expect(ctx.gains[5]!.gain.lastTimeConstant).toBeCloseTo(VEHICLE_SFX_KERB_ATTACK_TAU_SECONDS, 6);
+    sfx.dispose();
   });
 });

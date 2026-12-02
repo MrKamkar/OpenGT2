@@ -5,11 +5,23 @@ import type { TransmissionMode, VehicleControls, WheelSlotTuple } from './types'
 /** Cooldown duration (s) after an automatic gear shift to prevent rapid gear hunting. */
 export const AUTO_SHIFT_COOLDOWN_SECONDS = 0.25;
 
-/** Fraction of redline RPM at which automatic mode upshifts under throttle. */
+/** Fraction of redline RPM at which automatic mode upshifts under full throttle. */
 export const AUTO_UPSHIFT_RPM_FRACTION = 0.94;
 
-/** Baseline fraction of redline RPM at which automatic mode downshifts. */
+/** Lower fraction of redline RPM at which automatic mode upshifts under steady partial throttle. */
+export const AUTO_UPSHIFT_PARTIAL_THROTTLE_RPM_FRACTION = 0.78;
+
+/** Continuous duration (s) required for partial-throttle early upshift so keyboard W ramp (0->1 in ~0.14 s) never short-shifts. */
+export const AUTO_UPSHIFT_PARTIAL_THROTTLE_HOLD_SECONDS = 0.18;
+
+/** Throttle threshold at or above which automatic mode uses the full-throttle upshift RPM fraction. */
+export const AUTO_UPSHIFT_FULL_THROTTLE_THRESHOLD = 0.85;
+
+/** Baseline upper fraction of redline RPM at which automatic mode downshifts. */
 export const AUTO_DOWNSHIFT_RPM_FRACTION = 0.45;
+
+/** Target fraction of redline RPM landed in the lower gear after an automatic downshift (prevents premature 2->1 downshifts and gear hunting). */
+export const AUTO_DOWNSHIFT_TARGET_LOWER_RPM_FRACTION = 0.46;
 
 /** Minimum RPM separation between post-upshift RPM and downshift threshold to avoid gear hunting. */
 export const AUTO_MIN_SHIFT_HYSTERESIS_RPM = 600;
@@ -28,6 +40,24 @@ export const AUTO_UPSHIFT_NEAR_REDLINE_ROAD_RPM_FRACTION = 0.95;
 
 /** Maximum slip ratio allowed for near-redline automatic upshift so inside corner wheelspin cannot stall shifts into the limiter. */
 export const AUTO_UPSHIFT_NEAR_REDLINE_MAX_SLIP_RATIO = 0.75;
+
+/** Continuous duration (s) above `upshiftRpm` before sustained-hang escape allows upshift under wheelspin. */
+export const AUTO_UPSHIFT_HANG_TIME_SECONDS = 0.35;
+
+/** Faster continuous duration (s) when already approaching the soft rev-limiter before escaping wheelspin hang. */
+export const AUTO_UPSHIFT_LIMITER_HANG_TIME_SECONDS = 0.22;
+
+/** Minimum chassis road RPM fraction of `upshiftRpm` required for sustained-hang or limiter-approach upshift (still blocks low-speed burnouts). */
+export const AUTO_UPSHIFT_HANG_ROAD_RPM_FRACTION = 0.62;
+
+/** Minimum chassis road RPM fraction of `upshiftRpm` for faster limiter-approach escape. */
+export const AUTO_UPSHIFT_LIMITER_ROAD_RPM_FRACTION = 0.75;
+
+/** RPM margin below `redlineRpm` considered approaching the soft rev-limiter for cornering/wheelspin hang escape. */
+export const AUTO_UPSHIFT_LIMITER_APPROACH_OFFSET_RPM = 160;
+
+/** Minimum RPM margin above next gear's downshift threshold required before hang-escape upshift fires (prevents gear hunting on wide gear ratios). */
+export const AUTO_UPSHIFT_POST_SHIFT_MARGIN_RPM = 180;
 
 /** Driven-wheel slip ratio above which launch traction modulation gently feathers excessive digital throttle (SI assumption). */
 export const LAUNCH_TRACTION_SLIP_THRESHOLD = 0.42;
@@ -80,6 +110,7 @@ export interface DrivetrainState {
   clutchTorqueNm: number;
   revLimiterActive: boolean;
   shiftCooldown: number;
+  highRpmHangTimer: number;
   reverseHoldTimer: number;
   effectiveBrake: number;
   transmissionMode: TransmissionMode;
@@ -114,6 +145,7 @@ export function createDrivetrainState(
     clutchTorqueNm: 0,
     revLimiterActive: false,
     shiftCooldown: 0,
+    highRpmHangTimer: 0,
     reverseHoldTimer: 0,
     effectiveBrake: 0,
     transmissionMode,
@@ -243,6 +275,28 @@ function distributeAxleTorque(
   return [half - transfer, half + transfer];
 }
 
+function computeAutoDownshiftRpm(
+  spec: CarPhysicsSpec,
+  gear: number,
+  referenceUpshiftRpm: number,
+): number {
+  const currRatio = spec.drivetrain.gearRatios[gear - 1] ?? 1;
+  const lowerRatio = spec.drivetrain.gearRatios[gear - 2] ?? currRatio;
+  const ratioStep = currRatio / Math.max(0.1, lowerRatio);
+  const postUpshiftRpm = referenceUpshiftRpm * ratioStep;
+  const targetLowerCapRpm =
+    spec.engine.redlineRpm * AUTO_DOWNSHIFT_TARGET_LOWER_RPM_FRACTION * ratioStep;
+  return clamp(
+    Math.min(
+      spec.engine.redlineRpm * AUTO_DOWNSHIFT_RPM_FRACTION,
+      targetLowerCapRpm,
+      postUpshiftRpm - AUTO_MIN_SHIFT_HYSTERESIS_RPM,
+    ),
+    spec.engine.idleRpm + 200,
+    referenceUpshiftRpm - AUTO_MIN_SHIFT_HYSTERESIS_RPM,
+  );
+}
+
 /**
  * Advances engine RPM, rev limiter, clutch coupling, gearbox (automatic hysteresis+cooldown or manual),
  * and FF/FR/MR/4WD open/LSD wheel torque distribution by `dt` seconds.
@@ -269,6 +323,7 @@ export function stepDrivetrain(
   // 1. Gear selection
   if (state.transmissionMode === 'manual') {
     state.reverseHoldTimer = 0;
+    state.highRpmHangTimer = 0;
     if (controls.shiftUp === true && state.gear < maxGear) {
       state.gear += 1;
       state.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
@@ -281,8 +336,10 @@ export function stepDrivetrain(
     if (state.gear === 0) {
       state.gear = 1;
       state.reverseHoldTimer = 0;
+      state.highRpmHangTimer = 0;
     } else if (state.gear === -1) {
       state.reverseHoldTimer = 0;
+      state.highRpmHangTimer = 0;
       if (
         throttle > 0.1 &&
         forwardSpeedMps >= REVERSE_EXIT_MIN_SPEED_MPS &&
@@ -290,6 +347,7 @@ export function stepDrivetrain(
       ) {
         state.gear = 1;
         state.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
+        state.highRpmHangTimer = 0;
       }
     } else {
       // Forward gear >= 1
@@ -301,6 +359,7 @@ export function stepDrivetrain(
         if (state.gear > 1) {
           state.gear = 1;
         }
+        state.highRpmHangTimer = 0;
         state.reverseHoldTimer += dt;
         if (
           state.reverseHoldTimer >= AUTO_REVERSE_HOLD_SECONDS &&
@@ -312,13 +371,40 @@ export function stepDrivetrain(
         }
       } else {
         state.reverseHoldTimer = 0;
+        const wotUpshiftRpm = Math.max(
+          spec.engine.idleRpm + 1000,
+          spec.engine.redlineRpm * AUTO_UPSHIFT_RPM_FRACTION,
+        );
+        const throttleDemand = clamp(
+          (throttle - AUTO_UPSHIFT_MIN_THROTTLE) /
+            Math.max(1e-6, AUTO_UPSHIFT_FULL_THROTTLE_THRESHOLD - AUTO_UPSHIFT_MIN_THROTTLE),
+          0,
+          1,
+        );
+        const upshiftFraction = lerp(
+          AUTO_UPSHIFT_PARTIAL_THROTTLE_RPM_FRACTION,
+          AUTO_UPSHIFT_RPM_FRACTION,
+          throttleDemand,
+        );
+        const upshiftRpm = Math.max(
+          spec.engine.idleRpm + 1000,
+          spec.engine.redlineRpm * upshiftFraction,
+        );
+
+        if (
+          state.gear < maxGear &&
+          state.engineRpm >= upshiftRpm &&
+          throttle >= AUTO_UPSHIFT_MIN_THROTTLE &&
+          forwardSpeedMps > 1.0
+        ) {
+          state.highRpmHangTimer += dt;
+        } else {
+          state.highRpmHangTimer = 0;
+        }
+
         if (state.shiftCooldown <= 0) {
-          const upshiftRpm = Math.max(
-            spec.engine.idleRpm + 1000,
-            spec.engine.redlineRpm * AUTO_UPSHIFT_RPM_FRACTION,
-          );
-          const currTotalRatio =
-            Math.abs(getGearRatio(spec, state.gear)) * spec.drivetrain.finalDriveRatio;
+          const currRatio = Math.abs(getGearRatio(spec, state.gear));
+          const currTotalRatio = currRatio * spec.drivetrain.finalDriveRatio;
           const drivenRadius = getDrivenWheelRadiusMeters(spec);
           const roadRpm =
             (Math.max(0, forwardSpeedMps) / drivenRadius) * currTotalRatio * RAD_S_TO_RPM;
@@ -331,33 +417,54 @@ export function stepDrivetrain(
             roadRpm >= upshiftRpm * AUTO_UPSHIFT_NEAR_REDLINE_ROAD_RPM_FRACTION &&
             slipAbs <= AUTO_UPSHIFT_NEAR_REDLINE_MAX_SLIP_RATIO;
 
+          let canUpshiftFromHang = false;
+          if (state.gear < maxGear && currRatio > 1e-6) {
+            const nextRatio = Math.abs(getGearRatio(spec, state.gear + 1));
+            const predictedNextRoadRpm = roadRpm * (nextRatio / currRatio);
+            const nextGearDownshiftRpm = computeAutoDownshiftRpm(
+              spec,
+              state.gear + 1,
+              wotUpshiftRpm,
+            );
+            const safeAboveNextDownshift =
+              predictedNextRoadRpm > nextGearDownshiftRpm + AUTO_UPSHIFT_POST_SHIFT_MARGIN_RPM;
+            const approachingLimiter =
+              state.engineRpm >= spec.engine.redlineRpm - AUTO_UPSHIFT_LIMITER_APPROACH_OFFSET_RPM;
+            const sustainedLimiterHang =
+              approachingLimiter &&
+              state.highRpmHangTimer >= AUTO_UPSHIFT_LIMITER_HANG_TIME_SECONDS &&
+              roadRpm >= upshiftRpm * AUTO_UPSHIFT_LIMITER_ROAD_RPM_FRACTION;
+            const sustainedCornerHang =
+              approachingLimiter &&
+              state.highRpmHangTimer >= AUTO_UPSHIFT_HANG_TIME_SECONDS &&
+              roadRpm >= upshiftRpm * AUTO_UPSHIFT_HANG_ROAD_RPM_FRACTION;
+            canUpshiftFromHang =
+              (sustainedLimiterHang || sustainedCornerHang) && safeAboveNextDownshift;
+          }
+
+          const partialThrottleReady =
+            state.engineRpm >= wotUpshiftRpm ||
+            state.highRpmHangTimer >= AUTO_UPSHIFT_PARTIAL_THROTTLE_HOLD_SECONDS;
+
           if (
             state.gear < maxGear &&
             state.engineRpm >= upshiftRpm &&
+            partialThrottleReady &&
             throttle >= AUTO_UPSHIFT_MIN_THROTTLE &&
             forwardSpeedMps > 1.0 &&
-            (canUpshiftOnGrip || canUpshiftNearRedline)
+            (canUpshiftOnGrip || canUpshiftNearRedline || canUpshiftFromHang)
           ) {
             state.gear += 1;
             state.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
+            state.highRpmHangTimer = 0;
           } else if (state.gear > 1) {
-            const currRatio = spec.drivetrain.gearRatios[state.gear - 1] ?? 1;
-            const lowerRatio = spec.drivetrain.gearRatios[state.gear - 2] ?? currRatio;
-            const postUpshiftRpm = upshiftRpm * (currRatio / Math.max(0.1, lowerRatio));
-            const downshiftRpm = clamp(
-              Math.min(
-                spec.engine.redlineRpm * AUTO_DOWNSHIFT_RPM_FRACTION,
-                postUpshiftRpm - AUTO_MIN_SHIFT_HYSTERESIS_RPM,
-              ),
-              spec.engine.idleRpm + 200,
-              upshiftRpm - AUTO_MIN_SHIFT_HYSTERESIS_RPM,
-            );
-
+            const downshiftRpm = computeAutoDownshiftRpm(spec, state.gear, wotUpshiftRpm);
             const effectiveDownshiftRpm =
               forwardSpeedMps > 2.0 ? Math.min(state.engineRpm, roadRpm) : state.engineRpm;
             if (effectiveDownshiftRpm <= downshiftRpm) {
               state.gear -= 1;
               state.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
+              state.highRpmHangTimer = 0;
             }
           }
         }

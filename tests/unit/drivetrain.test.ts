@@ -7,6 +7,9 @@ import {
 import {
   AUTO_REVERSE_HOLD_SECONDS,
   AUTO_SHIFT_COOLDOWN_SECONDS,
+  AUTO_UPSHIFT_HANG_TIME_SECONDS,
+  AUTO_UPSHIFT_PARTIAL_THROTTLE_HOLD_SECONDS,
+  AUTO_UPSHIFT_RPM_FRACTION,
   createDrivetrainState,
   getGearRatio,
   resolveDrivetrainPedals,
@@ -545,5 +548,138 @@ describe('Drivetrain model (M9.5)', () => {
     );
     expect(stopState.clutchEngagement).toBe(0);
     expect(stopState.wheelDriveTorquesNm).toEqual([0, 0, 0, 0]);
+  });
+
+  it('escapes sustained cornering wheelspin redline hang cleanly without hunting, guards wide ratios, and supports steady partial-throttle upshifts (M11.8)', () => {
+    const spec = createTestSpec();
+    const upshiftRpm = spec.engine.redlineRpm * AUTO_UPSHIFT_RPM_FRACTION;
+    const g1TotalRatio = spec.drivetrain.gearRatios[0]! * spec.drivetrain.finalDriveRatio;
+    const wheelR = spec.wheels[2].radiusMeters;
+
+    // 1. Sustained inside-wheel cornering spin at 68% of upshift road speed (blocked by 90% grip gate)
+    const cornerState = createDrivetrainState(spec, 'auto');
+    const cornerRoadSpeedMps =
+      (((upshiftRpm * 0.68) * Math.PI) / 30 / g1TotalRatio) * wheelR;
+    const hookedOmega = cornerRoadSpeedMps / wheelR;
+    const spinningOmega = (((spec.engine.redlineRpm * Math.PI) / 30) / g1TotalRatio) * 1.45;
+    cornerState.engineRpm = spec.engine.redlineRpm - 40;
+
+    // Should NOT shift immediately on the first tick, then escape once hang timer reaches threshold
+    stepDrivetrain(
+      cornerState,
+      spec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0.6 },
+      [hookedOmega, hookedOmega, spinningOmega, hookedOmega],
+      cornerRoadSpeedMps,
+      FIXED_DT,
+      0.65,
+    );
+    expect(cornerState.gear).toBe(1);
+    expect(cornerState.highRpmHangTimer).toBeGreaterThan(0);
+
+    const hangSteps = Math.ceil(AUTO_UPSHIFT_HANG_TIME_SECONDS / FIXED_DT) + 4;
+    for (let i = 0; i < hangSteps; i += 1) {
+      stepDrivetrain(
+        cornerState,
+        spec,
+        { throttle: 1, brake: 0, handbrake: 0, steer: 0.6 },
+        [hookedOmega, hookedOmega, spinningOmega, hookedOmega],
+        cornerRoadSpeedMps,
+        FIXED_DT,
+        0.65,
+      );
+      if (cornerState.gear === 2) {
+        break;
+      }
+    }
+    expect(cornerState.gear).toBe(2);
+    expect(cornerState.highRpmHangTimer).toBe(0);
+
+    // After shifting to 2nd and hooking up at the same road speed, must stay in 2nd (zero gear hunting)
+    for (let i = 0; i < 60; i += 1) {
+      stepDrivetrain(
+        cornerState,
+        spec,
+        { throttle: 1, brake: 0, handbrake: 0, steer: 0.6 },
+        [hookedOmega, hookedOmega, hookedOmega, hookedOmega],
+        cornerRoadSpeedMps,
+        FIXED_DT,
+        0.06,
+      );
+      expect(cornerState.gear).toBe(2);
+    }
+
+    // 2. Wide gear ratio guard: if shifting up would drop roadRpm below next gear's downshift floor, block escape
+    const wideSpec = createTestSpec({ gearRatios: [4.8, 1.35, 1.0, 0.8] });
+    const wideState = createDrivetrainState(wideSpec, 'auto');
+    const wideG1Total = wideSpec.drivetrain.gearRatios[0]! * wideSpec.drivetrain.finalDriveRatio;
+    const wideRoadSpeed =
+      (((upshiftRpm * 0.6) * Math.PI) / 30 / wideG1Total) * wheelR;
+    const wideHooked = wideRoadSpeed / wheelR;
+    const wideSpin = (((wideSpec.engine.redlineRpm * Math.PI) / 30) / wideG1Total) * 1.5;
+    wideState.engineRpm = wideSpec.engine.redlineRpm - 30;
+    for (let i = 0; i < hangSteps + 20; i += 1) {
+      stepDrivetrain(
+        wideState,
+        wideSpec,
+        { throttle: 1, brake: 0, handbrake: 0, steer: 0.5 },
+        [wideHooked, wideHooked, wideSpin, wideHooked],
+        wideRoadSpeed,
+        FIXED_DT,
+        0.7,
+      );
+    }
+    expect(wideState.gear).toBe(1);
+
+    // 3. Steady partial throttle shifts early after hold duration, and timer resets when RPM drops
+    const partialState = createDrivetrainState(spec, 'auto');
+    const partialRpm = spec.engine.redlineRpm * 0.86;
+    const partialSpeed = (((partialRpm * Math.PI) / 30) / g1TotalRatio) * wheelR;
+    const partialOmega = partialSpeed / wheelR;
+    partialState.engineRpm = partialRpm;
+    // Brief 0.08 s tap (shorter than keyboard W ramp) does NOT premature-shift
+    for (let i = 0; i < 10; i += 1) {
+      stepDrivetrain(
+        partialState,
+        spec,
+        { throttle: 0.45, brake: 0, handbrake: 0, steer: 0 },
+        [partialOmega, partialOmega, partialOmega, partialOmega],
+        partialSpeed,
+        FIXED_DT,
+        0.04,
+      );
+    }
+    expect(partialState.gear).toBe(1);
+    expect(partialState.highRpmHangTimer).toBeGreaterThan(0);
+
+    // Dropping RPM below upshift threshold resets highRpmHangTimer cleanly
+    partialState.engineRpm = spec.engine.redlineRpm * 0.5;
+    stepDrivetrain(
+      partialState,
+      spec,
+      { throttle: 0.45, brake: 0, handbrake: 0, steer: 0 },
+      [partialOmega * 0.55, partialOmega * 0.55, partialOmega * 0.55, partialOmega * 0.55],
+      partialSpeed * 0.55,
+      FIXED_DT,
+      0.02,
+    );
+    expect(partialState.highRpmHangTimer).toBe(0);
+
+    // Holding steady partial throttle past hold duration shifts cleanly to 2nd
+    partialState.engineRpm = partialRpm;
+    const partialSteps = Math.ceil(AUTO_UPSHIFT_PARTIAL_THROTTLE_HOLD_SECONDS / FIXED_DT) + 4;
+    for (let i = 0; i < partialSteps; i += 1) {
+      stepDrivetrain(
+        partialState,
+        spec,
+        { throttle: 0.45, brake: 0, handbrake: 0, steer: 0 },
+        [partialOmega, partialOmega, partialOmega, partialOmega],
+        partialSpeed,
+        FIXED_DT,
+        0.04,
+      );
+    }
+    expect(partialState.gear).toBe(2);
+    expect(partialState.highRpmHangTimer).toBe(0);
   });
 });

@@ -2491,4 +2491,110 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
       expect(tbOff.dHdgDeg).toBeLessThan(tbOn.dHdgDeg - 6.0);
     }
   }, 60_000);
+
+  it('upshifts cleanly without cornering redline-hang or gear hunting across anonymized GT2.VOL stock cars (M11.8)', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const cars = catalog.listCars();
+    const assetIndex = buildCarAssetIndex(allEntries);
+
+    const compactEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 60 &&
+        c.engine.ps <= 85 &&
+        c.dimensions.weightKg <= 850,
+    );
+    const sportsEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 220 &&
+        c.engine.ps <= 310 &&
+        c.dimensions.weightKg >= 1150 &&
+        c.dimensions.weightKg <= 1350,
+    );
+    expect(compactEntry).toBeDefined();
+    expect(sportsEntry).toBeDefined();
+
+    const loadSpec = async (
+      entry: NonNullable<typeof compactEntry>,
+      driveLayout: 'FF' | 'FR',
+    ) => {
+      const assets = assetIndex.resolve(entry.carId);
+      const cdoBytes = await gunzip(
+        await cachedSource.read(
+          assets.dayModel!.address,
+          assets.dayModel!.address + assets.dayModel!.size,
+        ),
+      );
+      return buildCarPhysicsSpec(entry, {
+        carModel: buildCarModel(parseCdo(cdoBytes)),
+        driveLayout,
+      });
+    };
+
+    const testCases = [
+      { spec: await loadSpec(compactEntry!, 'FF'), startKph: 80, maxSoftLimSec: 0.4 },
+      { spec: await loadSpec(sportsEntry!, 'FR'), startKph: 80, maxSoftLimSec: 0.6 },
+      { spec: await loadSpec(sportsEntry!, 'FR'), startKph: 120, maxSoftLimSec: 0.4 },
+    ];
+    const flatIndex = createFlatAsphaltCollisionIndex(20_000, 20_000);
+
+    for (const tc of testCases) {
+      const sim = new VehicleSimulation(tc.spec, flatIndex, {
+        initialPosition: { x: 0, y: tc.spec.comHeightMeters + 0.02, z: 0 },
+        initialYawRad: 0,
+        transmissionMode: 'auto',
+      });
+      for (let i = 0; i < 60; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      const targetMps = tc.startKph / 3.6;
+      for (let i = 0; i < 120 * 25 && sim.getSnapshot().forwardSpeedMps < targetMps; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+
+      const input = new InputManager({ initialContext: 'race' });
+      const adapter = new DriveControlAdapter({ inputManager: input, gamepadProvider: () => [] });
+      input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+      input.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+
+      const softStart = tc.spec.engine.redlineRpm - 120;
+      const maxGear = tc.spec.drivetrain.gearRatios.length;
+      const startGear = sim.getSnapshot().gear;
+      let prevGear = startGear;
+      let softLimTicks = 0;
+      let downshiftCount = 0;
+
+      for (let s = 0; s < 120 * 6; s += 1) {
+        const { controls } = adapter.step(FIXED_DT, sim.getSnapshot().speedMps);
+        sim.stepFixed(controls, FIXED_DT);
+        const snap = sim.getSnapshot();
+        if (snap.gear < maxGear && snap.engineRpm >= softStart) {
+          softLimTicks += 1;
+        }
+        if (snap.gear < prevGear) {
+          downshiftCount += 1;
+        }
+        prevGear = snap.gear;
+      }
+
+      expect(sim.getSnapshot().gear).toBeGreaterThan(startGear);
+      expect(softLimTicks / 120).toBeLessThanOrEqual(tc.maxSoftLimSec);
+      expect(downshiftCount).toBe(0);
+    }
+  }, 60_000);
 });

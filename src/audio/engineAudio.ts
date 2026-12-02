@@ -32,8 +32,8 @@ import {
 /** Default exponential smoothing time constant (seconds) for engine pitch & gain updates. */
 export const ENGINE_AUDIO_SMOOTH_TAU_SECONDS = 0.02;
 
-/** Default master output gain applied to the combined engine layers to leave headroom for SFX. */
-export const ENGINE_AUDIO_DEFAULT_OUTPUT_GAIN = 0.55;
+/** Default master output gain applied to the combined engine layers to leave clean headroom for vehicle SFX. */
+export const ENGINE_AUDIO_DEFAULT_OUTPUT_GAIN = 0.42;
 
 /** Minimal structural subset of Web Audio `AudioParam`. */
 export interface AudioParamLike {
@@ -159,12 +159,12 @@ export function computeEngineThrottleBalance(
   const t = clamp01(throttle);
   if (!hasExhaustLayer) {
     return {
-      baseScale: 0.65 + 0.35 * t,
+      baseScale: 0.62 + 0.3 * t,
       exhaustScale: 0,
     };
   }
   return {
-    baseScale: 0.55 + 0.35 * t,
+    baseScale: 0.52 + 0.22 * t,
     exhaustScale: 0.25 + 0.75 * t,
   };
 }

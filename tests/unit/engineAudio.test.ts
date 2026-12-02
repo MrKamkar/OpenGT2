@@ -180,6 +180,9 @@ describe('M11.4 EngineAudio multi-layer Web Audio synthesizer', () => {
     expect(offBoth.exhaustScale).toBeGreaterThan(0);
     expect(fullBoth.exhaustScale).toBeGreaterThan(offBoth.exhaustScale);
     expect(fullBoth.baseScale).toBeGreaterThan(offBoth.baseScale);
+    // M11.8: keep brighter base layer moderated at WOT and default output gain conservative for SFX headroom
+    expect(fullBoth.baseScale).toBeLessThan(0.8);
+    expect(ENGINE_AUDIO_DEFAULT_OUTPUT_GAIN).toBeLessThanOrEqual(0.45);
 
     const singleOff = computeEngineThrottleBalance(0, false);
     expect(singleOff.baseScale).toBeGreaterThanOrEqual(0.6);
