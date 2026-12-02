@@ -14,6 +14,7 @@ import {
   type TrackMeshPart,
   type TrackModel,
   type TrackPaletteEntry,
+  type TrackRenderLayer,
   type TrackSegmentInfo,
   type TrackSubMeshRole,
   type TrackTextureAtlas,
@@ -39,6 +40,15 @@ const QUAD_TRIS_CCW = [
   [0, 1, 2],
   [0, 2, 3],
 ] as const;
+
+export const TRACK_OVERLAY_MIN_NORMAL_Y = 0.5;
+export const TRACK_OVERLAY_MIN_NORMAL_DOT = 0.9;
+export const TRACK_OVERLAY_MIN_GAP_METERS = -0.16;
+export const TRACK_OVERLAY_MAX_GAP_METERS = 0.28;
+export const TRACK_OVERLAY_MIN_CLEARANCE_METERS = 0.015;
+export const TRACK_OVERLAY_MAX_LIFT_METERS = 0.18;
+const TRACK_OVERLAY_GRID_CELL_METERS = 8;
+const TRACK_OVERLAY_XZ_EPSILON = 1e-4;
 
 export type TrackUvMode = 'hires' | 'mipmap';
 
@@ -220,6 +230,7 @@ interface PartAccumulator {
   readonly textured: boolean;
   readonly texturePageIndex: number | null;
   readonly cullingMode: TrackCullingMode;
+  readonly renderLayer: TrackRenderLayer;
   readonly positions: number[];
   readonly uvs: number[];
   readonly colors: number[];
@@ -235,11 +246,13 @@ function createAccumulator(
   textured: boolean,
   texturePageIndex: number | null,
   cullingMode: TrackCullingMode,
+  renderLayer: TrackRenderLayer,
 ): PartAccumulator {
   return {
     textured,
     texturePageIndex,
     cullingMode,
+    renderLayer,
     positions: [],
     uvs: [],
     colors: [],
@@ -267,6 +280,7 @@ function flushAccumulator(
     textured: acc.textured,
     texturePageIndex: acc.texturePageIndex,
     cullingMode: acc.cullingMode,
+    renderLayer: acc.renderLayer,
     vertexCount: acc.vertexCount,
     triangleCount: acc.triangleCount,
     bounds: finalizeBox(acc.bounds),
@@ -276,6 +290,300 @@ function flushAccumulator(
     paletteIndices: new Uint16Array(acc.paletteIndices),
     indices: new Uint16Array(acc.indices),
   });
+}
+
+interface OverlayGroundTriangle {
+  readonly globalPolyIdx: number;
+  readonly segLoopIdx: number;
+  readonly unk5Low3: number;
+  readonly vIdx: readonly [number, number, number];
+  readonly verts: readonly [number, number, number, number, number, number, number, number, number];
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
+  readonly cx: number;
+  readonly cy: number;
+  readonly cz: number;
+}
+
+interface PrimaryOverlayClassification {
+  readonly polyIsOverlayBySegment: readonly Uint8Array[];
+  readonly vertexLiftBySegment: readonly Float32Array[];
+}
+
+function overlayCellKey(cx: number, cz: number): number {
+  return (cx + 32768) * 65536 + (cz + 32768);
+}
+
+function overlayTriangleHeightAtXZ(
+  tri: OverlayGroundTriangle,
+  px: number,
+  pz: number,
+): number | null {
+  const v = tri.verts;
+  const ax = v[0];
+  const az = v[2];
+  const bx = v[3];
+  const bz = v[5];
+  const cx = v[6];
+  const cz = v[8];
+  const det = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+  if (Math.abs(det) < 1e-9) {
+    return null;
+  }
+  const l0 = ((bz - cz) * (px - cx) + (cx - bx) * (pz - cz)) / det;
+  const l1 = ((cz - az) * (px - cx) + (ax - cx) * (pz - cz)) / det;
+  const l2 = 1 - l0 - l1;
+  const e = TRACK_OVERLAY_XZ_EPSILON;
+  if (l0 < -e || l1 < -e || l2 < -e) {
+    return null;
+  }
+  return l0 * v[1] + l1 * v[4] + l2 * v[7];
+}
+
+function transformSubMeshEngineVerts(subMesh: TroSubMesh, invScale: number): Float32Array {
+  const engVerts = new Float32Array(subMesh.vertexCount * 3);
+  for (let vi = 0; vi < subMesh.vertexCount; vi += 1) {
+    const src = vi * 3;
+    const rawX = subMesh.worldVerticesRaw[src] ?? 0;
+    const rawY = subMesh.worldVerticesRaw[src + 1] ?? 0;
+    const rawZ = subMesh.worldVerticesRaw[src + 2] ?? 0;
+    engVerts[src] = rawX * invScale;
+    engVerts[src + 1] = rawZ * invScale;
+    engVerts[src + 2] = -rawY * invScale;
+  }
+  return engVerts;
+}
+
+/**
+ * Classifies primary ground polygons whose centroids sit in `[-12 cm, +28 cm]` above a lower
+ * `unk5 & 7` ground base (`dot >= 0.90`) as `'overlay'` and computes per-vertex chord-clearance
+ * lift (`+1.5 cm`, capped at `+3.5 cm`) strictly for dipping/coplanar overlay vertices.
+ */
+function classifyPrimaryTrackOverlays(
+  tro: TroFile,
+  invScale: number,
+  primaryEngVerts: readonly (Float32Array | null)[],
+): PrimaryOverlayClassification {
+  const polyIsOverlayBySegment: Uint8Array[] = [];
+  const vertexLiftBySegment: Float32Array[] = [];
+  const groundTris: OverlayGroundTriangle[] = [];
+  const polyTriStart: number[] = [];
+  const polyTriCount: number[] = [];
+  const polyHasNonGround: number[] = [];
+  const polySegmentAndLocal: { readonly segLoopIdx: number; readonly polyIdx: number }[] = [];
+
+  for (let si = 0; si < tro.segments.length; si += 1) {
+    const seg = tro.segments[si]!;
+    const useSub0 = seg.subMesh0.vertexCount > 0;
+    const sm = useSub0 ? seg.subMesh0 : seg.subMesh1.vertexCount > 0 ? seg.subMesh1 : null;
+    const engVerts = primaryEngVerts[si] ?? null;
+
+    if (sm === null || engVerts === null) {
+      polyIsOverlayBySegment.push(new Uint8Array(0));
+      vertexLiftBySegment.push(new Float32Array(0));
+      continue;
+    }
+
+    polyIsOverlayBySegment.push(new Uint8Array(sm.polygons.length));
+    vertexLiftBySegment.push(new Float32Array(sm.vertexCount));
+
+    const reverseWinding = useSub0;
+    for (let pi = 0; pi < sm.polygons.length; pi += 1) {
+      const poly = sm.polygons[pi]!;
+      const globalPolyIdx = polySegmentAndLocal.length;
+      polySegmentAndLocal.push({ segLoopIdx: si, polyIdx: pi });
+      const start = groundTris.length;
+      polyTriStart.push(start);
+
+      let nonGround = 0;
+      const triCornerSets = poly.isQuad
+        ? reverseWinding
+          ? QUAD_TRIS_CW_TO_CCW
+          : QUAD_TRIS_CCW
+        : [reverseWinding ? TRI_CORNERS_CW_TO_CCW : TRI_CORNERS_CCW];
+
+      const unk5Low3 = poly.unk5 & 7;
+      for (const tri of triCornerSets) {
+        const v0 = poly.vertices[tri[0]] ?? 0;
+        const v1 = poly.vertices[tri[1]] ?? 0;
+        const v2 = poly.vertices[tri[2]] ?? 0;
+        const b0 = v0 * 3;
+        const b1 = v1 * 3;
+        const b2 = v2 * 3;
+        const x0 = engVerts[b0] ?? 0;
+        const y0 = engVerts[b0 + 1] ?? 0;
+        const z0 = engVerts[b0 + 2] ?? 0;
+        const x1 = engVerts[b1] ?? 0;
+        const y1 = engVerts[b1 + 1] ?? 0;
+        const z1 = engVerts[b1 + 2] ?? 0;
+        const x2 = engVerts[b2] ?? 0;
+        const y2 = engVerts[b2 + 1] ?? 0;
+        const z2 = engVerts[b2 + 2] ?? 0;
+
+        const ex1 = x1 - x0;
+        const ey1 = y1 - y0;
+        const ez1 = z1 - z0;
+        const ex2 = x2 - x0;
+        const ey2 = y2 - y0;
+        const ez2 = z2 - z0;
+        const cx = ey1 * ez2 - ez1 * ey2;
+        const cy = ez1 * ex2 - ex1 * ez2;
+        const cz = ex1 * ey2 - ey1 * ex2;
+        const len = Math.hypot(cx, cy, cz);
+        if (!Number.isFinite(len) || len <= 1e-8) {
+          continue;
+        }
+        const invLen = 1 / len;
+        const ny = cy * invLen;
+        if (ny < TRACK_OVERLAY_MIN_NORMAL_Y) {
+          nonGround = 1;
+          continue;
+        }
+        groundTris.push({
+          globalPolyIdx,
+          segLoopIdx: si,
+          unk5Low3,
+          vIdx: [v0, v1, v2],
+          verts: [x0, y0, z0, x1, y1, z1, x2, y2, z2],
+          nx: cx * invLen,
+          ny,
+          nz: cz * invLen,
+          cx: (x0 + x1 + x2) / 3,
+          cy: (y0 + y1 + y2) / 3,
+          cz: (z0 + z1 + z2) / 3,
+        });
+      }
+
+      polyTriCount.push(groundTris.length - start);
+      polyHasNonGround.push(nonGround);
+    }
+  }
+
+  if (groundTris.length === 0) {
+    return { polyIsOverlayBySegment, vertexLiftBySegment };
+  }
+
+  const grid = new Map<number, number[]>();
+  const cellOf = (v: number): number => Math.floor(v / TRACK_OVERLAY_GRID_CELL_METERS);
+  for (let ti = 0; ti < groundTris.length; ti += 1) {
+    const v = groundTris[ti]!.verts;
+    const minCx = cellOf(Math.min(v[0], v[3], v[6]));
+    const maxCx = cellOf(Math.max(v[0], v[3], v[6]));
+    const minCz = cellOf(Math.min(v[2], v[5], v[8]));
+    const maxCz = cellOf(Math.max(v[2], v[5], v[8]));
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cz = minCz; cz <= maxCz; cz += 1) {
+        const key = overlayCellKey(cx, cz);
+        const cell = grid.get(key);
+        if (cell === undefined) {
+          grid.set(key, [ti]);
+        } else {
+          cell.push(ti);
+        }
+      }
+    }
+  }
+
+  const findHighestLowerBaseY = (
+    cand: OverlayGroundTriangle,
+    px: number,
+    py: number,
+    pz: number,
+    requireBaseLayerOnly: boolean,
+    polyOverlayMask: Uint8Array,
+  ): number | null => {
+    const cell = grid.get(overlayCellKey(cellOf(px), cellOf(pz)));
+    if (cell === undefined) {
+      return null;
+    }
+    let bestBaseH: number | null = null;
+    for (const bi of cell) {
+      const base = groundTris[bi]!;
+      if (base.globalPolyIdx === cand.globalPolyIdx) {
+        continue;
+      }
+      if (base.unk5Low3 >= cand.unk5Low3) {
+        continue;
+      }
+      if (requireBaseLayerOnly && polyOverlayMask[base.globalPolyIdx] === 1) {
+        continue;
+      }
+      if (cand.nx * base.nx + cand.ny * base.ny + cand.nz * base.nz < TRACK_OVERLAY_MIN_NORMAL_DOT) {
+        continue;
+      }
+      const h = overlayTriangleHeightAtXZ(base, px, pz);
+      if (h === null) {
+        continue;
+      }
+      const gap = py - h;
+      if (gap < TRACK_OVERLAY_MIN_GAP_METERS || gap > TRACK_OVERLAY_MAX_GAP_METERS) {
+        continue;
+      }
+      if (bestBaseH === null || h > bestBaseH) {
+        bestBaseH = h;
+      }
+    }
+    return bestBaseH;
+  };
+
+  // Pass 1: classify overlay polygons when all non-degenerate triangles are ground and supported at centroid
+  const polyCount = polySegmentAndLocal.length;
+  const polyOverlayMask = new Uint8Array(polyCount);
+  for (let gp = 0; gp < polyCount; gp += 1) {
+    const count = polyTriCount[gp] ?? 0;
+    if (count === 0 || polyHasNonGround[gp] === 1) {
+      continue;
+    }
+    const start = polyTriStart[gp] ?? 0;
+    let allSupported = true;
+    for (let k = 0; k < count; k += 1) {
+      const tri = groundTris[start + k]!;
+      const baseH = findHighestLowerBaseY(tri, tri.cx, tri.cy, tri.cz, false, polyOverlayMask);
+      if (baseH === null) {
+        allSupported = false;
+        break;
+      }
+    }
+    if (allSupported) {
+      polyOverlayMask[gp] = 1;
+      const meta = polySegmentAndLocal[gp]!;
+      polyIsOverlayBySegment[meta.segLoopIdx]![meta.polyIdx] = 1;
+    }
+  }
+
+  // Pass 2: compute seam-consistent per-vertex chord-clearance lift strictly for dipping/coplanar overlay vertices
+  void invScale;
+  for (let gp = 0; gp < polyCount; gp += 1) {
+    if (polyOverlayMask[gp] !== 1) {
+      continue;
+    }
+    const start = polyTriStart[gp] ?? 0;
+    const count = polyTriCount[gp] ?? 0;
+    for (let k = 0; k < count; k += 1) {
+      const tri = groundTris[start + k]!;
+      const lifts = vertexLiftBySegment[tri.segLoopIdx]!;
+      const baseHC = findHighestLowerBaseY(tri, tri.cx, tri.cy, tri.cz, true, polyOverlayMask);
+      const reqCentroid =
+        baseHC !== null ? Math.max(0, baseHC + TRACK_OVERLAY_MIN_CLEARANCE_METERS - tri.cy) : 0;
+
+      for (let corner = 0; corner < 3; corner += 1) {
+        const vx = tri.verts[corner * 3] ?? 0;
+        const vy = tri.verts[corner * 3 + 1] ?? 0;
+        const vz = tri.verts[corner * 3 + 2] ?? 0;
+        const baseHK = findHighestLowerBaseY(tri, vx, vy, vz, true, polyOverlayMask);
+        const reqVert =
+          baseHK !== null ? Math.max(0, baseHK + TRACK_OVERLAY_MIN_CLEARANCE_METERS - vy) : 0;
+        const needed = Math.min(TRACK_OVERLAY_MAX_LIFT_METERS, Math.max(reqVert, reqCentroid));
+        const vi = tri.vIdx[corner]!;
+        if (needed > (lifts[vi] ?? 0)) {
+          lifts[vi] = needed;
+        }
+      }
+    }
+  }
+
+  return { polyIsOverlayBySegment, vertexLiftBySegment };
 }
 
 function convertSubMeshToParts(
@@ -290,37 +598,33 @@ function convertSubMeshToParts(
   cullingMode: TrackCullingMode,
   invScale: number,
   out: TrackMeshPart[],
+  preTransformedVerts?: Float32Array,
+  polyIsOverlay?: Uint8Array,
+  overlayVertexLifts?: Float32Array,
 ): void {
   if (subMesh.polygons.length === 0 || subMesh.vertexCount === 0) {
     return;
   }
 
   // Pre-transform sub-mesh vertices once into engine right-handed +Y up coordinates (det = +1).
-  const engVerts = new Float32Array(subMesh.vertexCount * 3);
-  for (let vi = 0; vi < subMesh.vertexCount; vi += 1) {
-    const src = vi * 3;
-    const rawX = subMesh.worldVerticesRaw[src] ?? 0;
-    const rawY = subMesh.worldVerticesRaw[src + 1] ?? 0;
-    const rawZ = subMesh.worldVerticesRaw[src + 2] ?? 0;
-    engVerts[src] = rawX * invScale;
-    engVerts[src + 1] = rawZ * invScale;
-    engVerts[src + 2] = -rawY * invScale;
-  }
+  const engVerts = preTransformedVerts ?? transformSubMeshEngineVerts(subMesh, invScale);
 
   const batches = new Map<string, PartAccumulator>();
 
-  const pushPolygonTriangles = (poly: TroPolygon): void => {
+  const pushPolygonTriangles = (poly: TroPolygon, polyIndex: number): void => {
     const textured = poly.isTextured;
     const texturePageIndex =
       textured && uvToPageIndex !== null ? (uvToPageIndex[poly.uvIndex] ?? 0) : null;
     const paletteIndex =
       textured && uvToPaletteIndex !== null ? Math.max(0, uvToPaletteIndex[poly.uvIndex] ?? 0) : 0;
     const uvHalf = textured ? selectUvHalf(uvTable[poly.uvIndex]!, uvMode) : null;
+    const renderLayer: TrackRenderLayer =
+      polyIsOverlay !== undefined && polyIsOverlay[polyIndex] === 1 ? 'overlay' : 'base';
 
-    const batchKey = `${textured ? 'T' : 'U'}:${String(texturePageIndex ?? -1)}:${cullingMode}`;
+    const batchKey = `${textured ? 'T' : 'U'}:${String(texturePageIndex ?? -1)}:${cullingMode}:${renderLayer}`;
     let acc = batches.get(batchKey);
     if (acc === undefined) {
-      acc = createAccumulator(textured, texturePageIndex, cullingMode);
+      acc = createAccumulator(textured, texturePageIndex, cullingMode, renderLayer);
       batches.set(batchKey, acc);
     }
 
@@ -333,7 +637,7 @@ function convertSubMeshToParts(
     const maxAddedVerts = poly.isQuad ? 4 : 3;
     if (acc.vertexCount + maxAddedVerts > MAX_PART_VERTICES) {
       flushAccumulator(acc, segmentIndex, subMeshRole, out);
-      acc = createAccumulator(textured, texturePageIndex, cullingMode);
+      acc = createAccumulator(textured, texturePageIndex, cullingMode, renderLayer);
       batches.set(batchKey, acc);
     }
 
@@ -354,7 +658,11 @@ function convertSubMeshToParts(
 
       const pBase = vIdx * 3;
       const px = engVerts[pBase] ?? 0;
-      const py = engVerts[pBase + 1] ?? 0;
+      const liftY =
+        renderLayer === 'overlay' && overlayVertexLifts !== undefined
+          ? (overlayVertexLifts[vIdx] ?? 0)
+          : 0;
+      const py = (engVerts[pBase + 1] ?? 0) + liftY;
       const pz = engVerts[pBase + 2] ?? 0;
 
       acc.positions.push(px, py, pz);
@@ -375,8 +683,8 @@ function convertSubMeshToParts(
     }
   };
 
-  for (const poly of subMesh.polygons) {
-    pushPolygonTriangles(poly);
+  for (let pi = 0; pi < subMesh.polygons.length; pi += 1) {
+    pushPolygonTriangles(subMesh.polygons[pi]!, pi);
   }
 
   for (const acc of batches.values()) {
@@ -423,15 +731,30 @@ export function buildTrackModel(
     warnings.push(...built.warnings);
   }
 
+  const primaryEngVerts: (Float32Array | null)[] = tro.segments.map((seg) => {
+    const sm =
+      seg.subMesh0.vertexCount > 0
+        ? seg.subMesh0
+        : seg.subMesh1.vertexCount > 0
+          ? seg.subMesh1
+          : null;
+    return sm !== null ? transformSubMeshEngineVerts(sm, invScale) : null;
+  });
+  const overlayClass = classifyPrimaryTrackOverlays(tro, invScale, primaryEngVerts);
+
   const render: TrackMeshPart[] = [];
   const lod1Render: TrackMeshPart[] = [];
   const segments: TrackSegmentInfo[] = [];
   const trackBounds = createEmptyMutableBox();
 
-  for (const seg of tro.segments) {
+  for (let segLoopIdx = 0; segLoopIdx < tro.segments.length; segLoopIdx += 1) {
+    const seg = tro.segments[segLoopIdx]!;
     const primaryPartStart = render.length;
     const segBox = createEmptyMutableBox();
     let subMeshRole: Exclude<TrackSubMeshRole, 'lod1'> = 'empty';
+    const segEngVerts = primaryEngVerts[segLoopIdx] ?? undefined;
+    const segPolyIsOverlay = overlayClass.polyIsOverlayBySegment[segLoopIdx];
+    const segOverlayLifts = overlayClass.vertexLiftBySegment[segLoopIdx];
 
     if (seg.subMesh0.vertexCount > 0) {
       subMeshRole = 'lod0';
@@ -447,6 +770,9 @@ export function buildTrackModel(
         cullingMode,
         invScale,
         render,
+        segEngVerts,
+        segPolyIsOverlay,
+        segOverlayLifts,
       );
     } else if (seg.subMesh1.vertexCount > 0) {
       subMeshRole = 'lod1-fallback';
@@ -462,6 +788,9 @@ export function buildTrackModel(
         cullingMode,
         invScale,
         render,
+        segEngVerts,
+        segPolyIsOverlay,
+        segOverlayLifts,
       );
     }
 

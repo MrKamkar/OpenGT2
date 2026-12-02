@@ -13,6 +13,9 @@ import type { GpuResourceCounts } from './types';
 
 const UNSIGNED_SHORT_BYTE_SIZE = 2;
 
+export const CAR_DECAL_POLYGON_OFFSET_BASE: readonly [number, number] = [-1.0, -1.0];
+export const CAR_DECAL_POLYGON_OFFSET_OVERLAY: readonly [number, number] = [-2.0, -2.0];
+
 /**
  * Minimal WebGL2 VAO/VBO/IBO/culling context contract for `CarRenderMesh` so it works
  * identically with `WebGL2RenderingContext` and lightweight Node test mocks.
@@ -31,6 +34,7 @@ export interface WebGL2MeshContext {
   readonly CULL_FACE: number;
   readonly BACK: number;
   readonly CCW: number;
+  readonly POLYGON_OFFSET_FILL?: number;
   createVertexArray(): WebGLVertexArrayObject | null;
   deleteVertexArray(vertexArray: WebGLVertexArrayObject | null): void;
   bindVertexArray(array: WebGLVertexArrayObject | null): void;
@@ -58,7 +62,21 @@ export interface WebGL2MeshContext {
   disable(cap: number): void;
   cullFace(mode: number): void;
   frontFace(mode: number): void;
+  polygonOffset?(factor: number, units: number): void;
   drawElements(mode: number, count: number, type: number, offset: number): void;
+}
+
+export function applyPolygonOffset(gl: WebGL2MeshContext, factor: number, units: number): void {
+  if (gl.POLYGON_OFFSET_FILL !== undefined && typeof gl.polygonOffset === 'function') {
+    gl.enable(gl.POLYGON_OFFSET_FILL);
+    gl.polygonOffset(factor, units);
+  }
+}
+
+export function clearPolygonOffset(gl: WebGL2MeshContext): void {
+  if (gl.POLYGON_OFFSET_FILL !== undefined) {
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+  }
 }
 
 function applyBatchCullState(gl: WebGL2MeshContext, singleSided: boolean): void {
@@ -216,6 +234,21 @@ export class CarRenderMesh {
         continue;
       }
       applyBatchCullState(this.gl, batch.singleSided);
+      if (batch.depthBiasLayer === 1) {
+        applyPolygonOffset(
+          this.gl,
+          CAR_DECAL_POLYGON_OFFSET_BASE[0],
+          CAR_DECAL_POLYGON_OFFSET_BASE[1],
+        );
+      } else if (batch.depthBiasLayer === 2) {
+        applyPolygonOffset(
+          this.gl,
+          CAR_DECAL_POLYGON_OFFSET_OVERLAY[0],
+          CAR_DECAL_POLYGON_OFFSET_OVERLAY[1],
+        );
+      } else {
+        clearPolygonOffset(this.gl);
+      }
       this.gl.drawElements(
         this.gl.TRIANGLES,
         batch.indexCount,
@@ -223,6 +256,7 @@ export class CarRenderMesh {
         batch.indexOffset * UNSIGNED_SHORT_BYTE_SIZE,
       );
     }
+    clearPolygonOffset(this.gl);
     this.gl.bindVertexArray(null);
   }
 

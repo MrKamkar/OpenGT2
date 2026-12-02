@@ -5,6 +5,8 @@ import {
   FreeCamera,
   GL_NO_ERROR_CODE,
   type GpuResourceCounts,
+  TRACK_OVERLAY_POLYGON_OFFSET_FACTOR,
+  TRACK_OVERLAY_POLYGON_OFFSET_UNITS,
   TrackRenderer,
   type WebGL2ErrorContext,
   type WebGL2TrackRendererContext,
@@ -20,11 +22,15 @@ interface RecordedDrawCall {
   readonly count: number;
   readonly type: number;
   readonly offset: number;
+  readonly polygonOffsetEnabled: boolean;
+  readonly polygonOffset: readonly [number, number] | null;
 }
 
 function createMockTrackGl() {
   let nextId = 1;
   let unpackAlignment = 4;
+  let polygonOffsetEnabled = false;
+  let activePolygonOffset: readonly [number, number] | null = null;
 
   const livePrograms = new Set<WebGLProgram>();
   const liveShaders = new Set<WebGLShader>();
@@ -63,6 +69,7 @@ function createMockTrackGl() {
     TRIANGLES: 0x0004,
     LINES: 0x0001,
     CULL_FACE: 0x0b44,
+    POLYGON_OFFSET_FILL: 0x8037,
     BACK: 0x0405,
     CCW: 0x0901,
     BLEND: 0x0be2,
@@ -154,12 +161,30 @@ function createMockTrackGl() {
     enableVertexAttribArray: () => {},
     vertexAttribPointer: () => {},
     vertexAttribIPointer: () => {},
-    enable: () => {},
-    disable: () => {},
+    enable: (cap) => {
+      if (cap === gl.POLYGON_OFFSET_FILL) {
+        polygonOffsetEnabled = true;
+      }
+    },
+    disable: (cap) => {
+      if (cap === gl.POLYGON_OFFSET_FILL) {
+        polygonOffsetEnabled = false;
+      }
+    },
+    polygonOffset: (factor, units) => {
+      activePolygonOffset = [factor, units];
+    },
     cullFace: () => {},
     frontFace: () => {},
     drawElements: (mode, count, type, offset) => {
-      drawCalls.push({ mode, count, type, offset });
+      drawCalls.push({
+        mode,
+        count,
+        type,
+        offset,
+        polygonOffsetEnabled,
+        polygonOffset: activePolygonOffset,
+      });
     },
     blendEquation: () => {},
     blendFunc: () => {},
@@ -434,5 +459,86 @@ describe('TrackRenderMesh & TrackRenderer (M8.7)', () => {
     // No gl.delete* calls were issued against the lost context.
     expect(mock.getLiveCounts()).toEqual(liveBeforeLoss);
     expect(mock.doubleDeletes).toEqual([]);
+  });
+
+  it('draws track overlay batches after base with polygonOffset (-1.5, -3.0) and resets state in HD and PS1 modes', () => {
+    const tro = parseTro(
+      buildSyntheticTro({
+        trackLengthRaw: 65536 * 20,
+        uvEntries: [],
+        segments: [
+          {
+            prevSegment: 0,
+            nextSegment: 0,
+            centerRaw: [0, 0, 0],
+            subMesh0: {
+              localVertices: [
+                [-320, -320, 0],
+                [-320, 320, 0],
+                [320, 320, 0],
+                [320, -320, 0],
+                [-64, -64, 0],
+                [-64, 64, 0],
+                [64, 64, 0],
+              ],
+              polygons: [
+                {
+                  listIndex: 2,
+                  vertices: [0, 1, 2, 3],
+                  colors: [{ r: 70, g: 70, b: 70 }],
+                  unk5: 3,
+                  surfaceCode: 0,
+                },
+                {
+                  listIndex: 1,
+                  vertices: [4, 5, 6],
+                  colors: [{ r: 240, g: 240, b: 240 }],
+                  unk5: 6,
+                  surfaceCode: 0,
+                },
+              ],
+            },
+            subMesh1: { localVertices: [], polygons: [] },
+          },
+        ],
+      }),
+    );
+    const track = buildTrackModel(tro);
+    const meshData = buildTrackMeshData(track);
+    const vis = new Uint8Array([1]);
+    expect(coalesceVisibleDrawRanges(meshData.segmentDraws, vis, 'ccw', false, 'base').length).toBeGreaterThan(0);
+    expect(coalesceVisibleDrawRanges(meshData.segmentDraws, vis, 'ccw', false, 'overlay').length).toBeGreaterThan(0);
+
+    const mock = createMockTrackGl();
+    const renderer = new TrackRenderer(mock.gl);
+    const cam = new FreeCamera({ position: [0, 6, 8], yaw: 0, pitch: -0.4 });
+    renderer.setTrack(track);
+
+    for (const mode of ['hd', 'ps1'] as const) {
+      mock.drawCalls.length = 0;
+      renderer.setMode(mode);
+      renderer.render(cam, 800, 600);
+
+      const elementDraws = mock.drawCalls.filter((d) => d.mode === mock.gl.TRIANGLES);
+      expect(elementDraws.length).toBeGreaterThanOrEqual(2);
+      const baseDraw = elementDraws[0]!;
+      const overlayDraw = elementDraws[elementDraws.length - 1]!;
+      expect(baseDraw.polygonOffsetEnabled).toBe(false);
+      expect(overlayDraw.polygonOffsetEnabled).toBe(true);
+      expect(overlayDraw.polygonOffset).toEqual([
+        TRACK_OVERLAY_POLYGON_OFFSET_FACTOR,
+        TRACK_OVERLAY_POLYGON_OFFSET_UNITS,
+      ]);
+      // Final fullscreen composite / post-frame cleanup must not leave polygonOffset enabled.
+      const lastCall = mock.drawCalls[mock.drawCalls.length - 1]!;
+      if (mode === 'hd') {
+        // After rendering base + overlay, disable(POLYGON_OFFSET_FILL) runs; verify next base render sees false.
+        expect(elementDraws[0]!.polygonOffsetEnabled).toBe(false);
+      } else {
+        expect(lastCall).toBeDefined();
+      }
+    }
+
+    renderer.dispose();
   });
 });

@@ -174,8 +174,8 @@ export class OrbitCamera {
 
     this.minDistance = Math.max(0.2, radius * 0.65);
     this.maxDistance = Math.max(this.minDistance * 4, radius * 16);
-    this.near = Math.max(0.02, radius * 0.02);
-    this.far = Math.max(this.maxDistance * 4, 100);
+    this.near = Math.max(0.08, radius * 0.04);
+    this.far = Math.max(this.maxDistance * 2.5, 80);
 
     const preset = CAMERA_VIEW_PRESETS[this.presetIndex] ?? CAMERA_VIEW_PRESETS[0]!;
     this.target = [cx, cy, cz];

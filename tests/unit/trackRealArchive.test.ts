@@ -240,4 +240,121 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL track parser & TrackModel integrati
     // Per-vertex paletteIndices batching keeps parts compact (well under 8 parts per non-empty segment).
     expect(totalPrimaryParts / totalNonEmptySegs).toBeLessThan(8);
   }, 120_000);
+
+  it.skipIf(!HAS_REAL_VOL)(
+    'lifts dipping/coplanar ground overlay triangles on Catalog Track #0 cleanly above base asphalt without leaving overlay parts empty',
+    async () => {
+      const files = reader.getAllEntries().filter((entry) => entry.kind === 'file');
+      const troEntries = files.filter(
+        (e) => e.path.toLowerCase().startsWith('crsobj/') && e.path.toLowerCase().endsWith('.tro.gz'),
+      );
+      const trpByStem = new Map(
+        files
+          .filter((e) => e.path.toLowerCase().startsWith('crsobj/') && e.path.toLowerCase().endsWith('.trp.gz'))
+          .map((e) => [getStem(e.path), e]),
+      );
+      const troEntry = troEntries[0]!;
+      const trpEntry = trpByStem.get(getStem(troEntry.path))!;
+      const tro = parseTro(await gunzip(await cachedSource.read(troEntry.address, troEntry.address + troEntry.size)));
+      const trp = parseTrp(await gunzip(await cachedSource.read(trpEntry.address, trpEntry.address + trpEntry.size)));
+      const model = buildTrackModel(tro, trp);
+
+      const overlayParts = model.render.filter((p) => p.renderLayer === 'overlay');
+      expect(overlayParts.length).toBeGreaterThan(0);
+
+      // Build segment-indexed base ground triangles (ny > 0.7) to verify no overlay vertex dips below its base chord.
+      interface BaseTri {
+        readonly ax: number;
+        readonly ay: number;
+        readonly az: number;
+        readonly bx: number;
+        readonly by: number;
+        readonly bz: number;
+        readonly cx: number;
+        readonly cy: number;
+        readonly cz: number;
+      }
+      const baseBySeg = new Map<number, BaseTri[]>();
+      for (const part of model.render) {
+        if ((part.renderLayer ?? 'base') !== 'base') {
+          continue;
+        }
+        let list = baseBySeg.get(part.segmentIndex);
+        if (list === undefined) {
+          list = [];
+          baseBySeg.set(part.segmentIndex, list);
+        }
+        for (let ti = 0; ti < part.triangleCount; ti += 1) {
+          const i0 = part.indices[ti * 3]! * 3;
+          const i1 = part.indices[ti * 3 + 1]! * 3;
+          const i2 = part.indices[ti * 3 + 2]! * 3;
+          const ax = part.positions[i0]!;
+          const ay = part.positions[i0 + 1]!;
+          const az = part.positions[i0 + 2]!;
+          const bx = part.positions[i1]!;
+          const by = part.positions[i1 + 1]!;
+          const bz = part.positions[i1 + 2]!;
+          const cx = part.positions[i2]!;
+          const cy = part.positions[i2 + 1]!;
+          const cz = part.positions[i2 + 2]!;
+          const ux = bx - ax;
+          const uy = by - ay;
+          const uz = bz - az;
+          const vx = cx - ax;
+          const vy = cy - ay;
+          const vz = cz - az;
+          const nx = uy * vz - uz * vy;
+          const ny = uz * vx - ux * vz;
+          const nz = ux * vy - uy * vx;
+          const len = Math.hypot(nx, ny, nz);
+          if (len > 1e-6 && ny / len > 0.7) {
+            list.push({ ax, ay, az, bx, by, bz, cx, cy, cz });
+          }
+        }
+      }
+
+      let dippingCount = 0;
+      let checkedVertices = 0;
+      for (const part of overlayParts) {
+        const tris = baseBySeg.get(part.segmentIndex);
+        if (tris === undefined || tris.length === 0) {
+          continue;
+        }
+        for (let vi = 0; vi < part.positions.length / 3; vi += 1) {
+          const px = part.positions[vi * 3]!;
+          const py = part.positions[vi * 3 + 1]!;
+          const pz = part.positions[vi * 3 + 2]!;
+          for (const t of tris) {
+            const v0x = t.cx - t.ax;
+            const v0z = t.cz - t.az;
+            const v1x = t.bx - t.ax;
+            const v1z = t.bz - t.az;
+            const v2x = px - t.ax;
+            const v2z = pz - t.az;
+            const d00 = v0x * v0x + v0z * v0z;
+            const d01 = v0x * v1x + v0z * v1z;
+            const d02 = v0x * v2x + v0z * v2z;
+            const d11 = v1x * v1x + v1z * v1z;
+            const d12 = v1x * v2x + v1z * v2z;
+            const denom = d00 * d11 - d01 * d01;
+            if (Math.abs(denom) < 1e-8) {
+              continue;
+            }
+            const u = (d11 * d02 - d01 * d12) / denom;
+            const v = (d00 * d12 - d01 * d02) / denom;
+            if (u >= -1e-4 && v >= -1e-4 && u + v <= 1 + 1e-4) {
+              const chordY = t.ay + u * (t.cy - t.ay) + v * (t.by - t.ay);
+              checkedVertices += 1;
+              if (py >= chordY - 0.25 && py < chordY + 0.01 - 1e-4) {
+                dippingCount += 1;
+              }
+            }
+          }
+        }
+      }
+
+      expect(checkedVertices).toBeGreaterThan(100);
+      expect(dippingCount).toBe(0);
+    },
+  );
 });

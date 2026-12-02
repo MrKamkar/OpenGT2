@@ -354,8 +354,10 @@ export type TrackSubMeshRole = 'lod0' | 'lod1' | 'lod1-fallback' | 'empty';
 
 export type TrackCullingMode = 'ccw' | 'none';
 
+export type TrackRenderLayer = 'base' | 'overlay';
+
 /**
- * Renderer-ready geometry batch for a single segment, sub-mesh LOD role, texture page, and culling mode.
+ * Renderer-ready geometry batch for a single segment, sub-mesh LOD role, texture page, culling mode, and render layer.
  * Stores per-vertex `paletteIndices` so polygons sharing a texture page do not split across CLUTs (M8.7).
  */
 export interface TrackMeshPart {
@@ -364,6 +366,7 @@ export interface TrackMeshPart {
   readonly textured: boolean;
   readonly texturePageIndex: number | null;
   readonly cullingMode: TrackCullingMode;
+  readonly renderLayer?: TrackRenderLayer;
   readonly vertexCount: number;
   readonly triangleCount: number;
   readonly bounds: TrackBoundingBox;

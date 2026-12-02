@@ -6,15 +6,19 @@ import {
   type TrackCullingMode,
   type TrackMeshPart,
   type TrackModel,
+  type TrackRenderLayer,
   type TrackTextureAtlas,
 } from '../formats/track';
-import type { WebGL2MeshContext } from './mesh';
+import { type WebGL2MeshContext, applyPolygonOffset, clearPolygonOffset } from './mesh';
 import type { GpuResourceCounts } from './types';
 
 export const TRACK_MESH_ATTR_POSITION = 0;
 export const TRACK_MESH_ATTR_UV = 1;
 export const TRACK_MESH_ATTR_COLOR = 2;
 export const TRACK_MESH_ATTR_MATERIAL = 3;
+
+export const TRACK_OVERLAY_POLYGON_OFFSET_FACTOR = -1.5;
+export const TRACK_OVERLAY_POLYGON_OFFSET_UNITS = -3.0;
 
 const UNSIGNED_INT_BYTE_SIZE = 4;
 
@@ -71,6 +75,10 @@ export interface TrackSegmentDrawMeta {
   readonly ccwIndexCount: number;
   readonly doubleSidedIndexStart: number;
   readonly doubleSidedIndexCount: number;
+  readonly overlayCcwIndexStart: number;
+  readonly overlayCcwIndexCount: number;
+  readonly overlayDoubleSidedIndexStart: number;
+  readonly overlayDoubleSidedIndexCount: number;
   readonly wireCcwIndexStart: number;
   readonly wireCcwIndexCount: number;
   readonly wireDoubleSidedIndexStart: number;
@@ -179,21 +187,26 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
     vertCursor += part.vertexCount;
   }
 
-  const ccwIndices: number[] = [];
-  const doubleSidedIndices: number[] = [];
+  const baseCcwIndices: number[] = [];
+  const baseDoubleSidedIndices: number[] = [];
+  const overlayCcwIndices: number[] = [];
+  const overlayDoubleSidedIndices: number[] = [];
   const wireCcwIndices: number[] = [];
   const wireDoubleSidedIndices: number[] = [];
 
-  const ccwRanges: { start: number; count: number }[] = [];
-  const dsRanges: { start: number; count: number }[] = [];
+  const baseCcwRanges: { start: number; count: number }[] = [];
+  const baseDsRanges: { start: number; count: number }[] = [];
+  const overlayCcwRanges: { start: number; count: number }[] = [];
+  const overlayDsRanges: { start: number; count: number }[] = [];
   const wireCcwRanges: { start: number; count: number }[] = [];
   const wireDsRanges: { start: number; count: number }[] = [];
 
   const collectSegmentParts = (
     segIndex: number,
     filterMode: TrackCullingMode,
+    filterLayer: TrackRenderLayer | 'all',
     triOut: number[],
-    wireOut: number[],
+    wireOut: number[] | null,
   ): {
     readonly triStart: number;
     readonly triCount: number;
@@ -202,8 +215,8 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
   } => {
     const seg = track.segments[segIndex]!;
     const triStart = triOut.length;
-    const wireStart = wireOut.length;
-    const seenEdges = new Set<string>();
+    const wireStart = wireOut !== null ? wireOut.length : 0;
+    const seenEdges = wireOut !== null ? new Set<string>() : null;
     const partEnd = seg.primaryPartStart + seg.primaryPartCount;
 
     for (let pi = seg.primaryPartStart; pi < partEnd; pi += 1) {
@@ -211,38 +224,65 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
       if (part === undefined || part.cullingMode !== filterMode || part.triangleCount === 0) {
         continue;
       }
+      const partLayer: TrackRenderLayer = part.renderLayer ?? 'base';
+      if (filterLayer !== 'all' && partLayer !== filterLayer) {
+        continue;
+      }
       const vBase = partVertexBases[pi] ?? 0;
       for (let ii = 0; ii < part.indices.length; ii += 1) {
         triOut.push(vBase + (part.indices[ii] ?? 0));
       }
-      appendWireframeEdgesFromTriangles(part.indices, vBase, seenEdges, wireOut);
+      if (wireOut !== null && seenEdges !== null) {
+        appendWireframeEdgesFromTriangles(part.indices, vBase, seenEdges, wireOut);
+      }
     }
 
     return {
       triStart,
       triCount: triOut.length - triStart,
       wireStart,
-      wireCount: wireOut.length - wireStart,
+      wireCount: wireOut !== null ? wireOut.length - wireStart : 0,
     };
   };
 
   for (let si = 0; si < segmentCount; si += 1) {
-    const ccw = collectSegmentParts(si, 'ccw', ccwIndices, wireCcwIndices);
-    ccwRanges.push({ start: ccw.triStart, count: ccw.triCount });
-    wireCcwRanges.push({ start: ccw.wireStart, count: ccw.wireCount });
+    const baseCcw = collectSegmentParts(si, 'ccw', 'base', baseCcwIndices, null);
+    baseCcwRanges.push({ start: baseCcw.triStart, count: baseCcw.triCount });
+    const wireCcw = collectSegmentParts(si, 'ccw', 'all', [], wireCcwIndices);
+    wireCcwRanges.push({ start: wireCcw.wireStart, count: wireCcw.wireCount });
   }
 
   for (let si = 0; si < segmentCount; si += 1) {
-    const ds = collectSegmentParts(si, 'none', doubleSidedIndices, wireDoubleSidedIndices);
-    dsRanges.push({ start: ds.triStart, count: ds.triCount });
-    wireDsRanges.push({ start: ds.wireStart, count: ds.wireCount });
+    const baseDs = collectSegmentParts(si, 'none', 'base', baseDoubleSidedIndices, null);
+    baseDsRanges.push({ start: baseDs.triStart, count: baseDs.triCount });
+    const wireDs = collectSegmentParts(si, 'none', 'all', [], wireDoubleSidedIndices);
+    wireDsRanges.push({ start: wireDs.wireStart, count: wireDs.wireCount });
   }
 
-  const ccwOffset = 0;
-  const dsOffset = ccwIndices.length;
-  const indicesUint32 = new Uint32Array(ccwIndices.length + doubleSidedIndices.length);
-  indicesUint32.set(ccwIndices, ccwOffset);
-  indicesUint32.set(doubleSidedIndices, dsOffset);
+  for (let si = 0; si < segmentCount; si += 1) {
+    const overlayCcw = collectSegmentParts(si, 'ccw', 'overlay', overlayCcwIndices, null);
+    overlayCcwRanges.push({ start: overlayCcw.triStart, count: overlayCcw.triCount });
+  }
+
+  for (let si = 0; si < segmentCount; si += 1) {
+    const overlayDs = collectSegmentParts(si, 'none', 'overlay', overlayDoubleSidedIndices, null);
+    overlayDsRanges.push({ start: overlayDs.triStart, count: overlayDs.triCount });
+  }
+
+  const baseCcwOffset = 0;
+  const baseDsOffset = baseCcwIndices.length;
+  const overlayCcwOffset = baseDsOffset + baseDoubleSidedIndices.length;
+  const overlayDsOffset = overlayCcwOffset + overlayCcwIndices.length;
+  const indicesUint32 = new Uint32Array(
+    baseCcwIndices.length +
+      baseDoubleSidedIndices.length +
+      overlayCcwIndices.length +
+      overlayDoubleSidedIndices.length,
+  );
+  indicesUint32.set(baseCcwIndices, baseCcwOffset);
+  indicesUint32.set(baseDoubleSidedIndices, baseDsOffset);
+  indicesUint32.set(overlayCcwIndices, overlayCcwOffset);
+  indicesUint32.set(overlayDoubleSidedIndices, overlayDsOffset);
 
   const wireCcwOffset = 0;
   const wireDsOffset = wireCcwIndices.length;
@@ -254,16 +294,22 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
 
   const segmentDraws: TrackSegmentDrawMeta[] = [];
   for (let si = 0; si < segmentCount; si += 1) {
-    const ccwR = ccwRanges[si]!;
-    const dsR = dsRanges[si]!;
+    const ccwR = baseCcwRanges[si]!;
+    const dsR = baseDsRanges[si]!;
+    const ovCcwR = overlayCcwRanges[si]!;
+    const ovDsR = overlayDsRanges[si]!;
     const wCcwR = wireCcwRanges[si]!;
     const wDsR = wireDsRanges[si]!;
     segmentDraws.push({
       segmentIndex: si,
-      ccwIndexStart: ccwOffset + ccwR.start,
+      ccwIndexStart: baseCcwOffset + ccwR.start,
       ccwIndexCount: ccwR.count,
-      doubleSidedIndexStart: dsOffset + dsR.start,
+      doubleSidedIndexStart: baseDsOffset + dsR.start,
       doubleSidedIndexCount: dsR.count,
+      overlayCcwIndexStart: overlayCcwOffset + ovCcwR.start,
+      overlayCcwIndexCount: ovCcwR.count,
+      overlayDoubleSidedIndexStart: overlayDsOffset + ovDsR.start,
+      overlayDoubleSidedIndexCount: ovDsR.count,
       wireCcwIndexStart: wireCcwOffset + wCcwR.start,
       wireCcwIndexCount: wCcwR.count,
       wireDoubleSidedIndexStart: wireDsOffset + wDsR.start,
@@ -292,6 +338,7 @@ export function coalesceVisibleDrawRanges(
   visibleMask: Uint8Array,
   cullingMode: TrackCullingMode,
   wireframe = false,
+  renderLayer: TrackRenderLayer = 'base',
 ): TrackDrawRange[] {
   const ranges: TrackDrawRange[] = [];
   let activeStart = -1;
@@ -306,16 +353,24 @@ export function coalesceVisibleDrawRanges(
       ? cullingMode === 'ccw'
         ? seg.wireCcwIndexStart
         : seg.wireDoubleSidedIndexStart
-      : cullingMode === 'ccw'
-        ? seg.ccwIndexStart
-        : seg.doubleSidedIndexStart;
+      : renderLayer === 'overlay'
+        ? cullingMode === 'ccw'
+          ? seg.overlayCcwIndexStart
+          : seg.overlayDoubleSidedIndexStart
+        : cullingMode === 'ccw'
+          ? seg.ccwIndexStart
+          : seg.doubleSidedIndexStart;
     const count = wireframe
       ? cullingMode === 'ccw'
         ? seg.wireCcwIndexCount
         : seg.wireDoubleSidedIndexCount
-      : cullingMode === 'ccw'
-        ? seg.ccwIndexCount
-        : seg.doubleSidedIndexCount;
+      : renderLayer === 'overlay'
+        ? cullingMode === 'ccw'
+          ? seg.overlayCcwIndexCount
+          : seg.overlayDoubleSidedIndexCount
+        : cullingMode === 'ccw'
+          ? seg.ccwIndexCount
+          : seg.doubleSidedIndexCount;
 
     if (count <= 0) {
       continue;
@@ -593,8 +648,8 @@ export class TrackRenderMesh {
   }
 
   /**
-   * Draws visible segments coalesced by culling mode (`ccw` then `none`), returning draw-call
-   * and rendered-triangle counts.
+   * Draws visible segments coalesced by render layer (`base` then `overlay` with polygon offset)
+   * and culling mode (`ccw` then `none`), returning draw-call and rendered-triangle counts.
    */
   public drawVisibleSegments(visibleMask: Uint8Array): {
     readonly drawCalls: number;
@@ -607,9 +662,41 @@ export class TrackRenderMesh {
       return { drawCalls: 0, renderedTriangles: 0 };
     }
 
-    const ccwRanges = coalesceVisibleDrawRanges(this.data.segmentDraws, visibleMask, 'ccw', false);
-    const dsRanges = coalesceVisibleDrawRanges(this.data.segmentDraws, visibleMask, 'none', false);
-    if (ccwRanges.length === 0 && dsRanges.length === 0) {
+    const baseCcwRanges = coalesceVisibleDrawRanges(
+      this.data.segmentDraws,
+      visibleMask,
+      'ccw',
+      false,
+      'base',
+    );
+    const baseDsRanges = coalesceVisibleDrawRanges(
+      this.data.segmentDraws,
+      visibleMask,
+      'none',
+      false,
+      'base',
+    );
+    const overlayCcwRanges = coalesceVisibleDrawRanges(
+      this.data.segmentDraws,
+      visibleMask,
+      'ccw',
+      false,
+      'overlay',
+    );
+    const overlayDsRanges = coalesceVisibleDrawRanges(
+      this.data.segmentDraws,
+      visibleMask,
+      'none',
+      false,
+      'overlay',
+    );
+
+    if (
+      baseCcwRanges.length === 0 &&
+      baseDsRanges.length === 0 &&
+      overlayCcwRanges.length === 0 &&
+      overlayDsRanges.length === 0
+    ) {
       return { drawCalls: 0, renderedTriangles: 0 };
     }
 
@@ -617,37 +704,45 @@ export class TrackRenderMesh {
     let renderedIndices = 0;
     const gl = this.gl;
 
+    const drawRanges = (ranges: readonly TrackDrawRange[], cullCcw: boolean): void => {
+      if (ranges.length === 0) {
+        return;
+      }
+      if (cullCcw) {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(gl.BACK);
+        gl.frontFace(gl.CCW);
+      } else {
+        gl.disable(gl.CULL_FACE);
+      }
+      for (const range of ranges) {
+        gl.drawElements(
+          gl.TRIANGLES,
+          range.indexCount,
+          gl.UNSIGNED_INT,
+          range.indexStart * UNSIGNED_INT_BYTE_SIZE,
+        );
+        drawCalls += 1;
+        renderedIndices += range.indexCount;
+      }
+    };
+
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexIbo);
 
-    if (ccwRanges.length > 0) {
-      gl.enable(gl.CULL_FACE);
-      gl.cullFace(gl.BACK);
-      gl.frontFace(gl.CCW);
-      for (const range of ccwRanges) {
-        gl.drawElements(
-          gl.TRIANGLES,
-          range.indexCount,
-          gl.UNSIGNED_INT,
-          range.indexStart * UNSIGNED_INT_BYTE_SIZE,
-        );
-        drawCalls += 1;
-        renderedIndices += range.indexCount;
-      }
-    }
+    clearPolygonOffset(gl);
+    drawRanges(baseCcwRanges, true);
+    drawRanges(baseDsRanges, false);
 
-    if (dsRanges.length > 0) {
-      gl.disable(gl.CULL_FACE);
-      for (const range of dsRanges) {
-        gl.drawElements(
-          gl.TRIANGLES,
-          range.indexCount,
-          gl.UNSIGNED_INT,
-          range.indexStart * UNSIGNED_INT_BYTE_SIZE,
-        );
-        drawCalls += 1;
-        renderedIndices += range.indexCount;
-      }
+    if (overlayCcwRanges.length > 0 || overlayDsRanges.length > 0) {
+      applyPolygonOffset(
+        gl,
+        TRACK_OVERLAY_POLYGON_OFFSET_FACTOR,
+        TRACK_OVERLAY_POLYGON_OFFSET_UNITS,
+      );
+      drawRanges(overlayCcwRanges, true);
+      drawRanges(overlayDsRanges, false);
+      clearPolygonOffset(gl);
     }
 
     gl.bindVertexArray(null);

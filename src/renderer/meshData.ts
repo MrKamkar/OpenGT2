@@ -35,6 +35,8 @@ const MAX_UINT16_VERTEX_COUNT = 65536;
 
 export interface CarMeshDrawBatch {
   readonly singleSided: boolean;
+  /** Optional static decal depth-bias layer (`0` = backing, `1` = single-sided cutout, `2` = palette-14 overlay). */
+  readonly depthBiasLayer?: 0 | 1 | 2;
   /** Element index offset (in index units, multiplied by 2 bytes for `gl.UNSIGNED_SHORT`). */
   readonly indexOffset: number;
   readonly indexCount: number;
@@ -210,8 +212,9 @@ export function buildCarMeshData(carModel: CarModel, lodIndex = 0): CarMeshBuffe
   const lod = carModel.lods[lodIndex]!;
   const vertexMap = new Map<string, number>();
   const vertices: VertexTuple[] = [];
-  const singleSidedIndices: number[] = [];
   const doubleSidedIndices: number[] = [];
+  const singleSidedBaseIndices: number[] = [];
+  const singleSidedOverlayIndices: number[] = [];
   const primitives: CarMeshPrimitive[] = [];
   const edgeKeys = new Set<number>();
   const wireframeIndices: number[] = [];
@@ -309,7 +312,12 @@ export function buildCarMeshData(carModel: CarModel, lodIndex = 0): CarMeshBuffe
     faceType: number,
     paletteIndex: number,
   ): void => {
-    const targetList = singleSided ? singleSidedIndices : doubleSidedIndices;
+    // Draw opaque double-sided panels first, then single-sided cutout/body faces, then palette-14 overlays.
+    const targetList = !singleSided
+      ? doubleSidedIndices
+      : paletteIndex === 14
+        ? singleSidedOverlayIndices
+        : singleSidedBaseIndices;
     targetList.push(i0, i1, i2);
 
     addEdge(i0, i1);
@@ -487,24 +495,38 @@ export function buildCarMeshData(carModel: CarModel, lodIndex = 0): CarMeshBuffe
     materialsUint8[uvBase + 1] = v.faceMode;
   }
 
-  const totalIndexCount = singleSidedIndices.length + doubleSidedIndices.length;
+  const dsCount = doubleSidedIndices.length;
+  const ssBaseCount = singleSidedBaseIndices.length;
+  const ssOverlayCount = singleSidedOverlayIndices.length;
+  const totalIndexCount = dsCount + ssBaseCount + ssOverlayCount;
   const indicesUint16 = new Uint16Array(totalIndexCount);
-  indicesUint16.set(singleSidedIndices, 0);
-  indicesUint16.set(doubleSidedIndices, singleSidedIndices.length);
+  indicesUint16.set(doubleSidedIndices, 0);
+  indicesUint16.set(singleSidedBaseIndices, dsCount);
+  indicesUint16.set(singleSidedOverlayIndices, dsCount + ssBaseCount);
 
   const batches: CarMeshDrawBatch[] = [];
-  if (singleSidedIndices.length > 0) {
-    batches.push({
-      singleSided: true,
-      indexOffset: 0,
-      indexCount: singleSidedIndices.length,
-    });
-  }
-  if (doubleSidedIndices.length > 0) {
+  if (dsCount > 0) {
     batches.push({
       singleSided: false,
-      indexOffset: singleSidedIndices.length,
-      indexCount: doubleSidedIndices.length,
+      depthBiasLayer: 0,
+      indexOffset: 0,
+      indexCount: dsCount,
+    });
+  }
+  if (ssBaseCount > 0) {
+    batches.push({
+      singleSided: true,
+      depthBiasLayer: 1,
+      indexOffset: dsCount,
+      indexCount: ssBaseCount,
+    });
+  }
+  if (ssOverlayCount > 0) {
+    batches.push({
+      singleSided: true,
+      depthBiasLayer: 2,
+      indexOffset: dsCount + ssBaseCount,
+      indexCount: ssOverlayCount,
     });
   }
 

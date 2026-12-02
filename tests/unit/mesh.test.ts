@@ -13,6 +13,8 @@ import {
   parseCdo,
 } from '../../src/formats/car/cdo';
 import {
+  CAR_DECAL_POLYGON_OFFSET_BASE,
+  CAR_DECAL_POLYGON_OFFSET_OVERLAY,
   CAR_FACE_MODE_TEXTURED_MODULATED,
   CAR_FACE_MODE_TEXTURED_RAW,
   CAR_FACE_MODE_UNTEXTURED,
@@ -56,11 +58,15 @@ function createMockMeshGl(options: { readonly failBufferAt?: number } = {}) {
     readonly cullEnabled: boolean;
     readonly cullFace: number | null;
     readonly frontFace: number | null;
+    readonly polygonOffsetEnabled: boolean;
+    readonly polygonOffset: readonly [number, number] | null;
   }> = [];
 
   let cullEnabled = false;
   let activeCullFace: number | null = null;
   let activeFrontFace: number | null = null;
+  let polygonOffsetEnabled = false;
+  let activePolygonOffset: readonly [number, number] | null = null;
 
   const gl: WebGL2MeshContext = {
     ARRAY_BUFFER: 0x8892,
@@ -74,6 +80,7 @@ function createMockMeshGl(options: { readonly failBufferAt?: number } = {}) {
     TRIANGLES: 0x0004,
     LINES: 0x0001,
     CULL_FACE: 0x0b44,
+    POLYGON_OFFSET_FILL: 0x8037,
     BACK: 0x0405,
     CCW: 0x0901,
     createVertexArray(): WebGLVertexArrayObject | null {
@@ -135,12 +142,19 @@ function createMockMeshGl(options: { readonly failBufferAt?: number } = {}) {
     enable(cap: number): void {
       if (cap === gl.CULL_FACE) {
         cullEnabled = true;
+      } else if (cap === gl.POLYGON_OFFSET_FILL) {
+        polygonOffsetEnabled = true;
       }
     },
     disable(cap: number): void {
       if (cap === gl.CULL_FACE) {
         cullEnabled = false;
+      } else if (cap === gl.POLYGON_OFFSET_FILL) {
+        polygonOffsetEnabled = false;
       }
+    },
+    polygonOffset(factor: number, units: number): void {
+      activePolygonOffset = [factor, units];
     },
     cullFace(mode: number): void {
       activeCullFace = mode;
@@ -157,6 +171,8 @@ function createMockMeshGl(options: { readonly failBufferAt?: number } = {}) {
         cullEnabled,
         cullFace: activeCullFace,
         frontFace: activeFrontFace,
+        polygonOffsetEnabled,
+        polygonOffset: activePolygonOffset,
       });
     },
   };
@@ -170,6 +186,7 @@ function createMockMeshGl(options: { readonly failBufferAt?: number } = {}) {
     attribPointers,
     bufferUploads,
     drawCalls,
+    isPolygonOffsetEnabled: () => polygonOffsetEnabled,
   };
 }
 
@@ -276,14 +293,14 @@ describe('CarRenderMesh & buildCarMeshData (M7.2)', () => {
     expect(meshData.colorsUint8).toBeInstanceOf(Uint8Array);
     expect(meshData.materialsUint8).toBeInstanceOf(Uint8Array);
 
-    // Single-sided batch (1 untex tri + 1 uv tri + 2 uv quad tris = 4 tris = 12 indices), then double-sided (4 tris = 12 indices)
+    // Double-sided batch first (4 tris = 12 indices), then single-sided base batch (4 tris = 12 indices)
     expect(meshData.batches).toEqual([
-      { singleSided: true, indexOffset: 0, indexCount: 12 },
-      { singleSided: false, indexOffset: 12, indexCount: 12 },
+      { singleSided: false, depthBiasLayer: 0, indexOffset: 0, indexCount: 12 },
+      { singleSided: true, depthBiasLayer: 1, indexOffset: 12, indexCount: 12 },
     ]);
 
-    // First vertex of first untextured triangle: pos [-4096, 0, -4096], color RGB [0x12, 0x34, 0x56]
-    const v0 = meshData.indicesUint16[0]!;
+    // First vertex of first single-sided untextured triangle: pos [-4096, 0, -4096], color RGB [0x12, 0x34, 0x56]
+    const v0 = meshData.indicesUint16[12]!;
     expect(Array.from(meshData.positionsInt16.slice(v0 * 3, v0 * 3 + 3))).toEqual([-4096, 0, -4096]);
     expect(Array.from(meshData.colorsUint8.slice(v0 * 3, v0 * 3 + 3))).toEqual([0x12, 0x34, 0x56]);
     expect(Array.from(meshData.materialsUint8.slice(v0 * 2, v0 * 2 + 2))).toEqual([
@@ -292,15 +309,15 @@ describe('CarRenderMesh & buildCarMeshData (M7.2)', () => {
     ]);
 
     // Raw UV triangle: palette 5, faceMode RAW, exact texels [255, 223]
-    const uvTriV2 = meshData.indicesUint16[5]!;
+    const uvTriV2 = meshData.indicesUint16[17]!;
     expect(Array.from(meshData.uvsUint8.slice(uvTriV2 * 2, uvTriV2 * 2 + 2))).toEqual([255, 223]);
     expect(Array.from(meshData.materialsUint8.slice(uvTriV2 * 2, uvTriV2 * 2 + 2))).toEqual([
       5,
       CAR_FACE_MODE_TEXTURED_RAW,
     ]);
 
-    // Modulated quad (faceType 44): palette 14, faceMode MODULATED, RGB [0x45, 0x50, 0x5f]
-    const modV0 = meshData.indicesUint16[18]!;
+    // Modulated quad (faceType 44, double-sided): palette 14, faceMode MODULATED, RGB [0x45, 0x50, 0x5f]
+    const modV0 = meshData.indicesUint16[6]!;
     expect(Array.from(meshData.uvsUint8.slice(modV0 * 2, modV0 * 2 + 2))).toEqual([12, 34]);
     expect(Array.from(meshData.colorsUint8.slice(modV0 * 3, modV0 * 3 + 3))).toEqual([
       0x45, 0x50, 0x5f,
@@ -470,17 +487,21 @@ describe('CarRenderMesh & buildCarMeshData (M7.2)', () => {
     mesh.drawBatches();
     expect(mock.drawCalls).toHaveLength(2);
     expect(mock.drawCalls[0]).toMatchObject({
-      cullEnabled: true,
-      cullFace: mock.gl.BACK,
-      frontFace: mock.gl.CCW,
+      cullEnabled: false,
+      polygonOffsetEnabled: false,
       count: 3,
       offset: 0,
     });
     expect(mock.drawCalls[1]).toMatchObject({
-      cullEnabled: false,
+      cullEnabled: true,
+      cullFace: mock.gl.BACK,
+      frontFace: mock.gl.CCW,
+      polygonOffsetEnabled: true,
+      polygonOffset: CAR_DECAL_POLYGON_OFFSET_BASE,
       count: 3,
       offset: 6,
     });
+    expect(mock.isPolygonOffsetEnabled()).toBe(false);
 
     mesh.drawWireframe();
     expect(mock.drawCalls).toHaveLength(3);
@@ -576,19 +597,108 @@ describe('CarRenderMesh & buildCarMeshData (M7.2)', () => {
     );
 
     const meshData = buildCarMeshData(buildCarModel(cdo), 0);
-    // First triangle (single-sided) reads lod.normals[0] = (0, 1, 0)
+    // First triangle (double-sided unindexed) gets geometric normal (0, 0, +1) instead of (0, 1, 0)
     for (let k = 0; k < 3; k += 1) {
-      const idx = meshData.indicesUint16[k]!;
-      expect(meshData.normalsFloat32[idx * 3]).toBeCloseTo(0, 4);
-      expect(meshData.normalsFloat32[idx * 3 + 1]).toBeCloseTo(1, 4);
-      expect(meshData.normalsFloat32[idx * 3 + 2]).toBeCloseTo(0, 4);
-    }
-    // Second triangle (double-sided unindexed) gets geometric normal (0, 0, +1) instead of (0, 1, 0)
-    for (let k = 3; k < 6; k += 1) {
       const idx = meshData.indicesUint16[k]!;
       expect(meshData.normalsFloat32[idx * 3]).toBeCloseTo(0, 4);
       expect(meshData.normalsFloat32[idx * 3 + 1]).toBeCloseTo(0, 4);
       expect(Math.abs(meshData.normalsFloat32[idx * 3 + 2] ?? 0)).toBeCloseTo(1, 4);
     }
+    // Second triangle (single-sided) reads lod.normals[0] = (0, 1, 0)
+    for (let k = 3; k < 6; k += 1) {
+      const idx = meshData.indicesUint16[k]!;
+      expect(meshData.normalsFloat32[idx * 3]).toBeCloseTo(0, 4);
+      expect(meshData.normalsFloat32[idx * 3 + 1]).toBeCloseTo(1, 4);
+      expect(meshData.normalsFloat32[idx * 3 + 2]).toBeCloseTo(0, 4);
+    }
+  });
+
+  it('orders DS body (layer 0) -> SS base (layer 1) -> SS palette-14 decal overlay (layer 2) with tiered polygonOffset and cleanup', () => {
+    const verts: readonly (readonly [number, number, number, number])[] = [
+      [-1000, 0, 0, 0],
+      [1000, 0, 0, 0],
+      [0, 1000, 0, 0],
+    ];
+    const norms: readonly (readonly [number, number, number])[] = [
+      [0, 0, 500],
+      [0, 0, 500],
+      [0, 0, 500],
+    ];
+    const emptyLod = {
+      vertices: verts,
+      normals: norms,
+      triangles: [],
+      quads: [],
+      uvTriangles: [],
+      uvQuads: [],
+    };
+    const cdo = parseCdo(
+      buildSyntheticCdo({
+        lods: [
+          {
+            scale: 16,
+            vertices: verts,
+            normals: norms,
+            triangles: [
+              {
+                vertices: [0, 1, 2, 0],
+                normals: [0, 1, 2, 0],
+                faceType: CDO_FACE_TYPE_TRI,
+                renderFlags: 0,
+              },
+            ],
+            quads: [],
+            uvTriangles: [
+              {
+                vertices: [0, 1, 2, 0],
+                normals: [0, 1, 2, 0],
+                faceType: CDO_FACE_TYPE_UV_TRI,
+                renderFlags: CAR_RENDER_FLAG_SINGLE_SIDED,
+                paletteRaw: 2,
+                uvs: [[0, 0], [8, 0], [4, 8], [0, 0]],
+              },
+              {
+                vertices: [0, 1, 2, 0],
+                normals: [0, 1, 2, 0],
+                faceType: CDO_FACE_TYPE_UV_TRI,
+                renderFlags: CAR_RENDER_FLAG_SINGLE_SIDED | CAR_RENDER_FLAG_PALETTE_14,
+                paletteRaw: 14,
+                uvs: [[0, 0], [8, 0], [4, 8], [0, 0]],
+              },
+            ],
+            uvQuads: [],
+          },
+          emptyLod,
+          emptyLod,
+        ],
+      }),
+    );
+
+    const meshData = buildCarMeshData(buildCarModel(cdo), 0);
+    expect(meshData.batches).toEqual([
+      { singleSided: false, depthBiasLayer: 0, indexOffset: 0, indexCount: 3 },
+      { singleSided: true, depthBiasLayer: 1, indexOffset: 3, indexCount: 3 },
+      { singleSided: true, depthBiasLayer: 2, indexOffset: 6, indexCount: 3 },
+    ]);
+
+    const mock = createMockMeshGl();
+    const mesh = CarRenderMesh.fromCarModel(mock.gl, buildCarModel(cdo), 0);
+    mesh.drawBatches();
+    expect(mock.drawCalls).toHaveLength(3);
+    expect(mock.drawCalls[0]).toMatchObject({ cullEnabled: false, polygonOffsetEnabled: false, offset: 0 });
+    expect(mock.drawCalls[1]).toMatchObject({
+      cullEnabled: true,
+      polygonOffsetEnabled: true,
+      polygonOffset: CAR_DECAL_POLYGON_OFFSET_BASE,
+      offset: 6,
+    });
+    expect(mock.drawCalls[2]).toMatchObject({
+      cullEnabled: true,
+      polygonOffsetEnabled: true,
+      polygonOffset: CAR_DECAL_POLYGON_OFFSET_OVERLAY,
+      offset: 12,
+    });
+    expect(mock.isPolygonOffsetEnabled()).toBe(false);
+    mesh.dispose();
   });
 });

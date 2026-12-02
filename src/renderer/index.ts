@@ -53,7 +53,14 @@ export {
   type CarMeshPrimitive,
   buildCarMeshData,
 } from './meshData';
-export { CarRenderMesh, type WebGL2MeshContext } from './mesh';
+export {
+  CAR_DECAL_POLYGON_OFFSET_BASE,
+  CAR_DECAL_POLYGON_OFFSET_OVERLAY,
+  CarRenderMesh,
+  type WebGL2MeshContext,
+  applyPolygonOffset,
+  clearPolygonOffset,
+} from './mesh';
 export {
   type Aabb3,
   type Mat4,
@@ -179,6 +186,8 @@ export {
   TRACK_MESH_ATTR_MATERIAL,
   TRACK_MESH_ATTR_POSITION,
   TRACK_MESH_ATTR_UV,
+  TRACK_OVERLAY_POLYGON_OFFSET_FACTOR,
+  TRACK_OVERLAY_POLYGON_OFFSET_UNITS,
   type TrackDrawRange,
   type TrackMeshBufferData,
   TrackRenderMesh,

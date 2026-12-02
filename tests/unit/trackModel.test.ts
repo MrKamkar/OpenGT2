@@ -215,4 +215,93 @@ describe('buildTrackModel (M8.4)', () => {
     );
     expect(() => buildTrackModel(tro, unrelatedTrp)).toThrowError(TrackError);
   });
+
+  it('classifies dipping/coplanar unk5=6 markings as overlay with +1.5 cm chord clearance while keeping standalone unk5=6 road as base', () => {
+    // 1 raw unit = 1/64 m in subMesh0 (64 raw = 1 m; 1 raw = 15.625 mm).
+    // Segment 0: unk5=3 asphalt at zRaw=0, unk5=6 marking dipping to zRaw=-1 (-0.015625 m) and coplanar 0.
+    // Segment 1: standalone unk5=6 quad with no underlying lower-layer ground -> must remain 'base'.
+    const tro = parseTro(
+      buildSyntheticTro({
+        trackLengthRaw: 65536 * 20,
+        uvEntries: [],
+        segments: [
+          {
+            prevSegment: 1,
+            nextSegment: 1,
+            centerRaw: [0, 0, 0],
+            subMesh0: {
+              localVertices: [
+                [0, 0, 0],
+                [0, 640, 0],
+                [640, 640, 0],
+                [640, 0, 0],
+                [128, 128, -1],
+                [128, 384, 0],
+                [384, 256, 0],
+              ],
+              polygons: [
+                {
+                  listIndex: 2,
+                  vertices: [0, 1, 2, 3],
+                  colors: [{ r: 64, g: 64, b: 64 }],
+                  unk5: 3,
+                  surfaceCode: 0,
+                },
+                {
+                  listIndex: 1,
+                  vertices: [4, 5, 6],
+                  colors: [{ r: 220, g: 220, b: 220 }],
+                  unk5: 6,
+                  surfaceCode: 0,
+                },
+              ],
+            },
+            subMesh1: { localVertices: [], polygons: [] },
+          },
+          {
+            prevSegment: 0,
+            nextSegment: 0,
+            centerRaw: [0, 1000, 0],
+            subMesh0: {
+              localVertices: [
+                [2000, 2000, 0],
+                [2000, 2640, 0],
+                [2640, 2640, 0],
+                [2640, 2000, 0],
+              ],
+              polygons: [
+                {
+                  listIndex: 2,
+                  vertices: [0, 1, 2, 3],
+                  colors: [{ r: 80, g: 80, b: 80 }],
+                  unk5: 6,
+                  surfaceCode: 0,
+                },
+              ],
+            },
+            subMesh1: { localVertices: [], polygons: [] },
+          },
+        ],
+      }),
+    );
+
+    const model = buildTrackModel(tro);
+    const seg0Base = model.render.filter((p) => p.segmentIndex === 0 && (p.renderLayer ?? 'base') === 'base');
+    const seg0Overlay = model.render.filter((p) => p.segmentIndex === 0 && p.renderLayer === 'overlay');
+    const seg1Base = model.render.filter((p) => p.segmentIndex === 1 && (p.renderLayer ?? 'base') === 'base');
+    const seg1Overlay = model.render.filter((p) => p.segmentIndex === 1 && p.renderLayer === 'overlay');
+
+    expect(seg0Base).toHaveLength(1);
+    expect(seg0Overlay).toHaveLength(1);
+    expect(seg1Base).toHaveLength(1);
+    expect(seg1Overlay).toHaveLength(0);
+
+    // Every lifted overlay vertex must clear the base y=0 plane by at least +0.015 m (within +0.035 m cap)
+    const overlayPos = seg0Overlay[0]!.positions;
+    for (let vi = 0; vi < overlayPos.length / 3; vi += 1) {
+      const y = overlayPos[vi * 3 + 1]!;
+      expect(y).toBeGreaterThanOrEqual(0.015 - 1e-5);
+      expect(y).toBeLessThanOrEqual(0.035 + 1e-5);
+    }
+  });
 });

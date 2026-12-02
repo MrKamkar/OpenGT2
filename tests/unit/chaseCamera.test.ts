@@ -3,6 +3,10 @@ import { VEC3_UP, type VehiclePose, quatFromAxisAngle } from '../../src/physics'
 import {
   CHASE_CAMERA_PRESETS,
   ChaseCamera,
+  DEFAULT_CHASE_CAMERA_FAR,
+  DEFAULT_CHASE_CAMERA_NEAR,
+  DEFAULT_FREECAM_FAR,
+  DEFAULT_FREECAM_NEAR,
   mat4TransformPoint,
 } from '../../src/renderer';
 
@@ -148,5 +152,14 @@ describe('ChaseCamera (M9.8)', () => {
     cam.snapToPose(makePose(0, 0, 0, 0));
     cam.update(makePose(0, 5.0, 0, 0), 1 / 60);
     expect(cam.getPosition()[1]).toBeGreaterThanOrEqual(5.65 - 1e-6);
+  });
+
+  it('uses >= 0.5 m near clip planes and keeps far/near ratio within 6000:1 to preserve 24-bit depth precision', () => {
+    expect(DEFAULT_CHASE_CAMERA_NEAR).toBe(0.5);
+    expect(DEFAULT_CHASE_CAMERA_FAR).toBe(2800);
+    expect(DEFAULT_FREECAM_NEAR).toBe(0.5);
+    expect(DEFAULT_FREECAM_FAR).toBe(2800);
+    expect(DEFAULT_CHASE_CAMERA_FAR / DEFAULT_CHASE_CAMERA_NEAR).toBeLessThanOrEqual(6000);
+    expect(DEFAULT_FREECAM_FAR / DEFAULT_FREECAM_NEAR).toBeLessThanOrEqual(6000);
   });
 });
