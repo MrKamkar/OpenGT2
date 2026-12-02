@@ -2400,6 +2400,62 @@ body {
   color: var(--ogt2-muted);
 }
 
+/* ----- M11.7 Drive Audio Mixer Controls ------------------------------------------------------- */
+
+.ogt2-drive-audio {
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(10, 14, 24, 0.6);
+  border: 1px solid var(--ogt2-border);
+}
+
+.ogt2-drive-audio-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ogt2-drive-audio-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 88px 34px;
+  align-items: center;
+  gap: 6px;
+}
+
+.ogt2-drive-audio-label {
+  font-size: 0.74rem;
+  color: var(--ogt2-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ogt2-drive-audio-slider {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--ogt2-accent);
+  cursor: pointer;
+}
+
+.ogt2-drive-audio-val {
+  font-size: 0.72rem;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  text-align: right;
+  color: var(--ogt2-text);
+}
+
+.ogt2-drive-hud-badge.is-muted {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.ogt2-drive-hud-badge[hidden] {
+  display: none;
+}
+
 @media (max-width: 960px) {
   .ogt2-drive-workspace {
     grid-template-columns: minmax(0, 1fr);

@@ -1,4 +1,5 @@
 import type { AssetRepository, TrackAssetEntry } from '../../assets';
+import type { AudioMixer, AudioMixerSnapshot } from '../../audio';
 import {
   type CarCatalogEntry,
   type GtdbRegionVariant,
@@ -43,6 +44,7 @@ export interface DriveViewMountOptions {
   readonly loadCarCatalog: LoadCarCatalogFn;
   readonly assetRepository: AssetRepository;
   readonly session: DriveSession;
+  readonly audioMixer?: AudioMixer;
   readonly debugMode: boolean;
   readonly onSwitchToCarViewer: () => void;
   readonly onSwitchToTrackViewer: () => void;
@@ -89,6 +91,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     loadCarCatalog,
     assetRepository,
     session,
+    audioMixer,
     debugMode,
     onSwitchToCarViewer,
     onSwitchToTrackViewer,
@@ -365,6 +368,82 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     'Drive: W/↑ throttle · S/↓ brake/reverse · A/← D/→ steer · Space handbrake · Q/E gear · C camera · R reset · P/Esc pause · M mute.',
   );
 
+  // Audio Mixer controls (M11.7)
+  const audioField = el('div', 'ogt2-viewer-field ogt2-drive-audio');
+  audioField.dataset['testid'] = 'drive-audio-mixer';
+  const audioHeader = el('div', 'ogt2-drive-audio-header');
+  audioHeader.append(el('span', 'ogt2-viewer-label', 'Audio Mixer'));
+  const muteBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Mute (M)');
+  muteBtn.type = 'button';
+  muteBtn.dataset['testid'] = 'drive-audio-mute-btn';
+  audioHeader.append(muteBtn);
+
+  const createVolumeSlider = (
+    id: string,
+    name: string,
+    labelText: string,
+    testId: string,
+    initialValue: number,
+    onChange: (value: number) => void,
+  ): { readonly row: HTMLElement; readonly input: HTMLInputElement; readonly valueEl: HTMLElement } => {
+    const row = el('div', 'ogt2-drive-audio-row');
+    const lbl = el('label', 'ogt2-drive-audio-label', labelText);
+    lbl.htmlFor = id;
+    const val = el('span', 'ogt2-drive-audio-val', `${String(Math.round(initialValue * 100))}%`);
+    const slider = document.createElement('input');
+    slider.type = 'range';
+    slider.id = id;
+    slider.name = name;
+    slider.className = 'ogt2-drive-audio-slider';
+    slider.min = '0';
+    slider.max = '100';
+    slider.step = '1';
+    slider.value = String(Math.round(initialValue * 100));
+    slider.dataset['testid'] = testId;
+    slider.addEventListener('input', () => {
+      audioMixer?.unlockFromUserGesture();
+      const next = Number(slider.value) / 100;
+      val.textContent = `${String(Math.round(next * 100))}%`;
+      onChange(next);
+    });
+    slider.addEventListener('change', () => {
+      refocusCanvas(slider);
+    });
+    row.append(lbl, slider, val);
+    return { row, input: slider, valueEl: val };
+  };
+
+  const initialMix = audioMixer?.getSnapshot();
+  const masterSlider = createVolumeSlider(
+    'ogt2-drive-vol-master',
+    'audioMaster',
+    'Master',
+    'drive-audio-master',
+    initialMix?.masterVolume ?? 0.85,
+    (v) => audioMixer?.setMasterVolume(v),
+  );
+  const sfxSlider = createVolumeSlider(
+    'ogt2-drive-vol-sfx',
+    'audioSfx',
+    'SFX',
+    'drive-audio-sfx',
+    initialMix?.sfxVolume ?? 1.0,
+    (v) => audioMixer?.setSfxVolume(v),
+  );
+  const musicSlider = createVolumeSlider(
+    'ogt2-drive-vol-music',
+    'audioMusic',
+    'Music (SEQG deferred)',
+    'drive-audio-music',
+    initialMix?.musicVolume ?? 0.75,
+    (v) => audioMixer?.setMusicVolume(v),
+  );
+
+  audioField.append(audioHeader, masterSlider.row, sfxSlider.row, musicSlider.row);
+  if (audioMixer === undefined) {
+    audioField.hidden = true;
+  }
+
   drawerBody.append(
     regionRow,
     carRow,
@@ -375,6 +454,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     modeField,
     ps1Box,
     actionRow,
+    audioField,
     dynoSlot,
     controlsHint,
   );
@@ -436,7 +516,10 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   transBadgeEl.dataset['testid'] = 'drive-hud-transmission';
   const absBadgeEl = el('span', 'ogt2-drive-hud-badge', 'ABS');
   absBadgeEl.dataset['testid'] = 'drive-hud-abs';
-  badgePill.append(camBadgeEl, transBadgeEl, absBadgeEl);
+  const muteBadgeEl = el('span', 'ogt2-drive-hud-badge is-muted', 'MUTED');
+  muteBadgeEl.dataset['testid'] = 'drive-hud-muted';
+  muteBadgeEl.hidden = true;
+  badgePill.append(camBadgeEl, transBadgeEl, absBadgeEl, muteBadgeEl);
 
   const gaugeCard = el('div', 'ogt2-drive-hud-card ogt2-drive-hud-gauges');
   const speedWrap = el('div', 'ogt2-drive-speed-wrap');
@@ -512,6 +595,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   const dbgGl = addDebugRow('gl.getError', 'drive-debug-gl-error', 'NO_ERROR');
   dbgGl.classList.add('ogt2-viewer-debug-gl');
   const dbgGpu = addDebugRow('GPU Handles', 'drive-debug-gpu', '0');
+  const dbgAudioNodes = addDebugRow('Audio Nodes', 'drive-debug-audio', '0');
 
   debugPanel.append(debugHeader, wireCheckLabel, freeCamCheckLabel, debugList);
 
@@ -773,6 +857,37 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(dynoToggleBtn);
   });
 
+  const syncAudioMixerUi = (snap: AudioMixerSnapshot): void => {
+    if (disposed) {
+      return;
+    }
+    muteBtn.textContent = snap.muted ? 'Unmute (M)' : 'Mute (M)';
+    muteBtn.classList.toggle('is-active', snap.muted);
+    muteBadgeEl.hidden = !snap.muted;
+    masterSlider.input.value = String(Math.round(snap.masterVolume * 100));
+    masterSlider.valueEl.textContent = `${String(Math.round(snap.masterVolume * 100))}%`;
+    sfxSlider.input.value = String(Math.round(snap.sfxVolume * 100));
+    sfxSlider.valueEl.textContent = `${String(Math.round(snap.sfxVolume * 100))}%`;
+    musicSlider.input.value = String(Math.round(snap.musicVolume * 100));
+    musicSlider.valueEl.textContent = `${String(Math.round(snap.musicVolume * 100))}%`;
+  };
+
+  muteBtn.addEventListener('click', () => {
+    if (audioMixer !== undefined) {
+      audioMixer.unlockFromUserGesture();
+      audioMixer.toggleMuted();
+    } else {
+      session.setMuted(!session.getSnapshot().muted);
+    }
+    refocusCanvas(muteBtn);
+  });
+
+  const unsubscribeAudioMixer =
+    audioMixer !== undefined ? audioMixer.subscribe(syncAudioMixerUi) : null;
+  if (audioMixer !== undefined) {
+    syncAudioMixerUi(audioMixer.getSnapshot());
+  }
+
   void loadVariantCatalog(activeVariant);
 
   const updateState = (snapshot: DriveSessionSnapshot): void => {
@@ -803,6 +918,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       : CHASE_CAMERA_PRESETS[snapshot.cameraPreset].label;
     transBadgeEl.textContent = snapshot.transmissionMode === 'auto' ? 'AUTO' : 'MANUAL';
     absBadgeEl.textContent = snapshot.absEnabled ? 'ABS' : 'ABS OFF';
+    muteBadgeEl.hidden = !snapshot.muted;
 
     renderPaintSwatches(snapshot);
     if (snapshot.activePhysicsSpec !== lastDynoSpecRef) {
@@ -878,6 +994,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     dbgGl.classList.toggle('is-error', stats.glError.hasError);
     const g = stats.gpuResources;
     dbgGpu.textContent = `P${String(g.programs)} V${String(g.vaos)} B${String(g.buffers)} T${String(g.textures)} F${String(g.framebuffers)}`;
+    dbgAudioNodes.textContent = String(stats.audioActiveNodes);
   };
 
   updateState(session.getSnapshot());
@@ -912,6 +1029,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
         return;
       }
       disposed = true;
+      unsubscribeAudioMixer?.();
       catalogAbort?.abort();
       carsTabBtn.removeEventListener('click', onSwitchToCarViewer);
       tracksTabBtn.removeEventListener('click', onSwitchToTrackViewer);

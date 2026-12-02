@@ -1,4 +1,11 @@
 import {
+  type SerializedEngnBank,
+  type SerializedInstBank,
+  decodeEngnBankToFloat32,
+  decodeInstBankToFloat32,
+  parseInstHeaderAndTables,
+} from '../formats/audio';
+import {
   type CarModel,
   type CarTextureVariant,
   buildCarModel,
@@ -113,6 +120,26 @@ export interface VolReaderTrackResourcesResult {
   readonly trackModel: TrackModel;
 }
 
+export interface VolReaderLoadEngineAudioParams {
+  readonly basePath: string;
+  readonly primaryExhaustPath?: string;
+  readonly fallbackExhaustPath?: string;
+}
+
+export interface VolReaderEngineAudioResult {
+  readonly base: SerializedEngnBank;
+  readonly exhaust: SerializedEngnBank | null;
+}
+
+export interface VolReaderLoadRaceSfxParams {
+  readonly candidateInstPaths: readonly string[];
+}
+
+export interface VolReaderRaceSfxResult {
+  readonly instBank: SerializedInstBank | null;
+  readonly sourcePath: string | null;
+}
+
 export interface VolReaderRpcSchema {
   open: {
     readonly params: VolReaderOpenParams;
@@ -153,6 +180,14 @@ export interface VolReaderRpcSchema {
   loadTrackResources: {
     readonly params: VolReaderLoadTrackResourcesParams;
     readonly result: VolReaderTrackResourcesResult;
+  };
+  loadEngineAudio: {
+    readonly params: VolReaderLoadEngineAudioParams;
+    readonly result: VolReaderEngineAudioResult;
+  };
+  loadRaceSfxBank: {
+    readonly params: VolReaderLoadRaceSfxParams;
+    readonly result: VolReaderRaceSfxResult;
   };
   close: {
     readonly params: Record<string, never>;
@@ -306,6 +341,41 @@ export function collectTrackModelTransferables(trackModel: TrackModel): Transfer
     addOwnedBuffer(buffers, trackModel.collision.segmentIndices);
   }
 
+  return Array.from(buffers);
+}
+
+/**
+ * Collects unique, unshared `ArrayBuffer`s inside a decoded `ENGN` audio bundle so worker
+ * `postMessage` transfers decoded PCM zero-copy without `DataCloneError` on deduplicated streams.
+ */
+export function collectEngineAudioTransferables(
+  result: VolReaderEngineAudioResult,
+): Transferable[] {
+  const buffers = new Set<ArrayBuffer>();
+  for (const s of result.base.samples) {
+    addOwnedBuffer(buffers, s.pcm);
+  }
+  if (result.exhaust !== null) {
+    for (const s of result.exhaust.samples) {
+      addOwnedBuffer(buffers, s.pcm);
+    }
+  }
+  return Array.from(buffers);
+}
+
+/**
+ * Collects unique, unshared `ArrayBuffer`s inside a decoded `INST` bank for zero-copy transfer.
+ */
+export function collectInstBankTransferables(
+  instBank: SerializedInstBank | null,
+): Transferable[] {
+  if (instBank === null) {
+    return [];
+  }
+  const buffers = new Set<ArrayBuffer>();
+  for (const t of instBank.tones) {
+    addOwnedBuffer(buffers, t.pcm);
+  }
   return Array.from(buffers);
 }
 
@@ -465,6 +535,70 @@ export function bindVolReaderRpcServer(
       emit('complete', 1.0, 'Track ready.');
       return withTransfer({ trackModel }, collectTrackModelTransferables(trackModel));
     },
+    loadEngineAudio: async (params, context) => {
+      const checkAborted = (): void => {
+        if (context.signal.aborted) {
+          throw createAbortError(context.signal.reason);
+        }
+      };
+
+      checkAborted();
+      const baseBytes = await reader.read(normalizeEntryPath(params.basePath));
+      checkAborted();
+      const base = decodeEngnBankToFloat32(baseBytes, { settleLoopState: true });
+
+      let exhaust: SerializedEngnBank | null = null;
+      const exhaustCandidates = [params.primaryExhaustPath, params.fallbackExhaustPath].filter(
+        (p): p is string => p !== undefined && p.length > 0,
+      );
+
+      for (const candidatePath of exhaustCandidates) {
+        checkAborted();
+        try {
+          const exBytes = await reader.read(normalizeEntryPath(candidatePath));
+          checkAborted();
+          const decodedEx = decodeEngnBankToFloat32(exBytes, { settleLoopState: true });
+          if (!decodedEx.bank.isStub && decodedEx.bank.hasValidEntries) {
+            exhaust = decodedEx;
+            break;
+          }
+        } catch {
+          // Try fallback exhaust candidate or fall back cleanly to base-only playback.
+        }
+      }
+
+      const result: VolReaderEngineAudioResult = { base, exhaust };
+      return withTransfer(result, collectEngineAudioTransferables(result));
+    },
+    loadRaceSfxBank: async (params, context) => {
+      const checkAborted = (): void => {
+        if (context.signal.aborted) {
+          throw createAbortError(context.signal.reason);
+        }
+      };
+
+      for (const rawPath of params.candidateInstPaths) {
+        checkAborted();
+        const normalized = normalizeEntryPath(rawPath);
+        try {
+          const bytes = await reader.read(normalized);
+          checkAborted();
+          const parsed = parseInstHeaderAndTables(bytes);
+          if (parsed.kind === 'race-sfx') {
+            const instBank = decodeInstBankToFloat32(bytes, { settleLoopState: true });
+            const result: VolReaderRaceSfxResult = {
+              instBank,
+              sourcePath: normalized,
+            };
+            return withTransfer(result, collectInstBankTransferables(instBank));
+          }
+        } catch {
+          // Skip non-matching or unreadable candidate entries cleanly.
+        }
+      }
+
+      return { instBank: null, sourcePath: null };
+    },
     close: () => {
       decompressedCache = null;
       reader.close();
@@ -556,6 +690,20 @@ export class VolReaderRpcClient {
     rpcOptions?: RpcCallOptions,
   ): Promise<VolReaderTrackResourcesResult> {
     return this.rpc.call('loadTrackResources', params, rpcOptions);
+  }
+
+  loadEngineAudio(
+    params: VolReaderLoadEngineAudioParams,
+    rpcOptions?: RpcCallOptions,
+  ): Promise<VolReaderEngineAudioResult> {
+    return this.rpc.call('loadEngineAudio', params, rpcOptions);
+  }
+
+  loadRaceSfxBank(
+    params: VolReaderLoadRaceSfxParams,
+    rpcOptions?: RpcCallOptions,
+  ): Promise<VolReaderRaceSfxResult> {
+    return this.rpc.call('loadRaceSfxBank', params, rpcOptions);
   }
 
   close(rpcOptions?: RpcCallOptions): Promise<void> {

@@ -6,6 +6,7 @@ import {
   getBlockingCapabilityError,
 } from './app/capabilities';
 import { AssetRepository } from './assets';
+import { AudioMixer } from './audio';
 import {
   InputManager,
   attachDomInputBridge,
@@ -54,13 +55,21 @@ const MAX_INPUT_DT_SECONDS = 0.1;
 function startInputUpdateLoop(
   inputManager: InputManager,
   isExternalUpdateActive: () => boolean,
+  onMuteToggle?: () => void,
 ): void {
   if (typeof requestAnimationFrame !== 'function') {
     return;
   }
 
   let lastTimestampMs: number | null = null;
+  let prevMuteDown = false;
   const tick = (timestampMs: number): void => {
+    const muteDown = inputManager.isActionActive('mute');
+    if (muteDown && !prevMuteDown) {
+      onMuteToggle?.();
+    }
+    prevMuteDown = muteDown;
+
     if (lastTimestampMs !== null && !isExternalUpdateActive()) {
       const dtSeconds = Math.min(MAX_INPUT_DT_SECONDS, Math.max(0, (timestampMs - lastTimestampMs) / 1000));
       inputManager.update(dtSeconds);
@@ -91,6 +100,9 @@ export function initApp(): void {
   root.append(canvas);
 
   const inputManager = new InputManager({ initialContext: 'menu' });
+  const audioMixer = new AudioMixer();
+  audioMixer.attachUserGestureUnlock(window);
+  audioMixer.attachVisibilityHandler(document);
   const debugMode = isDebugMode(window.location.search);
   installInputDebugHook(window, window.location.search, inputManager);
 
@@ -489,6 +501,8 @@ export function initApp(): void {
             debugMode,
             inputManager,
             assetRepository: repo,
+            audioMixer,
+            externalMuteControl: true,
             initialMode: 'hd',
             onStateChange(snapshot): void {
               driveHandleRef?.updateState(snapshot);
@@ -509,6 +523,7 @@ export function initApp(): void {
               client.loadCarCatalog(params, signal !== undefined ? { signal } : undefined),
             assetRepository: repo,
             session: dSession,
+            audioMixer,
             debugMode,
             onSwitchToCarViewer(): void {
               setActiveMode('viewer');
@@ -724,7 +739,14 @@ export function initApp(): void {
     inputManager,
     canvas,
   });
-  startInputUpdateLoop(inputManager, () => driveSession?.getSnapshot().running === true);
+  startInputUpdateLoop(
+    inputManager,
+    () => driveSession?.getSnapshot().running === true,
+    () => {
+      audioMixer.unlockFromUserGesture();
+      audioMixer.toggleMuted();
+    },
+  );
 
   if (typeof Worker === 'undefined') {
     return;

@@ -1,4 +1,17 @@
 export {
+  AUDIO_MIXER_DEFAULT_MASTER_VOLUME,
+  AUDIO_MIXER_DEFAULT_MUSIC_VOLUME,
+  AUDIO_MIXER_DEFAULT_SFX_VOLUME,
+  AUDIO_MIXER_SMOOTH_TAU_SECONDS,
+  AudioMixer,
+  type AudioMixerContextState,
+  type AudioMixerOptions,
+  type AudioMixerSnapshot,
+  type GestureEventTargetLike,
+  type MixerAudioContextLike,
+  type VisibilityDocumentLike,
+} from './audioMixer';
+export {
   DEFAULT_VEHICLE_SFX_TONE_MAP,
   VEHICLE_SFX_BLOWOFF_COOLDOWN_SECONDS,
   VEHICLE_SFX_DEFAULT_OUTPUT_GAIN,

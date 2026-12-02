@@ -1,5 +1,12 @@
 import type { AssetRepository, AssetRepositoryCacheStats } from '../assets';
+import {
+  type AudioMixer,
+  EngineAudio,
+  VehicleSfx,
+  type VehicleSfxToneAuditionResult,
+} from '../audio';
 import type { GamepadProvider, InputManager } from '../core/input';
+import type { SerializedInstBank } from '../formats/audio';
 import type { CarModel } from '../formats/car';
 import type { CarCatalogEntry } from '../formats/gtdb';
 import type { IndexedImage } from '../formats/ps1';
@@ -8,6 +15,7 @@ import {
   type TrackModel,
   type TrackSegmentInfo,
 } from '../formats/track';
+import type { VolReaderEngineAudioResult } from '../workers/volReaderProtocol';
 import {
   type CarPhysicsSpec,
   CollisionIndex,
@@ -77,6 +85,7 @@ export interface DriveDebugStats {
   readonly fps: number;
   readonly renderStats: DriveRenderStats;
   readonly gpuResources: GpuResourceCounts;
+  readonly audioActiveNodes: number;
   readonly glError: GlErrorStatus;
   readonly glErrorCount: number;
   readonly carCacheStats: AssetRepositoryCacheStats;
@@ -122,6 +131,12 @@ export interface DriveSessionOptions {
   readonly debugMode?: boolean;
   readonly inputManager: InputManager;
   readonly assetRepository: AssetRepository;
+  readonly audioMixer?: AudioMixer;
+  /**
+   * When `true`, `main.ts` owns global `KeyM` mute toggling across all contexts so `DriveSession`
+   * does not double-toggle mute on the same keypress.
+   */
+  readonly externalMuteControl?: boolean;
   readonly gamepadProvider?: GamepadProvider;
   readonly initialMode?: RenderMode;
   readonly rendererFactory?: (
@@ -316,6 +331,8 @@ export class DriveSession {
   private readonly debugMode: boolean;
   private readonly inputManager: InputManager;
   private readonly assetRepository: AssetRepository;
+  private readonly audioMixer: AudioMixer | undefined;
+  private readonly externalMuteControl: boolean;
   private readonly controlsAdapter: DriveControlAdapter;
   private readonly rendererFactory: (
     gl: WebGL2DriveRendererContext,
@@ -341,6 +358,16 @@ export class DriveSession {
   private collisionIndex: CollisionIndex | null = null;
   private simulation: VehicleSimulation | null = null;
   private spawnPose: DriveSpawnPose = { position: { x: 0, y: 0.5, z: 0 }, yawRad: 0 };
+  private engineAudio: EngineAudio | null = null;
+  private vehicleSfx: VehicleSfx | null = null;
+  private pendingEngineAudioBundle: VolReaderEngineAudioResult | null = null;
+  private pendingRaceSfxBank: SerializedInstBank | null = null;
+  private activeCarIsTurbo = false;
+  private prevWallCollisionCount = 0;
+  private prevLinearVelocity: PhysicsVec3 = { x: 0, y: 0, z: 0 };
+  private prevAudioGear = 1;
+  private unsubscribeAudioUnlock: (() => void) | null = null;
+  private unsubscribeAudioMixer: (() => void) | null = null;
 
   private colorSlotIndex = 0;
   private renderMode: RenderMode;
@@ -433,6 +460,9 @@ export class DriveSession {
     this.debugMode = options.debugMode === true;
     this.inputManager = options.inputManager;
     this.assetRepository = options.assetRepository;
+    this.audioMixer = options.audioMixer;
+    this.externalMuteControl = options.externalMuteControl === true;
+    this.muted = options.audioMixer?.isMuted() ?? false;
     this.controlsAdapter = new DriveControlAdapter({
       inputManager: options.inputManager,
       ...(options.gamepadProvider !== undefined ? { gamepadProvider: options.gamepadProvider } : {}),
@@ -461,6 +491,20 @@ export class DriveSession {
         onContextRestored: () => this.handleContextRestored(),
       });
     }
+
+    if (this.audioMixer !== undefined) {
+      this.unsubscribeAudioUnlock = this.audioMixer.onUnlocked(() => {
+        this.ensureAudioAttached();
+      });
+      this.unsubscribeAudioMixer = this.audioMixer.subscribe((mixSnap) => {
+        if (this.disposed || this.muted === mixSnap.muted) {
+          return;
+        }
+        this.muted = mixSnap.muted;
+        this.emitStateChange();
+        this.emitTelemetry();
+      });
+    }
   }
 
   public start(): void {
@@ -486,6 +530,7 @@ export class DriveSession {
 
   public pause(): void {
     this.pausedByContextLoss = false;
+    this.silenceAudio();
     if (this.debugFreeCamActive) {
       this.debugFreeCamActive = false;
       this.activePointers.clear();
@@ -515,6 +560,7 @@ export class DriveSession {
     this.inputManager.releaseAll();
     this.lastTickMs = null;
     if (paused) {
+      this.silenceAudio();
       this.renderCurrentFrame();
     }
     this.emitStateChange();
@@ -526,7 +572,17 @@ export class DriveSession {
   }
 
   public setMuted(muted: boolean): void {
-    if (this.disposed || this.muted === muted) {
+    if (this.disposed) {
+      return;
+    }
+    if (this.audioMixer !== undefined) {
+      this.audioMixer.setMuted(muted);
+      // Subscriber synchronizes this.muted and emits state/telemetry; return if already synced.
+      if (this.muted === muted) {
+        return;
+      }
+    }
+    if (this.muted === muted) {
       return;
     }
     this.muted = muted;
@@ -578,6 +634,7 @@ export class DriveSession {
     this.controlsAdapter.resetLatches();
 
     if (enabled) {
+      this.silenceAudio();
       const eye = this.camera.getPosition();
       const target = this.camera.getTarget();
       const dx = target[0] - eye[0];
@@ -610,6 +667,9 @@ export class DriveSession {
     }
     this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
     this.elapsedSeconds = 0;
+    this.prevWallCollisionCount = 0;
+    this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+    this.prevAudioGear = this.simulation.getSnapshot().gear;
     this.inputManager.releaseAll();
     this.camera.snapToPose(this.simulation.getPose());
     this.renderCurrentFrame();
@@ -712,6 +772,8 @@ export class DriveSession {
     this.bodyCode = normalizedBody;
     this.trackStem = normalizedStem;
     this.colorSlotIndex = requestedSlot;
+    this.disposeEngineAudio();
+    this.pendingEngineAudioBundle = null;
     this.loading = true;
     this.loadProgress = 0.05;
     this.loadStageLabel = `Loading ${normalizedBody} & ${normalizedStem}…`;
@@ -719,6 +781,9 @@ export class DriveSession {
     this.emitStateChange();
 
     try {
+      const soundId = params.carEntry.engine?.unk_0x0a ?? null;
+      const isStockTurbo = params.carEntry.carData.turboPart > 0;
+
       const carPromise = this.assetRepository.getCarModel(normalizedBody, 'day', {
         signal: controller.signal,
       });
@@ -734,8 +799,25 @@ export class DriveSession {
           this.emitStateChange();
         },
       });
+      const engineAudioPromise =
+        soundId !== null && this.audioMixer !== undefined
+          ? this.assetRepository
+              .getEngineAudio(soundId, isStockTurbo, { signal: controller.signal })
+              .catch(() => null)
+          : Promise.resolve(null);
+      const raceSfxPromise =
+        this.audioMixer !== undefined && this.pendingRaceSfxBank === null && this.vehicleSfx === null
+          ? this.assetRepository
+              .getRaceSfxBank({ signal: controller.signal })
+              .catch(() => null)
+          : Promise.resolve(this.pendingRaceSfxBank);
 
-      const [carModel, trackModel] = await Promise.all([carPromise, trackPromise]);
+      const [carModel, trackModel, engineAudioBundle, raceSfxBank] = await Promise.all([
+        carPromise,
+        trackPromise,
+        engineAudioPromise,
+        raceSfxPromise,
+      ]);
       if (this.disposed || generation !== this.loadGeneration) {
         return false;
       }
@@ -779,6 +861,16 @@ export class DriveSession {
       this.collisionIndex = colIndex;
       this.spawnPose = spawn;
       this.simulation = sim;
+      this.activeCarIsTurbo = isStockTurbo;
+      this.pendingEngineAudioBundle = engineAudioBundle;
+      if (raceSfxBank !== null) {
+        this.pendingRaceSfxBank = raceSfxBank;
+      }
+      const initialSimSnap = sim.getSnapshot();
+      this.prevWallCollisionCount = initialSimSnap.wallCollisionCount;
+      this.prevLinearVelocity = { ...initialSimSnap.linearVelocity };
+      this.prevAudioGear = initialSimSnap.gear;
+      this.ensureAudioAttached();
       this.colorSlotIndex = clampedSlot;
       this.elapsedSeconds = 0;
       this.paused = false;
@@ -855,7 +947,7 @@ export class DriveSession {
     const frameInput = this.controlsAdapter.step(safeDt, currentSpeedMps);
     this.gamepadConnected = frameInput.gamepadConnected;
 
-    if (frameInput.edges.mute) {
+    if (!this.externalMuteControl && frameInput.edges.mute) {
       this.setMuted(!this.muted);
     }
     if (frameInput.edges.pause) {
@@ -875,10 +967,15 @@ export class DriveSession {
         const updateOut = this.simulation.update(safeDt, frameInput.controls);
         this.elapsedSeconds += safeDt;
         renderPose = updateOut.interpolatedPose;
-        this.camera.update(renderPose, safeDt, this.simulation.getSnapshot().linearVelocity);
+        const simSnap = this.simulation.getSnapshot();
+        this.camera.update(renderPose, safeDt, simSnap.linearVelocity);
+        this.updateAudioFromSimulation(simSnap, frameInput.controls.throttle);
       } else {
+        this.silenceAudio();
         renderPose = this.simulation.getPose();
       }
+    } else {
+      this.silenceAudio();
     }
 
     this.renderCurrentFrame(renderPose ?? undefined);
@@ -1085,11 +1182,41 @@ export class DriveSession {
       fps: this.currentFps,
       renderStats: this.lastRenderStats,
       gpuResources: this.getGpuResourceCounts(),
+      audioActiveNodes: this.getAudioActiveNodeCount(),
       glError: this.lastGlError,
       glErrorCount: this.glErrorCount,
       carCacheStats: this.assetRepository.getCacheStats(),
       trackCacheStats: this.assetRepository.getTrackCacheStats(),
     };
+  }
+
+  /**
+   * Returns total live Web Audio nodes currently owned by this `DriveSession`
+   * (`EngineAudio` + `VehicleSfx`; drops to `0` after `dispose()`).
+   */
+  public getAudioActiveNodeCount(): number {
+    if (this.disposed) {
+      return 0;
+    }
+    return (
+      (this.engineAudio?.getActiveNodeCount() ?? 0) +
+      (this.vehicleSfx?.getActiveNodeCount() ?? 0)
+    );
+  }
+
+  /**
+   * `?debug=1` ear-verification helper forwarding directly to `VehicleSfx.auditionTone()`.
+   */
+  public auditionSfxTone(toneIndex: number): VehicleSfxToneAuditionResult {
+    if (this.disposed) {
+      return { played: false, toneIndex, sampleRateHz: 0, isLoop: false };
+    }
+    this.audioMixer?.unlockFromUserGesture();
+    this.ensureAudioAttached();
+    if (this.vehicleSfx === null) {
+      return { played: false, toneIndex, sampleRateHz: 0, isLoop: false };
+    }
+    return this.vehicleSfx.auditionTone(toneIndex);
   }
 
   public sampleCenterPixels(boxSize = 48): CarViewerPixelSample {
@@ -1188,6 +1315,14 @@ export class DriveSession {
       this.activeLoadAbort.abort('DriveSession disposed');
       this.activeLoadAbort = null;
     }
+    this.unsubscribeAudioUnlock?.();
+    this.unsubscribeAudioUnlock = null;
+    this.unsubscribeAudioMixer?.();
+    this.unsubscribeAudioMixer = null;
+    this.disposeEngineAudio();
+    this.disposeVehicleSfx();
+    this.pendingEngineAudioBundle = null;
+    this.pendingRaceSfxBank = null;
     this.renderer?.dispose();
     this.renderer = null;
     this.activeCarModel = null;
@@ -1305,5 +1440,99 @@ export class DriveSession {
 
   private emitDebugStats(): void {
     this.onStatsUpdate?.(this.getDebugStats());
+  }
+
+  private ensureAudioAttached(): void {
+    if (this.disposed || this.audioMixer === undefined) {
+      return;
+    }
+    const ctx = this.audioMixer.getContext();
+    const sfxBus = this.audioMixer.getSfxBus();
+    if (ctx === null || sfxBus === null) {
+      return;
+    }
+
+    if (this.engineAudio === null && this.pendingEngineAudioBundle !== null) {
+      this.engineAudio = new EngineAudio(
+        ctx,
+        sfxBus,
+        this.pendingEngineAudioBundle.base,
+        this.pendingEngineAudioBundle.exhaust,
+      );
+      if (this.paused || !this.running || this.debugFreeCamActive) {
+        this.engineAudio.silence();
+      }
+    }
+
+    if (this.vehicleSfx === null && this.pendingRaceSfxBank !== null) {
+      this.vehicleSfx = new VehicleSfx(ctx, sfxBus, this.pendingRaceSfxBank);
+      if (this.paused || !this.running || this.debugFreeCamActive) {
+        this.vehicleSfx.silence();
+      }
+    }
+  }
+
+  private updateAudioFromSimulation(
+    simSnap: ReturnType<VehicleSimulation['getSnapshot']>,
+    throttle: number,
+  ): void {
+    if (this.audioMixer === undefined) {
+      return;
+    }
+    this.ensureAudioAttached();
+
+    if (this.engineAudio !== null) {
+      this.engineAudio.update({
+        rpm: simSnap.engineRpm,
+        throttle,
+        paused: false,
+      });
+    }
+
+    if (this.vehicleSfx !== null) {
+      this.vehicleSfx.update({
+        speedMps: simSnap.speedMps,
+        wheels: simSnap.wheels,
+        paused: false,
+      });
+
+      if (simSnap.wallCollisionCount > this.prevWallCollisionCount) {
+        const dvx = simSnap.linearVelocity.x - this.prevLinearVelocity.x;
+        const dvy = simSnap.linearVelocity.y - this.prevLinearVelocity.y;
+        const dvz = simSnap.linearVelocity.z - this.prevLinearVelocity.z;
+        const deltaV = Math.hypot(dvx, dvy, dvz);
+        this.vehicleSfx.triggerWallImpact(deltaV);
+      }
+
+      if (simSnap.gear !== this.prevAudioGear) {
+        const redlineRpm = this.activePhysicsSpec?.engine.redlineRpm ?? 7000;
+        this.vehicleSfx.triggerGearShift({
+          isTurbo: this.activeCarIsTurbo,
+          prevGear: this.prevAudioGear,
+          nextGear: simSnap.gear,
+          rpm: simSnap.engineRpm,
+          redlineRpm,
+        });
+      }
+    }
+
+    this.prevWallCollisionCount = simSnap.wallCollisionCount;
+    this.prevLinearVelocity = { ...simSnap.linearVelocity };
+    this.prevAudioGear = simSnap.gear;
+  }
+
+  private silenceAudio(): void {
+    this.engineAudio?.silence();
+    this.vehicleSfx?.silence();
+  }
+
+  private disposeEngineAudio(): void {
+    this.engineAudio?.dispose();
+    this.engineAudio = null;
+  }
+
+  private disposeVehicleSfx(): void {
+    this.vehicleSfx?.dispose();
+    this.vehicleSfx = null;
   }
 }

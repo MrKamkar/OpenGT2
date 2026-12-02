@@ -1,3 +1,4 @@
+import { formatEngineSoundId, type SerializedInstBank } from '../formats/audio';
 import { type CarModel, type CarTextureVariant } from '../formats/car';
 import { CarAssetIndex } from '../formats/gtdb';
 import type { IndexedImage } from '../formats/ps1';
@@ -7,11 +8,16 @@ import type { VolEntry, VolInfo } from '../formats/vol';
 import { BufferByteSource, type ByteSource } from '../io';
 import type {
   VolReaderCarResourcesResult,
+  VolReaderEngineAudioResult,
   VolReaderLoadCarResourcesParams,
+  VolReaderLoadEngineAudioParams,
+  VolReaderLoadRaceSfxParams,
   VolReaderLoadTrackResourcesParams,
+  VolReaderRaceSfxResult,
   VolReaderTrackLoadProgress,
   VolReaderTrackResourcesResult,
 } from '../workers/volReaderProtocol';
+import { AudioAssetIndex } from './audioAssetIndex';
 import { TrackAssetIndex } from './trackAssetIndex';
 import { WheelAssetIndex } from './wheelAssetIndex';
 
@@ -23,6 +29,9 @@ export const DEFAULT_TRACK_CACHE_MAX_ENTRIES = 4;
 
 /** Default maximum decoded `carwheel/*.tim` entries kept in the main-thread LRU cache (`M9.14`). */
 export const DEFAULT_WHEEL_CACHE_MAX_ENTRIES = 16;
+
+/** Default maximum decoded `ENGN` engine sound bundles kept in the main-thread LRU cache (`M11.7`). */
+export const DEFAULT_ENGINE_AUDIO_CACHE_MAX_ENTRIES = 8;
 
 export interface AssetRepositoryWorkerBackend {
   list(dir?: string, options?: { readonly signal?: AbortSignal }): Promise<readonly VolEntry[]>;
@@ -39,6 +48,14 @@ export interface AssetRepositoryWorkerBackend {
       readonly onProgress?: (progress: unknown) => void;
     },
   ): Promise<VolReaderTrackResourcesResult>;
+  loadEngineAudio?(
+    params: VolReaderLoadEngineAudioParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<VolReaderEngineAudioResult>;
+  loadRaceSfxBank?(
+    params: VolReaderLoadRaceSfxParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<VolReaderRaceSfxResult>;
 }
 
 export interface AssetRepositoryOptions {
@@ -48,6 +65,7 @@ export interface AssetRepositoryOptions {
   readonly maxCarEntries?: number;
   readonly maxTrackEntries?: number;
   readonly maxWheelEntries?: number;
+  readonly maxEngineAudioEntries?: number;
 }
 
 export interface AssetRepositoryCacheStats {
@@ -71,6 +89,22 @@ export interface GetTrackModelOptions {
 
 export interface GetWheelTextureOptions {
   readonly signal?: AbortSignal;
+}
+
+export interface GetAudioAssetOptions {
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Deterministic LRU cache key combining archive fingerprint, 5-digit engine sound ID,
+ * and stock aspiration (`t` = turbo, `n` = naturally aspirated) (`M11.7`).
+ */
+export function buildEngineAudioCacheKey(
+  fingerprint: string,
+  soundId: number,
+  isStockTurbo: boolean,
+): string {
+  return `${fingerprint}:engine:${formatEngineSoundId(soundId)}:${isStockTurbo ? 't' : 'n'}`;
 }
 
 /**
@@ -159,17 +193,23 @@ export class AssetRepository {
   public readonly carAssetIndex: CarAssetIndex;
   public readonly trackAssetIndex: TrackAssetIndex;
   public readonly wheelAssetIndex: WheelAssetIndex;
+  public readonly audioAssetIndex: AudioAssetIndex;
 
   private readonly backend: AssetRepositoryWorkerBackend;
   private readonly maxCarEntries: number;
   private readonly maxTrackEntries: number;
   private readonly maxWheelEntries: number;
+  private readonly maxEngineAudioEntries: number;
   private readonly carCache = new Map<string, CarModel>();
   private readonly inflightCars = new Map<string, Promise<CarModel>>();
   private readonly trackCache = new Map<string, TrackModel>();
   private readonly inflightTracks = new Map<string, InflightTrackRequest>();
   private readonly wheelCache = new Map<string, IndexedImage>();
   private readonly inflightWheels = new Map<string, Promise<IndexedImage>>();
+  private readonly engineAudioCache = new Map<string, VolReaderEngineAudioResult>();
+  private readonly inflightEngineAudio = new Map<string, Promise<VolReaderEngineAudioResult | null>>();
+  private cachedRaceSfxBank: SerializedInstBank | null | undefined = undefined;
+  private inflightRaceSfx: Promise<SerializedInstBank | null> | null = null;
 
   private hits = 0;
   private misses = 0;
@@ -201,15 +241,24 @@ export class AssetRepository {
         `maxWheelEntries must be a positive integer, got ${String(maxWheelEntries)}.`,
       );
     }
+    const maxEngineAudioEntries =
+      options.maxEngineAudioEntries ?? DEFAULT_ENGINE_AUDIO_CACHE_MAX_ENTRIES;
+    if (!Number.isInteger(maxEngineAudioEntries) || maxEngineAudioEntries < 1) {
+      throw new RangeError(
+        `maxEngineAudioEntries must be a positive integer, got ${String(maxEngineAudioEntries)}.`,
+      );
+    }
 
     this.volInfo = options.volInfo;
     this.carAssetIndex = new CarAssetIndex(options.entries);
     this.trackAssetIndex = new TrackAssetIndex(options.entries);
     this.wheelAssetIndex = new WheelAssetIndex(options.entries);
+    this.audioAssetIndex = new AudioAssetIndex(options.entries);
     this.backend = options.backend;
     this.maxCarEntries = maxCarEntries;
     this.maxTrackEntries = maxTrackEntries;
     this.maxWheelEntries = maxWheelEntries;
+    this.maxEngineAudioEntries = maxEngineAudioEntries;
   }
 
   public isDisposed(): boolean {
@@ -480,6 +529,115 @@ export class AssetRepository {
     return awaitWithAbort(loadPromise, options.signal);
   }
 
+  /**
+   * Loads and decodes a car's `ENGN` base + stock exhaust banks off the main thread in the
+   * `VolReader` worker (transferring decoded PCM via `Transferable`) with bounded LRU caching (`M11.7`).
+   * Returns `null` gracefully if the archive lacks the sound ID or the backend does not expose audio RPC.
+   */
+  public async getEngineAudio(
+    soundId: number,
+    isStockTurbo: boolean,
+    options: GetAudioAssetOptions = {},
+  ): Promise<VolReaderEngineAudioResult | null> {
+    this.assertNotDisposed();
+    if (options.signal?.aborted === true) {
+      throw createAbortError(options.signal.reason);
+    }
+    if (typeof this.backend.loadEngineAudio !== 'function') {
+      return null;
+    }
+
+    const key = buildEngineAudioCacheKey(this.volInfo.fingerprint, soundId, isStockTurbo);
+    const cached = this.engineAudioCache.get(key);
+    if (cached !== undefined) {
+      this.engineAudioCache.delete(key);
+      this.engineAudioCache.set(key, cached);
+      return cached;
+    }
+
+    const existingInflight = this.inflightEngineAudio.get(key);
+    if (existingInflight !== undefined) {
+      return awaitWithAbort(existingInflight, options.signal);
+    }
+
+    const resolved = this.audioAssetIndex.resolveEngineLoadPaths(soundId, isStockTurbo);
+    if (resolved.basePath === null) {
+      return null;
+    }
+
+    const params: VolReaderLoadEngineAudioParams = {
+      basePath: resolved.basePath,
+      ...(resolved.primaryExhaustPath !== null
+        ? { primaryExhaustPath: resolved.primaryExhaustPath }
+        : {}),
+      ...(resolved.fallbackExhaustPath !== null
+        ? { fallbackExhaustPath: resolved.fallbackExhaustPath }
+        : {}),
+    };
+
+    const loadPromise = this.backend
+      .loadEngineAudio(params)
+      .then((result) => {
+        if (!this.disposed) {
+          this.insertEngineAudioLru(key, result);
+        }
+        return result;
+      })
+      .finally(() => {
+        if (this.inflightEngineAudio.get(key) === loadPromise) {
+          this.inflightEngineAudio.delete(key);
+        }
+      });
+
+    this.inflightEngineAudio.set(key, loadPromise);
+    return awaitWithAbort(loadPromise, options.signal);
+  }
+
+  /**
+   * Structurally discovers and decodes the archive's 2-program race SFX `INST` bank in the
+   * `VolReader` worker (`Transferable` PCM) and caches it for the lifetime of the archive (`M11.7`).
+   */
+  public async getRaceSfxBank(
+    options: GetAudioAssetOptions = {},
+  ): Promise<SerializedInstBank | null> {
+    this.assertNotDisposed();
+    if (options.signal?.aborted === true) {
+      throw createAbortError(options.signal.reason);
+    }
+    if (typeof this.backend.loadRaceSfxBank !== 'function') {
+      return null;
+    }
+    if (this.cachedRaceSfxBank !== undefined) {
+      return this.cachedRaceSfxBank;
+    }
+    if (this.inflightRaceSfx !== null) {
+      return awaitWithAbort(this.inflightRaceSfx, options.signal);
+    }
+
+    const candidates = this.audioAssetIndex.listInstBankEntries().map((e) => e.path);
+    if (candidates.length === 0) {
+      this.cachedRaceSfxBank = null;
+      return null;
+    }
+
+    const loadPromise = this.backend
+      .loadRaceSfxBank({ candidateInstPaths: candidates })
+      .then((res) => {
+        if (!this.disposed) {
+          this.cachedRaceSfxBank = res.instBank;
+        }
+        return res.instBank;
+      })
+      .finally(() => {
+        if (this.inflightRaceSfx === loadPromise) {
+          this.inflightRaceSfx = null;
+        }
+      });
+
+    this.inflightRaceSfx = loadPromise;
+    return awaitWithAbort(loadPromise, options.signal);
+  }
+
   public getCacheStats(): AssetRepositoryCacheStats {
     return {
       size: this.carCache.size,
@@ -506,6 +664,8 @@ export class AssetRepository {
     this.carCache.clear();
     this.trackCache.clear();
     this.wheelCache.clear();
+    this.engineAudioCache.clear();
+    this.cachedRaceSfxBank = undefined;
   }
 
   public dispose(): void {
@@ -519,6 +679,10 @@ export class AssetRepository {
     this.inflightTracks.clear();
     this.wheelCache.clear();
     this.inflightWheels.clear();
+    this.engineAudioCache.clear();
+    this.inflightEngineAudio.clear();
+    this.cachedRaceSfxBank = undefined;
+    this.inflightRaceSfx = null;
   }
 
   private insertCarLru(key: string, model: CarModel): void {
@@ -563,6 +727,20 @@ export class AssetRepository {
       this.wheelCache.delete(oldestKey);
     }
     this.wheelCache.set(key, image);
+  }
+
+  private insertEngineAudioLru(key: string, bundle: VolReaderEngineAudioResult): void {
+    if (this.engineAudioCache.has(key)) {
+      this.engineAudioCache.delete(key);
+    }
+    while (this.engineAudioCache.size >= this.maxEngineAudioEntries) {
+      const oldestKey = this.engineAudioCache.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.engineAudioCache.delete(oldestKey);
+    }
+    this.engineAudioCache.set(key, bundle);
   }
 
   private assertNotDisposed(): void {

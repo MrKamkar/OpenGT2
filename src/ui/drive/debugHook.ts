@@ -1,4 +1,5 @@
 import { isDebugMode } from '../../core/input';
+import type { VehicleSfxToneAuditionResult } from '../../audio';
 import type {
   CarViewerPixelSample,
   DriveDebugStats,
@@ -12,6 +13,7 @@ export interface DriveDebugApi {
   getTelemetry(): DriveTelemetrySnapshot;
   getDebugStats(): DriveDebugStats;
   sampleCenterPixels(boxSize?: number): CarViewerPixelSample;
+  auditionSfxTone(toneIndex: number): VehicleSfxToneAuditionResult;
 }
 
 export interface DriveDebugWindowHost {
@@ -48,6 +50,9 @@ export function installDriveDebugHook(
     },
     sampleCenterPixels(boxSize?: number): CarViewerPixelSample {
       return session.sampleCenterPixels(boxSize);
+    },
+    auditionSfxTone(toneIndex: number): VehicleSfxToneAuditionResult {
+      return session.auditionSfxTone(toneIndex);
     },
   };
 

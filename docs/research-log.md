@@ -842,3 +842,15 @@ Poniższa procedura porządkuje pracę badawczą nad nieznanymi plikami z `GT2.V
 - **Code impact:** Shipped pure `src/formats/audio/{engn,inst}.ts` and Web Audio `src/audio/{engineAudio,vehicleSfx}.ts` (with `?debug=1` `auditionTone` support).
 - **Open questions:** Wire `AudioMixer`, `AudioAssetIndex`, worker-side ADPCM decoding, and `DriveSession` + minimal mixer UI in `M11.7`.
 
+## 2026-12-02 — M11.7 — `AudioMixer`, Worker ADPCM Pipeline & Drive Mode Integration (Milestone 11 Complete)
+- **Question:** How to integrate `EngineAudio` and `VehicleSfx` into Drive Mode with a `master`/`sfx`/`music` mixer, lazy user-gesture `AudioContext` unlock, global `KeyM` mute across all `InputManager` contexts, clean pause/background-tab silencing, off-main-thread ADPCM decoding, and zero leaked Web Audio nodes?
+- **Method:** Implemented `src/audio/audioMixer.ts`, `src/assets/audioAssetIndex.ts`, `loadEngineAudio` / `loadRaceSfxBank` worker RPC methods in `src/workers/volReaderProtocol.ts` (`Transferable` `Float32Array` PCM buffers), bounded LRU audio caching in `src/assets/assetRepository.ts`, lifecycle & telemetry integration in `src/renderer/driveSession.ts` + `src/ui/drive/debugHook.ts`, minimal Drive Setup mixer UI in `src/ui/drive/driveView.ts`, and global `KeyM` + `visibilitychange` wiring in `src/main.ts`. Covered by `tests/unit/audioMixer.test.ts` and `tests/unit/audioAssetIndex.test.ts`.
+- **Findings:**
+  - `AudioMixer` keeps `AudioContext` uninitialized until the first user interaction (`pointerdown`/`keydown`/UI control), routes `sfx` (`EngineAudio` + `VehicleSfx`) and `music` (ready for Backlog `SEQG`) into `masterGain`, and smoothly silences + suspends on `visibilitychange` (tab hidden) and Drive pause (`Esc`/`P` or mode switch).
+  - Global `KeyM` (`inputManager.isActionActive('mute')` rising edge) works seamlessly across all `4` contexts (`menu`, `viewer`, `freecam`, `race`) while `externalMuteControl: true` prevents double-toggling in `DriveSession`.
+  - Worker-side `loadEngineAudio` automatically falls back past `4,080 B` stub banks and the single malformed zeroed `_n0` file (`_n0/_t0` → `_n1` → `base`-only), and `loadRaceSfxBank` structurally discovers the 2-program race SFX `INST` bank with zero hardcoded filenames.
+  - Lifecycle stress test confirms `0` leaked audio nodes across `50` simulated car switches and final `dispose()`.
+- **Confidence:** N/A (application audio mixer, worker RPC, and UI integration built on **E3** `ENGN`/`INST` containers and configurable **E1** `VehicleSfxToneMap`).
+- **Code impact:** Milestone 11 (`M11.1`–`M11.7`) is complete and Drive Mode now delivers authentic RPM-driven dual-layer engine audio plus `GT2.VOL` vehicle SFX.
+- **Open questions:** Ready for user live listening & `?debug=1` `window.__drive.auditionSfxTone(index)` verification of `INST #1` tone assignments; Milestone 10 (Race Loop & AI) is next when requested.
+
