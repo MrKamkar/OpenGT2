@@ -63,3 +63,16 @@ export {
   type IdbCacheStats,
   type IndexedDbCacheBackendOptions,
 } from './IdbCache';
+export {
+  DEFAULT_GHOST_DB_NAME,
+  DEFAULT_GHOST_STORE_NAME,
+  GhostStore,
+  createIndexedDbGhostBackend,
+  createMemoryGhostBackend,
+  type GhostSaveIfFasterResult,
+  type GhostStoreBackend,
+  type GhostStoreOptions,
+  type GhostSummary,
+  type IndexedDbGhostBackendOptions,
+  type StoredGhostRecord,
+} from './ghostStore';

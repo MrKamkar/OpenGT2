@@ -228,6 +228,8 @@ export {
 } from './chaseCamera';
 export {
   type DriveCameraLike,
+  type DriveGhostCarAsset,
+  type DriveGhostCarRenderInstance,
   type DriveOpponentCarAsset,
   type DriveOpponentCarRenderInstance,
   DriveRenderer,
@@ -245,11 +247,16 @@ export {
 } from './carGpuSlot';
 export {
   type DriveDebugStats,
+  type DriveLapCompletedEvent,
+  type DriveRaceStandingRow,
+  type DriveRaceTelemetry,
   DriveSession,
+  type DriveSessionMode,
   type DriveSessionOptions,
   type DriveSessionSnapshot,
   type DriveSpawnPose,
   type DriveTelemetrySnapshot,
+  type DriveTrackCourseSummary,
   findTrackSpawnPose,
 } from './driveSession';
 export {

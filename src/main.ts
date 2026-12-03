@@ -25,6 +25,7 @@ import {
   BlobByteSource,
   DEFAULT_IDB_CACHE_VERSION,
   FileHandleStore,
+  GhostStore,
   IdbCache,
   fingerprint,
   pickVolFileWithHandle,
@@ -501,6 +502,7 @@ export function initApp(): void {
             debugMode,
             inputManager,
             assetRepository: repo,
+            ghostStore,
             audioMixer,
             externalMuteControl: true,
             initialMode: 'hd',
@@ -618,6 +620,7 @@ export function initApp(): void {
   const idbCache = new IdbCache({
     version: DEFAULT_IDB_CACHE_VERSION,
   });
+  const ghostStore = new GhostStore();
 
   const resetLoadedArchive = (): void => {
     selectionGeneration += 1;
@@ -643,7 +646,7 @@ export function initApp(): void {
       setActiveMode('drive');
     },
     async onClearData(): Promise<void> {
-      await Promise.all([idbCache.clear(), fileHandleStore.clearHandle()]);
+      await Promise.all([idbCache.clear(), fileHandleStore.clearHandle(), ghostStore.clear()]);
       screen.setRememberedFile(null);
     },
     async onPickFileWithHandle(): Promise<boolean> {

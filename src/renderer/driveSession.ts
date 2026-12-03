@@ -18,8 +18,12 @@ import {
 import {
   AiController,
   type AiTrackProfile,
+  DEFAULT_GHOST_SEED,
   DEFAULT_RACE_COUNTDOWN_SECONDS,
   DEFAULT_RACE_TARGET_LAPS,
+  GhostPlayer,
+  GhostRecorder,
+  type GhostRecording,
   LapTracker,
   type RaceCountdownCue,
   type RaceOpponentCandidate,
@@ -32,6 +36,7 @@ import {
   resolveTrackCourse,
   selectRaceOpponents,
 } from '../game';
+import type { GhostStore } from '../io';
 import type { VolReaderEngineAudioResult } from '../workers/volReaderProtocol';
 import {
   CAR_COLLISION_AUDIO_THRESHOLD_MPS,
@@ -63,6 +68,8 @@ import type {
 import { ChaseCamera, type ChaseCameraPresetId } from './chaseCamera';
 import { FreeCamera } from './freecam';
 import {
+  type DriveGhostCarAsset,
+  type DriveGhostCarRenderInstance,
   type DriveOpponentCarAsset,
   type DriveOpponentCarRenderInstance,
   DriveRenderer,
@@ -80,7 +87,39 @@ import {
 } from './types';
 import { type DriveWheelRenderTuple, hasCdpWheelPalette } from './wheelMesh';
 
-export type DriveSessionMode = 'free-drive' | 'race';
+export type DriveSessionMode = 'free-drive' | 'time-trial' | 'race';
+
+export interface DriveRaceStandingRow {
+  readonly racerId: string;
+  readonly position: number;
+  readonly label: string;
+  readonly isPlayer: boolean;
+  readonly completedLaps: number;
+  readonly bestLapTimeSec: number | null;
+  readonly finishTimeSec: number | null;
+  readonly totalRaceTimeSec: number;
+  readonly finished: boolean;
+  readonly lapTimesSec: readonly number[];
+}
+
+export interface DriveTrackCourseSummary {
+  readonly isClosedCircuit: boolean;
+  readonly hasJumpReturnEdge: boolean;
+  readonly totalLengthMeters: number;
+}
+
+export interface DriveLapCompletedEvent {
+  readonly trackStem: string;
+  readonly carId: number;
+  readonly carName: string;
+  readonly sessionMode: DriveSessionMode;
+  readonly lapTimeSec: number;
+  readonly bestLapTimeSec: number | null;
+  readonly completedLaps: number;
+  readonly finished: boolean;
+  readonly finishTimeSec: number | null;
+  readonly ghostSaved: boolean;
+}
 
 export interface DriveRaceTelemetry {
   readonly sessionMode: DriveSessionMode;
@@ -109,6 +148,10 @@ export interface DriveRaceTelemetry {
   readonly lapProgressMeters: number;
   readonly totalProgressMeters: number;
   readonly trackLengthMeters: number;
+  readonly ghostActive: boolean;
+  readonly ghostAvailable: boolean;
+  readonly ghostBestLapTimeSec: number | null;
+  readonly ghostSavedThisSession: boolean;
 }
 
 export interface DriveSpawnPose {
@@ -168,6 +211,10 @@ export interface DriveSessionSnapshot {
   readonly sessionMode: DriveSessionMode;
   readonly racePhase: RacePhase;
   readonly targetLaps: number;
+  readonly ghostEnabled: boolean;
+  readonly ghostAvailable: boolean;
+  readonly ghostBestLapTimeSec: number | null;
+  readonly ghostSavedThisSession: boolean;
   readonly cameraPreset: ChaseCameraPresetId;
   readonly debugFreeCamActive: boolean;
   readonly paused: boolean;
@@ -193,6 +240,8 @@ export interface DriveSessionOptions {
   readonly debugMode?: boolean;
   readonly inputManager: InputManager;
   readonly assetRepository: AssetRepository;
+  readonly ghostStore?: GhostStore;
+  readonly initialGhostEnabled?: boolean;
   readonly audioMixer?: AudioMixer;
   /**
    * When `true`, `main.ts` owns global `KeyM` mute toggling across all contexts so `DriveSession`
@@ -213,6 +262,7 @@ export interface DriveSessionOptions {
   readonly onStateChange?: (snapshot: DriveSessionSnapshot) => void;
   readonly onTelemetryUpdate?: (telemetry: DriveTelemetrySnapshot) => void;
   readonly onStatsUpdate?: (stats: DriveDebugStats) => void;
+  readonly onLapCompleted?: (event: DriveLapCompletedEvent) => void;
 }
 
 const MAX_FRAME_DT_SECONDS = 0.1;
@@ -243,6 +293,16 @@ interface AiRacerRuntime {
   readonly controller: AiController;
   readonly gridPose: DriveSpawnPose;
   readonly collisionBody: CarCollisionBody;
+}
+
+interface GhostPlaybackRuntime {
+  readonly recording: GhostRecording;
+  readonly player: GhostPlayer;
+  readonly carModel: CarModel;
+  readonly colorSlotIndex: number;
+  readonly wheelFallbackTexture: IndexedImage | null;
+  readonly spec: CarPhysicsSpec;
+  readonly simulation: VehicleSimulation;
 }
 
 interface WebGL2ReadPixelsContext {
@@ -422,6 +482,7 @@ export class DriveSession {
   private readonly debugMode: boolean;
   private readonly inputManager: InputManager;
   private readonly assetRepository: AssetRepository;
+  private readonly ghostStore: GhostStore | undefined;
   private readonly audioMixer: AudioMixer | undefined;
   private readonly externalMuteControl: boolean;
   private readonly controlsAdapter: DriveControlAdapter;
@@ -434,6 +495,7 @@ export class DriveSession {
   private readonly onStateChange: ((snapshot: DriveSessionSnapshot) => void) | undefined;
   private readonly onTelemetryUpdate: ((telemetry: DriveTelemetrySnapshot) => void) | undefined;
   private readonly onStatsUpdate: ((stats: DriveDebugStats) => void) | undefined;
+  private readonly onLapCompleted: ((event: DriveLapCompletedEvent) => void) | undefined;
 
   public readonly camera = new ChaseCamera();
   public readonly freeCamera = new FreeCamera({ moveSpeedMps: 20 });
@@ -465,6 +527,14 @@ export class DriveSession {
   private opponentLoadGeneration = 0;
   private activeOpponentAbort: AbortController | null = null;
   private activeOpponentLoadPromise: Promise<void> | null = null;
+  private ghostEnabled = true;
+  private ghostRecorder: GhostRecorder | null = null;
+  private ghostRuntime: GhostPlaybackRuntime | null = null;
+  private lastRecordedGhost: GhostRecording | null = null;
+  private ghostSavedThisSession = false;
+  private ghostLoadGeneration = 0;
+  private activeGhostAbort: AbortController | null = null;
+  private activeGhostLoadPromise: Promise<void> | null = null;
   private carImpactSfxCooldownSec = 0;
   private engineAudio: EngineAudio | null = null;
   private vehicleSfx: VehicleSfx | null = null;
@@ -574,6 +644,8 @@ export class DriveSession {
     this.debugMode = options.debugMode === true;
     this.inputManager = options.inputManager;
     this.assetRepository = options.assetRepository;
+    this.ghostStore = options.ghostStore;
+    this.ghostEnabled = options.initialGhostEnabled ?? true;
     this.audioMixer = options.audioMixer;
     this.externalMuteControl = options.externalMuteControl === true;
     this.muted = options.audioMixer?.isMuted() ?? false;
@@ -596,6 +668,7 @@ export class DriveSession {
     this.onStateChange = options.onStateChange;
     this.onTelemetryUpdate = options.onTelemetryUpdate;
     this.onStatsUpdate = options.onStatsUpdate;
+    this.onLapCompleted = options.onLapCompleted;
     this.contextLost = this.glContext.isContextLost();
 
     if (this.canvas !== undefined) {
@@ -801,6 +874,8 @@ export class DriveSession {
     this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
     this.prevAudioGear = this.simulation.getSnapshot().gear;
     this.carImpactSfxCooldownSec = 0;
+    this.ghostSavedThisSession = false;
+    this.resetGhostRecorderAndPlayer();
     this.resetRaceTrackers(targetPlayerPose.position, this.sessionMode === 'race');
     this.inputManager.releaseAll();
     this.camera.snapToPose(this.simulation.getPose());
@@ -811,6 +886,279 @@ export class DriveSession {
 
   public getSessionMode(): DriveSessionMode {
     return this.sessionMode;
+  }
+
+  public getGhostEnabled(): boolean {
+    return this.ghostEnabled;
+  }
+
+  public setGhostEnabled(enabled: boolean): void {
+    if (this.disposed || this.ghostEnabled === enabled) {
+      return;
+    }
+    this.ghostEnabled = enabled;
+    if (enabled && this.ghostRuntime !== null) {
+      this.syncGhostSlotToRenderer();
+    } else if (!enabled) {
+      this.renderer?.clearGhostCar();
+    }
+    this.renderCurrentFrame();
+    this.emitStateChange();
+    this.emitTelemetry();
+    this.emitDebugStats();
+  }
+
+  public getActiveGhostRecording(): GhostRecording | null {
+    return this.ghostRuntime?.recording ?? null;
+  }
+
+  public getLastRecordedGhost(): GhostRecording | null {
+    return this.lastRecordedGhost;
+  }
+
+  public async waitForGhostReady(): Promise<void> {
+    if (this.activeGhostLoadPromise !== null) {
+      await this.activeGhostLoadPromise;
+    }
+  }
+
+  /**
+   * Loads an explicit `GhostRecording` into the active session for deterministic lockstep 120 Hz
+   * playback (reusing the player's authentic `CarModel`/`CarPhysicsSpec` when matching or loading
+   * the ghost's `bodyCode` from `AssetRepository` — zero placeholder assets per §1.1).
+   */
+  public async loadGhostRecording(recording: GhostRecording | null): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
+    if (recording === null) {
+      this.clearGhostPlayback();
+      this.renderCurrentFrame();
+      this.emitStateChange();
+      this.emitTelemetry();
+      this.emitDebugStats();
+      return true;
+    }
+    if (
+      this.collisionIndex === null ||
+      this.activeTrackModel === null ||
+      this.trackStem === null ||
+      recording.trackId !== this.trackStem
+    ) {
+      return false;
+    }
+
+    this.ghostLoadGeneration += 1;
+    const ghostGen = this.ghostLoadGeneration;
+    const loadGen = this.loadGeneration;
+    if (this.activeGhostAbort !== null) {
+      this.activeGhostAbort.abort('Superseded by newer ghost load');
+    }
+    const controller = new AbortController();
+    this.activeGhostAbort = controller;
+    const colIndex = this.collisionIndex;
+
+    let loadedOk = false;
+    const task = (async (): Promise<void> => {
+      try {
+        let carModel: CarModel | null = null;
+        let spec: CarPhysicsSpec | null = null;
+        let wheelFallbackTexture: IndexedImage | null = null;
+
+        if (
+          this.activeCarModel !== null &&
+          this.activePhysicsSpec !== null &&
+          this.bodyCode === recording.bodyCode &&
+          this.carEntry?.carId === recording.carId
+        ) {
+          carModel = this.activeCarModel;
+          spec = this.activePhysicsSpec;
+          wheelFallbackTexture = this.activeWheelFallbackTexture;
+        } else {
+          const matchedCandidate = this.opponentCandidates.find(
+            (c) => c.carEntry.carId === recording.carId,
+          );
+          const candidateEntry = matchedCandidate?.carEntry ?? this.carEntry;
+          if (candidateEntry === null) {
+            return;
+          }
+          carModel = await this.assetRepository.getCarModel(recording.bodyCode, 'day', {
+            signal: controller.signal,
+          });
+          if (
+            this.disposed ||
+            ghostGen !== this.ghostLoadGeneration ||
+            loadGen !== this.loadGeneration
+          ) {
+            return;
+          }
+          const maxSlots = carModel.texture?.source.colorCount ?? 1;
+          const clampedSlot = Math.max(0, Math.min(recording.paintIndex, Math.max(0, maxSlots - 1)));
+          if (
+            !hasCdpWheelPalette(carModel, clampedSlot) &&
+            this.assetRepository.wheelAssetIndex.getCount() > 0
+          ) {
+            const wheelPath = this.assetRepository.wheelAssetIndex.getPathByIndex(
+              candidateEntry.carId,
+            );
+            if (wheelPath !== null) {
+              wheelFallbackTexture = await this.assetRepository
+                .getWheelTexture(wheelPath, { signal: controller.signal })
+                .catch(() => null);
+              if (
+                this.disposed ||
+                ghostGen !== this.ghostLoadGeneration ||
+                loadGen !== this.loadGeneration
+              ) {
+                return;
+              }
+            }
+          }
+          spec = buildCarPhysicsSpec(candidateEntry, { carModel });
+        }
+
+        if (
+          this.disposed ||
+          ghostGen !== this.ghostLoadGeneration ||
+          loadGen !== this.loadGeneration ||
+          carModel === null ||
+          spec === null
+        ) {
+          return;
+        }
+
+        const maxSlots = carModel.texture?.source.colorCount ?? 1;
+        const clampedSlot = Math.max(0, Math.min(recording.paintIndex, Math.max(0, maxSlots - 1)));
+        const ghostSim = new VehicleSimulation(spec, colIndex, {
+          initialPosition: recording.spawnPose.position,
+          initialYawRad: recording.spawnPose.yawRad,
+          transmissionMode: recording.transmissionMode,
+          absEnabled: recording.absEnabled,
+        });
+        const ghostPlayer = new GhostPlayer(recording);
+        this.ghostRuntime = {
+          recording,
+          player: ghostPlayer,
+          carModel,
+          colorSlotIndex: clampedSlot,
+          wheelFallbackTexture,
+          spec,
+          simulation: ghostSim,
+        };
+        if (this.ghostEnabled) {
+          this.syncGhostSlotToRenderer();
+        }
+        loadedOk = true;
+        this.renderCurrentFrame();
+        this.emitStateChange();
+        this.emitTelemetry();
+        this.emitDebugStats();
+      } catch (error: unknown) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          return;
+        }
+      }
+    })().finally(() => {
+      if (this.activeGhostAbort === controller) {
+        this.activeGhostAbort = null;
+      }
+      if (this.activeGhostLoadPromise === task) {
+        this.activeGhostLoadPromise = null;
+      }
+    });
+
+    this.activeGhostLoadPromise = task;
+    await task;
+    return loadedOk;
+  }
+
+  /**
+   * Returns ordered race standings (`1..N`) suitable for HUD & Race Results screens (`M10.7`).
+   */
+  public getRaceStandingsSnapshot(): readonly DriveRaceStandingRow[] {
+    if (this.lapTracker === null || this.raceStandings === null) {
+      return [];
+    }
+    const labelById = new Map<string, string>();
+    labelById.set('player', this.carEntry?.name.displayName ?? 'Player');
+    for (const ai of this.aiRacers) {
+      labelById.set(ai.id, ai.carEntry.name.displayName);
+    }
+
+    const ordered = this.raceStandings.getStandings();
+    return ordered.map((s) => {
+      const lap = this.lapTracker!.hasRacer(s.racerId)
+        ? this.lapTracker!.getRacerSnapshot(s.racerId)
+        : null;
+      return {
+        racerId: s.racerId,
+        position: s.position,
+        label: labelById.get(s.racerId) ?? s.racerId,
+        isPlayer: s.racerId === 'player',
+        completedLaps: lap?.completedLaps ?? s.completedLaps,
+        bestLapTimeSec: lap?.bestLapTimeSec ?? null,
+        finishTimeSec: lap?.finishTimeSec ?? s.finishTimeSec,
+        totalRaceTimeSec: lap?.totalRaceTimeSec ?? this.elapsedSeconds,
+        finished: lap?.finished ?? s.finished,
+        lapTimesSec: lap?.lapTimesSec ?? [],
+      };
+    });
+  }
+
+  /**
+   * Returns verified E3 track course topology (closed circuit vs. point-to-point jump strip).
+   */
+  public getTrackCourseSummary(): DriveTrackCourseSummary | null {
+    const course = this.getOrBuildTrackCourse(this.activeTrackModel);
+    if (course === null) {
+      return null;
+    }
+    return {
+      isClosedCircuit: !course.hasJumpReturnEdge,
+      hasJumpReturnEdge: course.hasJumpReturnEdge,
+      totalLengthMeters: course.totalLengthMeters,
+    };
+  }
+
+  /**
+   * Enters `'time-trial'` mode (single-car timed laps with automatic ghost recording & playback).
+   */
+  public startTimeTrial(options?: { readonly ghostEnabled?: boolean }): void {
+    if (this.disposed) {
+      return;
+    }
+    if (options?.ghostEnabled !== undefined) {
+      this.ghostEnabled = options.ghostEnabled;
+    }
+    this.sessionMode = 'time-trial';
+    this.clearAiOpponents();
+    this.ghostSavedThisSession = false;
+    if (this.simulation !== null) {
+      this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+      this.simLoop.reset();
+      this.elapsedSeconds = 0;
+      this.prevWallCollisionCount = 0;
+      this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+      this.prevAudioGear = this.simulation.getSnapshot().gear;
+      this.carImpactSfxCooldownSec = 0;
+      this.inputManager.releaseAll();
+      this.camera.snapToPose(this.simulation.getPose());
+      this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, false);
+      this.resetGhostRecorderAndPlayer();
+      if (this.ghostEnabled && this.ghostRuntime !== null) {
+        this.syncGhostSlotToRenderer();
+      } else if (!this.ghostEnabled) {
+        this.renderer?.clearGhostCar();
+      }
+      this.renderCurrentFrame();
+    } else {
+      this.raceStateMachine.reset({
+        targetLaps: this.targetLaps,
+        countdownSeconds: this.countdownSeconds,
+      });
+    }
+    this.emitStateChange();
+    this.emitTelemetry();
   }
 
   /**
@@ -838,9 +1186,14 @@ export class DriveSession {
     if (this.disposed || this.sessionMode === mode) {
       return;
     }
+    if (mode === 'time-trial') {
+      this.startTimeTrial();
+      return;
+    }
     this.sessionMode = mode;
     if (mode === 'free-drive') {
       this.clearAiOpponents();
+      this.ghostSavedThisSession = false;
       if (this.simulation !== null) {
         this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
         this.simLoop.reset();
@@ -852,6 +1205,7 @@ export class DriveSession {
         this.inputManager.releaseAll();
         this.camera.snapToPose(this.simulation.getPose());
         this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, false);
+        this.resetGhostRecorderAndPlayer();
         this.renderCurrentFrame();
       } else {
         this.raceStateMachine.reset({
@@ -1057,6 +1411,10 @@ export class DriveSession {
     this.loadGeneration += 1;
     const generation = this.loadGeneration;
     this.clearAiOpponents();
+    this.clearGhostPlayback();
+    this.ghostRecorder = null;
+    this.lastRecordedGhost = null;
+    this.ghostSavedThisSession = false;
 
     if (this.activeLoadAbort !== null) {
       this.activeLoadAbort.abort('Superseded by newer Drive selection');
@@ -1175,6 +1533,7 @@ export class DriveSession {
       this.ensureAudioAttached();
       this.colorSlotIndex = clampedSlot;
       this.elapsedSeconds = 0;
+      this.ghostRecorder = this.createGhostRecorderForSession(spawn);
 
       const course = this.getOrBuildTrackCourse(trackModel);
       const shouldSpawnOpponents =
@@ -1203,6 +1562,7 @@ export class DriveSession {
         renderer.setCar(carModel, { lodIndex: 0, colorSlotIndex: clampedSlot });
         renderer.setWheelFallbackTexture(wheelFallbackTexture);
         renderer.clearOpponentCars();
+        renderer.clearGhostCar();
       } else {
         this.renderer?.dispose();
         this.renderer = null;
@@ -1215,6 +1575,9 @@ export class DriveSession {
 
       if (shouldSpawnOpponents) {
         void this.loadRaceOpponentsForCurrentSession(true);
+      }
+      if (this.ghostStore !== undefined) {
+        void this.loadSavedGhostForCurrentTrack(generation);
       }
       return true;
     } catch (error: unknown) {
@@ -1284,6 +1647,7 @@ export class DriveSession {
     let renderPose: VehiclePose | null = null;
     let renderWheels: DriveWheelRenderTuple | null = null;
     let renderOpponents: readonly DriveOpponentCarRenderInstance[] | undefined;
+    let renderGhost: DriveGhostCarRenderInstance | undefined;
     let phaseChanged = false;
     if (this.simulation !== null && !this.loading) {
       if (!this.paused) {
@@ -1337,6 +1701,20 @@ export class DriveSession {
             }
           }
 
+          if (!launchLocked) {
+            if (this.ghostRecorder !== null && this.sessionMode !== 'race') {
+              this.ghostRecorder.recordTick(effectiveControls);
+            }
+            if (
+              this.ghostEnabled &&
+              this.ghostRuntime !== null &&
+              !this.ghostRuntime.player.isFinished()
+            ) {
+              const ghostControls = this.ghostRuntime.player.stepTick();
+              this.ghostRuntime.simulation.stepFixed(ghostControls, dt);
+            }
+          }
+
           sim.stepFixed(effectiveControls, dt);
 
           // 2. Horizontal OBB car-to-car collision resolution + immediate swept wall-sandwich clamping.
@@ -1384,6 +1762,7 @@ export class DriveSession {
         renderPose = sim.getInterpolatedPose(alpha);
         renderWheels = sim.getInterpolatedWheelStates(alpha);
         renderOpponents = this.buildInterpolatedOpponentRenderList(alpha);
+        renderGhost = this.buildInterpolatedGhostRenderInstance(alpha);
         const simSnap = sim.getSnapshot();
         phaseChanged =
           this.sessionMode === 'race' && this.raceStateMachine.getPhase() !== prevPhase;
@@ -1394,12 +1773,18 @@ export class DriveSession {
         renderPose = this.simulation.getPose();
         renderWheels = this.simulation.getInterpolatedWheelStates(1);
         renderOpponents = this.buildInterpolatedOpponentRenderList(1);
+        renderGhost = this.buildInterpolatedGhostRenderInstance(1);
       }
     } else {
       this.silenceAudio();
     }
 
-    this.renderCurrentFrame(renderPose ?? undefined, renderWheels ?? undefined, renderOpponents);
+    this.renderCurrentFrame(
+      renderPose ?? undefined,
+      renderWheels ?? undefined,
+      renderOpponents,
+      renderGhost,
+    );
     if (phaseChanged) {
       this.emitStateChange();
     }
@@ -1410,6 +1795,7 @@ export class DriveSession {
     poseOverride?: VehiclePose,
     wheelStatesOverride?: DriveWheelRenderTuple,
     opponentsOverride?: readonly DriveOpponentCarRenderInstance[],
+    ghostOverride?: DriveGhostCarRenderInstance,
   ): void {
     if (this.disposed || this.contextLost || this.glContext.isContextLost()) {
       return;
@@ -1434,6 +1820,9 @@ export class DriveSession {
       });
       renderer.setWheelFallbackTexture(this.activeWheelFallbackTexture);
       this.syncOpponentSlotsToRenderer(renderer);
+      if (this.ghostEnabled) {
+        this.syncGhostSlotToRenderer(renderer);
+      }
     }
 
     const { width, height } = this.glContext.getSize();
@@ -1471,6 +1860,7 @@ export class DriveSession {
     const opponents =
       opponentsOverride ??
       (this.aiRacers.length > 0 ? this.buildInterpolatedOpponentRenderList(1) : undefined);
+    const ghost = ghostOverride ?? this.buildInterpolatedGhostRenderInstance(1);
     const activeCamera = this.debugFreeCamActive ? this.freeCamera : this.camera;
     this.lastRenderStats = renderer.render(
       activeCamera,
@@ -1486,6 +1876,7 @@ export class DriveSession {
         ps1Quantize15Bit: this.ps1Dithering,
         wheelStates,
         ...(opponents !== undefined ? { opponents } : {}),
+        ...(ghost !== undefined ? { ghost } : {}),
       },
     );
 
@@ -1592,6 +1983,10 @@ export class DriveSession {
       sessionMode: this.sessionMode,
       racePhase: this.sessionMode === 'race' ? this.raceStateMachine.getPhase() : 'racing',
       targetLaps: this.targetLaps,
+      ghostEnabled: this.ghostEnabled,
+      ghostAvailable: this.ghostRuntime !== null,
+      ghostBestLapTimeSec: this.ghostRuntime?.recording.bestLapTimeSec ?? null,
+      ghostSavedThisSession: this.ghostSavedThisSession,
       cameraPreset: this.camera.getPresetId(),
       debugFreeCamActive: this.debugFreeCamActive,
       paused: this.paused,
@@ -1754,6 +2149,9 @@ export class DriveSession {
       this.activeLoadAbort = null;
     }
     this.clearAiOpponents();
+    this.clearGhostPlayback();
+    this.ghostRecorder = null;
+    this.lastRecordedGhost = null;
     this.unsubscribeAudioUnlock?.();
     this.unsubscribeAudioUnlock = null;
     this.unsubscribeAudioMixer?.();
@@ -1823,6 +2221,9 @@ export class DriveSession {
         });
         renderer.setWheelFallbackTexture(this.activeWheelFallbackTexture);
         this.syncOpponentSlotsToRenderer(renderer);
+        if (this.ghostEnabled) {
+          this.syncGhostSlotToRenderer(renderer);
+        }
       }
       this.pausedByContextLoss = false;
       this.start();
@@ -2506,10 +2907,11 @@ export class DriveSession {
     }
 
     // Update player tracking
+    let completedLapTimeSec: number | null = null;
     if (isRacingTick) {
       const prevProj = this.raceStandings.getRacerProjection('player');
       const forwardDir = quatRotateVec3(playerPose.orientation, VEC3_FORWARD);
-      this.lapTracker.updateRacer(
+      const events = this.lapTracker.updateRacer(
         'player',
         {
           position: playerPose.position,
@@ -2518,6 +2920,11 @@ export class DriveSession {
         },
         dtSeconds,
       );
+      for (const ev of events) {
+        if (ev.kind === 'lap-completed') {
+          completedLapTimeSec = ev.lapTimeSec;
+        }
+      }
     }
     const playerLap = this.lapTracker.getRacerSnapshot('player');
     this.raceStandings.updateRacer('player', {
@@ -2534,6 +2941,10 @@ export class DriveSession {
       this.raceStateMachine.getPhase() === 'racing'
     ) {
       this.raceStateMachine.finishRace(playerLap.finishTimeSec ?? undefined);
+    }
+
+    if (completedLapTimeSec !== null) {
+      this.handlePlayerLapCompleted(completedLapTimeSec, playerLap);
     }
 
     // Update every AI racer's lap timing and standings
@@ -2608,6 +3019,157 @@ export class DriveSession {
       lapProgressMeters: standing?.lapProgressMeters ?? 0,
       totalProgressMeters: standing?.totalProgressMeters ?? 0,
       trackLengthMeters: trackLen,
+      ghostActive: this.ghostEnabled && this.ghostRuntime !== null,
+      ghostAvailable: this.ghostRuntime !== null,
+      ghostBestLapTimeSec: this.ghostRuntime?.recording.bestLapTimeSec ?? null,
+      ghostSavedThisSession: this.ghostSavedThisSession,
     };
+  }
+
+  private createGhostRecorderForSession(spawn: DriveSpawnPose): GhostRecorder | null {
+    if (this.carEntry === null || this.bodyCode === null || this.trackStem === null) {
+      return null;
+    }
+    return new GhostRecorder({
+      volFingerprint: this.assetRepository.volInfo.fingerprint,
+      trackId: this.trackStem,
+      carId: this.carEntry.carId,
+      bodyCode: this.bodyCode,
+      paintIndex: this.colorSlotIndex,
+      transmissionMode: this.transmissionMode,
+      absEnabled: this.absEnabled,
+      spawnPose: spawn,
+      seed: DEFAULT_GHOST_SEED,
+      fixedDt: FIXED_DT,
+    });
+  }
+
+  private resetGhostRecorderAndPlayer(): void {
+    const activeSpawn =
+      this.sessionMode === 'race' && this.playerGridPose !== null
+        ? this.playerGridPose
+        : this.spawnPose;
+    this.ghostRecorder = this.createGhostRecorderForSession(activeSpawn);
+    if (this.ghostRuntime !== null) {
+      this.ghostRuntime.player.reset();
+      this.ghostRuntime.simulation.reset(
+        this.ghostRuntime.recording.spawnPose.position,
+        this.ghostRuntime.recording.spawnPose.yawRad,
+      );
+    }
+  }
+
+  private clearGhostPlayback(): void {
+    this.ghostLoadGeneration += 1;
+    if (this.activeGhostAbort !== null) {
+      this.activeGhostAbort.abort('Cleared ghost playback');
+      this.activeGhostAbort = null;
+    }
+    this.activeGhostLoadPromise = null;
+    this.ghostRuntime = null;
+    this.renderer?.clearGhostCar();
+  }
+
+  private syncGhostSlotToRenderer(rendererOverride?: DriveRenderer): void {
+    const target = rendererOverride ?? this.renderer;
+    if (target === null || target.isDisposed()) {
+      return;
+    }
+    if (!this.ghostEnabled || this.ghostRuntime === null) {
+      target.clearGhostCar();
+      return;
+    }
+    const asset: DriveGhostCarAsset = {
+      carModel: this.ghostRuntime.carModel,
+      colorSlotIndex: this.ghostRuntime.colorSlotIndex,
+      wheelFallbackTexture: this.ghostRuntime.wheelFallbackTexture,
+    };
+    target.setGhostCar(asset);
+  }
+
+  private async loadSavedGhostForCurrentTrack(loadGen: number): Promise<void> {
+    if (this.disposed || this.ghostStore === undefined || this.trackStem === null) {
+      return;
+    }
+    const fp = this.assetRepository.volInfo.fingerprint;
+    const trackId = this.trackStem;
+    try {
+      const saved = await this.ghostStore.loadBestGhost(fp, trackId);
+      if (this.disposed || loadGen !== this.loadGeneration || saved === null) {
+        return;
+      }
+      await this.loadGhostRecording(saved);
+    } catch {
+      // Ghost persistence errors never block driving.
+    }
+  }
+
+  private buildInterpolatedGhostRenderInstance(
+    alpha: number,
+  ): DriveGhostCarRenderInstance | undefined {
+    if (!this.ghostEnabled || this.ghostRuntime === null) {
+      return undefined;
+    }
+    return {
+      pose: this.ghostRuntime.simulation.getInterpolatedPose(alpha),
+      comHeightMeters: this.ghostRuntime.spec.comHeightMeters,
+      wheelStates: this.ghostRuntime.simulation.getInterpolatedWheelStates(alpha),
+    };
+  }
+
+  private handlePlayerLapCompleted(
+    lapTimeSec: number,
+    playerLap: ReturnType<LapTracker['getRacerSnapshot']>,
+  ): void {
+    const trackStem = this.trackStem;
+    const carEntry = this.carEntry;
+    const loadGen = this.loadGeneration;
+    let savedGhostSync = false;
+
+    if (
+      this.sessionMode !== 'race' &&
+      this.ghostRecorder !== null &&
+      this.ghostRecorder.getTickCount() > 0
+    ) {
+      const candidate = this.ghostRecorder.finalize({
+        bestLapTimeSec: playerLap.bestLapTimeSec ?? lapTimeSec,
+        totalTimeSec: this.ghostRecorder.getElapsedSeconds(),
+      });
+      this.lastRecordedGhost = candidate;
+
+      if (this.ghostStore !== undefined) {
+        void this.ghostStore
+          .saveIfFaster(candidate)
+          .then((result) => {
+            if (this.disposed || loadGen !== this.loadGeneration) {
+              return;
+            }
+            if (result.saved) {
+              this.ghostSavedThisSession = true;
+              this.emitStateChange();
+              this.emitTelemetry();
+            }
+          })
+          .catch(() => {
+            // Ignore storage failures cleanly.
+          });
+        savedGhostSync = this.ghostSavedThisSession;
+      }
+    }
+
+    if (trackStem !== null && carEntry !== null) {
+      this.onLapCompleted?.({
+        trackStem,
+        carId: carEntry.carId,
+        carName: carEntry.name.displayName,
+        sessionMode: this.sessionMode,
+        lapTimeSec,
+        bestLapTimeSec: playerLap.bestLapTimeSec,
+        completedLaps: playerLap.completedLaps,
+        finished: playerLap.finished,
+        finishTimeSec: playerLap.finishTimeSec,
+        ghostSaved: savedGhostSync,
+      });
+    }
   }
 }

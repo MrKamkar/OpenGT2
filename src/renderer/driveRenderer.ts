@@ -90,6 +90,18 @@ export interface DriveOpponentCarRenderInstance {
   readonly wheelStates?: DriveWheelRenderTuple;
 }
 
+export interface DriveGhostCarAsset {
+  readonly carModel: CarModel;
+  readonly colorSlotIndex: number;
+  readonly wheelFallbackTexture?: IndexedImage | null;
+}
+
+export interface DriveGhostCarRenderInstance {
+  readonly pose: VehiclePose;
+  readonly comHeightMeters: number;
+  readonly wheelStates?: DriveWheelRenderTuple;
+}
+
 export interface DriveRendererOptions {
   readonly initialMode?: RenderMode;
   readonly msaa?: boolean;
@@ -104,6 +116,7 @@ export interface DriveRenderOptions extends TrackRenderOptions {
   readonly lodIndex?: number;
   readonly wheelStates?: DriveWheelRenderTuple;
   readonly opponents?: readonly DriveOpponentCarRenderInstance[];
+  readonly ghost?: DriveGhostCarRenderInstance;
 }
 
 const HD_TRACK_VERTEX_SHADER = `#version 300 es
@@ -332,6 +345,7 @@ precision highp sampler2DArray;
 uniform sampler2DArray u_carTexArray;
 uniform int u_hasTexture;
 uniform vec3 u_lightDir;
+uniform float u_ghostTintMix;
 
 in vec2 v_uv;
 in vec3 v_normal;
@@ -368,7 +382,11 @@ void main() {
   float hemi = 0.5 + 0.5 * n.y;
   float lighting = mix(0.42, 0.62, hemi) + 0.52 * ndl + 0.14 * fill;
 
-  fragColor = vec4(clamp(baseColor.rgb * lighting, 0.0, 1.0), baseColor.a);
+  vec3 outRgb = clamp(baseColor.rgb * lighting, 0.0, 1.0);
+  if (u_ghostTintMix > 0.0) {
+    outRgb = mix(outRgb, vec3(0.42, 0.85, 1.0), u_ghostTintMix);
+  }
+  fragColor = vec4(outRgb, baseColor.a);
 }
 `;
 
@@ -446,6 +464,7 @@ uniform int u_hasTexture;
 uniform int u_affineMapping;
 uniform int u_dithering;
 uniform int u_quantize15;
+uniform float u_ghostTintMix;
 
 in vec3 v_uvw;
 in vec2 v_uvPerspective;
@@ -497,6 +516,9 @@ void main() {
 
   float light = gl_FrontFacing ? v_lightFront : v_lightBack;
   vec3 lit = clamp(baseColor.rgb * light, 0.0, 1.0);
+  if (u_ghostTintMix > 0.0) {
+    lit = mix(lit, vec3(0.42, 0.85, 1.0), u_ghostTintMix);
+  }
 
   if (u_dithering != 0) {
     float dither = ps1DitherOffset(ivec2(gl_FragCoord.xy)) / 255.0;
@@ -595,6 +617,10 @@ void main() {
 
 /** Bounding sphere radius (m) for fast frustum culling of opponent vehicles. */
 const OPPONENT_CULL_RADIUS_METERS = 3.5;
+/** Constant alpha used when blending the authentic translucent ghost car mesh (matches PS1 B.5 blend). */
+const GHOST_RENDER_ALPHA = 0.48;
+/** Subtle ice-cyan tint factor distinguishing the translucent ghost car from identical player paint. */
+const GHOST_TINT_MIX = 0.28;
 
 function isSphereInFrustum(
   planes: FrustumPlanes,
@@ -740,6 +766,7 @@ export class DriveRenderer {
   private carColorSlotIndex = 0;
   private pendingWheelFallbackImage: IndexedImage | null = null;
   private readonly opponentSlots = new Map<string, CarGpuSlot<WebGL2DriveRendererContext>>();
+  private ghostSlot: CarGpuSlot<WebGL2DriveRendererContext> | null = null;
 
   private lastStats: DriveRenderStats = EMPTY_DRIVE_RENDER_STATS;
   private disposed = false;
@@ -954,6 +981,37 @@ export class DriveRenderer {
     return this.opponentSlots.size;
   }
 
+  /**
+   * Uploads or clears the authentic `CDO`/`CDP` car GPU slot used to render the translucent ghost
+   * vehicle (`M10.6`). Guarantees 0 GPU leaks when replacing or clearing the ghost slot.
+   */
+  public setGhostCar(asset: DriveGhostCarAsset | null): void {
+    if (this.disposed) {
+      throw new Error('Cannot setGhostCar on a disposed DriveRenderer.');
+    }
+    if (asset === null) {
+      this.clearGhostCar();
+      return;
+    }
+    const nextSlot = new CarGpuSlot(this.gl, asset.carModel, this.mode, {
+      lodIndex: 0,
+      colorSlotIndex: asset.colorSlotIndex,
+      enableDistanceLod: true,
+      wheelFallbackTexture: asset.wheelFallbackTexture ?? null,
+    });
+    this.clearGhostCar();
+    this.ghostSlot = nextSlot;
+  }
+
+  public clearGhostCar(): void {
+    this.ghostSlot?.dispose();
+    this.ghostSlot = null;
+  }
+
+  public hasGhostCar(): boolean {
+    return this.ghostSlot !== null;
+  }
+
   public render(
     camera: DriveCameraLike,
     carPose: VehiclePose,
@@ -1050,6 +1108,7 @@ export class DriveRenderer {
     safeW: number,
     safeH: number,
     wireframe: boolean,
+    isGhost = false,
   ): { readonly drawCalls: number; readonly renderedTriangles: number } {
     const gl = this.gl;
     let drawCalls = 0;
@@ -1059,16 +1118,25 @@ export class DriveRenderer {
     const carModelMat = buildCarWorldModelMatrix(pose, comHeightMeters, slot.visualBottomY);
     const carMvp = multiplyMat4(viewProj, carModelMat);
 
-    gl.depthMask(true);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
-    gl.disable(gl.BLEND);
+    if (isGhost) {
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendColor(0, 0, 0, GHOST_RENDER_ALPHA);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+    } else {
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
 
     this.hdCarProgram.use();
     this.hdCarProgram.setMat4('u_mvp', carMvp);
     this.hdCarProgram.setMat4('u_model', carModelMat);
     this.hdCarProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
     this.hdCarProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
+    this.hdCarProgram.setFloat('u_ghostTintMix', isGhost ? GHOST_TINT_MIX : 0);
 
     if (hdTex !== null) {
       this.hdCarProgram.setInt('u_hasTexture', 1);
@@ -1136,6 +1204,10 @@ export class DriveRenderer {
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    if (isGhost) {
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+    }
 
     if (wireframe) {
       this.carWireframeProgram.use();
@@ -1170,6 +1242,7 @@ export class DriveRenderer {
     dithering: boolean,
     quantize15: boolean,
     wireframe: boolean,
+    isGhost = false,
   ): { readonly drawCalls: number; readonly renderedTriangles: number } {
     const gl = this.gl;
     let drawCalls = 0;
@@ -1178,10 +1251,18 @@ export class DriveRenderer {
     const carModelMat = buildCarWorldModelMatrix(pose, comHeightMeters, slot.visualBottomY);
     const carMvp = multiplyMat4(viewProj, carModelMat);
 
-    gl.depthMask(true);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
-    gl.disable(gl.BLEND);
+    if (isGhost) {
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendColor(0, 0, 0, GHOST_RENDER_ALPHA);
+      gl.blendEquation(gl.FUNC_ADD);
+      gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+    } else {
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+    }
 
     const paletteRowOffset =
       slot.carModel.texture !== null
@@ -1202,6 +1283,7 @@ export class DriveRenderer {
     this.ps1CarProgram.setInt('u_affineMapping', affineMapping ? 1 : 0);
     this.ps1CarProgram.setInt('u_dithering', dithering ? 1 : 0);
     this.ps1CarProgram.setInt('u_quantize15', quantize15 ? 1 : 0);
+    this.ps1CarProgram.setFloat('u_ghostTintMix', isGhost ? GHOST_TINT_MIX : 0);
 
     if (slot.ps1Tex !== null) {
       this.ps1CarProgram.setInt('u_hasTexture', 1);
@@ -1279,6 +1361,10 @@ export class DriveRenderer {
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    if (isGhost) {
+      gl.disable(gl.BLEND);
+      gl.depthMask(true);
+    }
 
     if (wireframe) {
       this.carWireframeProgram.use();
@@ -1408,6 +1494,31 @@ export class DriveRenderer {
         );
         drawCalls += res.drawCalls;
         renderedTriangles += res.renderedTriangles;
+      }
+    }
+
+    // Pass 3: Translucent authentic ghost car (depth-tested against opaque track/cars, depthMask=false)
+    if (options.ghost !== undefined && this.ghostSlot !== null) {
+      const gp = options.ghost.pose.position;
+      if (isSphereInFrustum(planes, gp.x, gp.y, gp.z, OPPONENT_CULL_RADIUS_METERS)) {
+        const dist = Math.hypot(gp.x - camPos[0], gp.y - camPos[1], gp.z - camPos[2]);
+        const ghostMesh = this.ghostSlot.getMeshForDistance(dist);
+        if (ghostMesh !== null) {
+          const res = this.drawCarSlotHd(
+            this.ghostSlot,
+            ghostMesh,
+            viewProj,
+            options.ghost.pose,
+            options.ghost.comHeightMeters,
+            options.ghost.wheelStates,
+            safeW,
+            safeH,
+            wireframe,
+            true,
+          );
+          drawCalls += res.drawCalls;
+          renderedTriangles += res.renderedTriangles;
+        }
       }
     }
 
@@ -1563,6 +1674,33 @@ export class DriveRenderer {
         );
         drawCalls += res.drawCalls;
         renderedTriangles += res.renderedTriangles;
+      }
+    }
+
+    // Pass 3: Translucent authentic ghost car into PS1 FBO
+    if (options.ghost !== undefined && this.ghostSlot !== null) {
+      const gp = options.ghost.pose.position;
+      if (isSphereInFrustum(planes, gp.x, gp.y, gp.z, OPPONENT_CULL_RADIUS_METERS)) {
+        const dist = Math.hypot(gp.x - camPos[0], gp.y - camPos[1], gp.z - camPos[2]);
+        const ghostMesh = this.ghostSlot.getMeshForDistance(dist);
+        if (ghostMesh !== null) {
+          const res = this.drawCarSlotPs1(
+            this.ghostSlot,
+            ghostMesh,
+            viewProj,
+            options.ghost.pose,
+            options.ghost.comHeightMeters,
+            options.ghost.wheelStates,
+            vertexSnap,
+            affineMapping,
+            dithering,
+            quantize15,
+            wireframe,
+            true,
+          );
+          drawCalls += res.drawCalls;
+          renderedTriangles += res.renderedTriangles;
+        }
       }
     }
 
@@ -1887,6 +2025,9 @@ export class DriveRenderer {
     for (const slot of this.opponentSlots.values()) {
       counts = addResourceCounts(counts, slot.getResourceCounts());
     }
+    if (this.ghostSlot !== null) {
+      counts = addResourceCounts(counts, this.ghostSlot.getResourceCounts());
+    }
     return counts;
   }
 
@@ -1914,6 +2055,8 @@ export class DriveRenderer {
       slot.invalidateOnContextLost();
     }
     this.opponentSlots.clear();
+    this.ghostSlot?.invalidateOnContextLost();
+    this.ghostSlot = null;
   }
 
   public dispose(): void {
@@ -1924,6 +2067,7 @@ export class DriveRenderer {
     this.releaseTrackResources();
     this.releaseCarResources();
     this.clearOpponentCars();
+    this.clearGhostCar();
     this.pendingWheelFallbackImage = null;
     this.releasePs1Framebuffer();
     this.releaseHdFramebuffers();
