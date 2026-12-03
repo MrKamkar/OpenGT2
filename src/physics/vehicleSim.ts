@@ -1,4 +1,9 @@
 import { computeMaxSteeringForSpeed } from '../core/input';
+import {
+  type CarCollisionBody,
+  createCarCollisionBody as buildCarCollisionBody,
+  syncCarCollisionBodyInPlace,
+} from './carCollision';
 import { GRAVITY_MPS2, type CarPhysicsSpec } from './carSpec';
 import { type CollisionIndex } from './collisionIndex';
 import {
@@ -353,6 +358,95 @@ export class VehicleSimulation {
 
   getSpec(): CarPhysicsSpec {
     return this.spec;
+  }
+
+  /**
+   * Allocates a reusable `CarCollisionBody` sized from this vehicle's verified `CarPhysicsSpec`.
+   */
+  createCarCollisionBody(id: string): CarCollisionBody {
+    return buildCarCollisionBody({
+      id,
+      position: this.body.position,
+      orientation: this.body.orientation,
+      linearVelocity: this.body.linearVelocity,
+      angularVelocity: this.body.angularVelocity,
+      halfExtents: this.spec.halfExtents,
+      massKg: this.rbParams.massKg,
+      inertiaY: this.spec.inertiaLocal.y,
+    });
+  }
+
+  /**
+   * Synchronizes a pre-allocated `CarCollisionBody` from this vehicle's live rigid-body state (zero GC).
+   */
+  syncCarCollisionBody(target: CarCollisionBody): void {
+    syncCarCollisionBodyInPlace(
+      target,
+      this.body.position,
+      this.body.orientation,
+      this.body.linearVelocity,
+      this.body.angularVelocity,
+    );
+  }
+
+  /**
+   * Applies a strictly horizontal (`ny = 0`) car-to-car collision separation and impulse response (`M10.5`),
+   * immediately followed by swept track-barrier wall clamping so cars squeezed side-by-side against a wall
+   * can never be pushed outside `subBlock98` barriers.
+   */
+  applyExternalCarCollisionResponse(
+    deltaPosX: number,
+    deltaPosZ: number,
+    deltaVelX: number,
+    deltaVelZ: number,
+    deltaYawRate: number,
+  ): boolean {
+    if (
+      !Number.isFinite(deltaPosX) ||
+      !Number.isFinite(deltaPosZ) ||
+      !Number.isFinite(deltaVelX) ||
+      !Number.isFinite(deltaVelZ) ||
+      !Number.isFinite(deltaYawRate)
+    ) {
+      return false;
+    }
+
+    const beforePos = { ...this.body.position };
+    this.body.position = {
+      x: this.body.position.x + deltaPosX,
+      y: this.body.position.y,
+      z: this.body.position.z + deltaPosZ,
+    };
+    this.body.linearVelocity = {
+      x: this.body.linearVelocity.x + deltaVelX,
+      y: this.body.linearVelocity.y,
+      z: this.body.linearVelocity.z + deltaVelZ,
+    };
+    this.body.angularVelocity = {
+      x: this.body.angularVelocity.x,
+      y: this.body.angularVelocity.y + deltaYawRate,
+      z: this.body.angularVelocity.z,
+    };
+
+    // Immediate swept wall-barrier check prevents car-car separation from pushing through barriers.
+    const wallRes = this.collisionIndex.resolveChassisWallCollisions({
+      position: this.body.position,
+      prevPosition: beforePos,
+      orientation: this.body.orientation,
+      linearVelocity: this.body.linearVelocity,
+      angularVelocity: this.body.angularVelocity,
+      halfExtents: this.spec.halfExtents,
+      massKg: this.rbParams.massKg,
+      inertiaY: this.spec.inertiaLocal.y,
+    });
+    if (wallRes.collided) {
+      this.wallCollisionCount += 1;
+      this.body.position = vec3Add(this.body.position, wallRes.positionCorrection);
+      this.body.linearVelocity = vec3Add(this.body.linearVelocity, wallRes.linearVelocityDelta);
+      this.body.angularVelocity = vec3Add(this.body.angularVelocity, wallRes.angularVelocityDelta);
+      return true;
+    }
+    return false;
   }
 
   getPose(): VehiclePose {

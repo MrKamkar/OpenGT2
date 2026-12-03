@@ -615,6 +615,8 @@ export class AiController {
   private recoveryCooldownSec = 0;
   private recoverySteerSign = 1;
   private recoveryCount = 0;
+  private consecutiveRecoveries = 0;
+  private lastRecoverySampleIndex = -1;
   private prevWallCollisionCount = 0;
 
   // Reusable output struct to avoid per-tick garbage collection across 5 AI cars at 120 Hz.
@@ -674,6 +676,8 @@ export class AiController {
     this.recoveryCooldownSec = 0;
     this.recoverySteerSign = 1;
     this.recoveryCount = 0;
+    this.consecutiveRecoveries = 0;
+    this.lastRecoverySampleIndex = -1;
     this.prevWallCollisionCount = 0;
     if (initialPosition !== undefined) {
       this.sampleIndex = this.findNearestSampleGlobal(initialPosition.x, initialPosition.z);
@@ -741,9 +745,19 @@ export class AiController {
       this.mode = 'driving';
     }
 
-    // 1. Deterministic anti-stuck detection & recovery state machine
+    // 1. Deterministic anti-stuck detection & escalating recovery state machine
     if (this.recoveryCooldownSec > 0) {
       this.recoveryCooldownSec = Math.max(0, this.recoveryCooldownSec - dt);
+    }
+
+    const n = p.sampleCount;
+    const ds = p.sampleSpacingMeters;
+    if (this.lastRecoverySampleIndex >= 0) {
+      const forwardSamples = wrapIndex(idx - this.lastRecoverySampleIndex, n);
+      if (forwardSamples >= 3 && forwardSamples < n / 2) {
+        this.consecutiveRecoveries = 0;
+        this.lastRecoverySampleIndex = -1;
+      }
     }
 
     if (this.mode === 'recovering') {
@@ -753,6 +767,8 @@ export class AiController {
         this.mode = options.finished === true ? 'post-finish' : 'driving';
         this.stuckTimerSec = 0;
         this.recoveryCooldownSec = AI_RECOVERY_COOLDOWN_SECONDS;
+        this.currentLaneOffsetMeters = 0;
+        this.targetLaneOffsetMeters = 0;
       } else {
         // Reverse (`brake = 0.85` engages Reverse in auto mode) while steering nose toward track center.
         const targetSteer = this.recoverySteerSign * 0.85;
@@ -764,22 +780,42 @@ export class AiController {
         return this.outControls;
       }
     } else if (this.mode === 'driving') {
-      const isStalled = progressSpeed < AI_STUCK_PROGRESS_SPEED_MPS || (wallHitThisTick && forwardSpeed < 2.2);
+      const activelyTurningAround =
+        headingDotTrack < -0.2 &&
+        Math.abs(forwardSpeed) > 1.8 &&
+        Math.abs(self.angularVelocity.y) > 0.35;
+      const isStalled =
+        !activelyTurningAround &&
+        (progressSpeed < AI_STUCK_PROGRESS_SPEED_MPS || (wallHitThisTick && forwardSpeed < 2.2));
       if (isStalled && this.recoveryCooldownSec <= 0) {
         const rate = wallHitThisTick ? 1.6 : 1.0;
         this.stuckTimerSec += dt * rate;
         if (this.stuckTimerSec >= AI_STUCK_TRIGGER_SECONDS) {
           this.mode = 'recovering';
-          this.recoveryTimerSec = AI_RECOVERY_DURATION_SECONDS;
           this.recoveryCount += 1;
+          this.consecutiveRecoveries += 1;
+          this.lastRecoverySampleIndex = idx;
+          this.recoveryTimerSec = Math.min(
+            2.4,
+            AI_RECOVERY_DURATION_SECONDS + 0.35 * (this.consecutiveRecoveries - 1),
+          );
           // While reversing, steer < 0 (front wheels right) swings nose LEFT; steer > 0 swings nose RIGHT.
           // If on right side of track (latOffset > 0), swing nose left -> steer = -1.
+          let baseSign: number;
           if (Math.abs(latOffset) > 0.35) {
-            this.recoverySteerSign = latOffset > 0 ? -1 : 1;
+            baseSign = latOffset > 0 ? -1 : 1;
           } else {
             // Centered but pointing into a wall: swing nose toward track tangent.
             const crossToTrack = chassisForward.z * tx - chassisForward.x * tz;
-            this.recoverySteerSign = crossToTrack >= 0 ? -1 : 1;
+            baseSign = crossToTrack >= 0 ? -1 : 1;
+          }
+          // Escalate steering pattern on repeated stalls at the same spot to break wall-pocket loops.
+          if (this.consecutiveRecoveries >= 3 && this.consecutiveRecoveries % 3 === 0) {
+            this.recoverySteerSign = -baseSign * 0.65;
+          } else if (this.consecutiveRecoveries >= 2 && this.consecutiveRecoveries % 2 === 0) {
+            this.recoverySteerSign = 0;
+          } else {
+            this.recoverySteerSign = baseSign;
           }
           this.outControls.throttle = 0;
           this.outControls.brake = 0.85;
@@ -793,8 +829,6 @@ export class AiController {
     }
 
     // 2. Lateral collision avoidance & traffic speed capping (zero array allocations)
-    const n = p.sampleCount;
-    const ds = p.sampleSpacingMeters;
     const lookAheadSamples = Math.max(1, Math.round(14.0 / ds));
     const aheadIdx = wrapIndex(idx + lookAheadSamples, n);
 
@@ -809,11 +843,17 @@ export class AiController {
         (this.halfWidthMeters + AI_WALL_MARGIN_METERS),
     );
 
-    let desiredLane = clamp(
-      this.mode === 'post-finish' ? maxSafeLane * 0.65 : this.preferredLaneOffsetMeters,
-      minSafeLane,
-      maxSafeLane,
-    );
+    const isFarOffTrack =
+      latOffset < -p.leftRoadHalfWidth[idx]! - 0.5 ||
+      latOffset > p.rightRoadHalfWidth[idx]! + 0.5;
+
+    let desiredLane = isFarOffTrack
+      ? 0
+      : clamp(
+          this.mode === 'post-finish' ? maxSafeLane * 0.65 : this.preferredLaneOffsetMeters,
+          minSafeLane,
+          maxSafeLane,
+        );
     let trafficSpeedCap = Number.POSITIVE_INFINITY;
     let closestAheadDist = Number.POSITIVE_INFINITY;
 
@@ -830,7 +870,7 @@ export class AiController {
       }
 
       const dLong = ox * tx + oz * tz;
-      if (dLong < -6.0 || dLong > 28.0) {
+      if (dLong < -6.0 || dLong > 36.0) {
         continue;
       }
       const dLat = ox * rx + oz * rz;
@@ -840,8 +880,8 @@ export class AiController {
       const otherFwdSpeed = other.linearVelocity.x * tx + other.linearVelocity.z * tz;
 
       // Side-by-side clearance push
-      if (dLong > -(sumHalfL + 1.2) && dLong < sumHalfL + 2.2) {
-        const clearance = sumHalfW + 0.85;
+      if (dLong > -(sumHalfL + 1.2) && dLong < sumHalfL + 2.5) {
+        const clearance = sumHalfW + 0.95;
         if (Math.abs(dLat) < clearance) {
           // Push away from the side-by-side car strictly inside drivable road bounds.
           const pushTarget = dLat >= 0 ? otherLatFromCenter - clearance : otherLatFromCenter + clearance;
@@ -849,9 +889,9 @@ export class AiController {
         }
       }
 
-      // Ahead traffic overtaking / following logic
-      if (dLong >= sumHalfL * 0.5 && dLong <= 26.0) {
-        const passGap = sumHalfW + 1.05;
+      // Ahead traffic overtaking / following logic (prevents bumper-to-bumper pushing)
+      if (dLong >= sumHalfL * 0.4 && dLong <= 34.0) {
+        const passGap = sumHalfW + 1.15;
         const closing = Math.max(0, forwardSpeed - otherFwdSpeed);
         const otherIsSlowOrStopped = otherFwdSpeed < 4.0 || other.finished === true;
 
@@ -876,25 +916,35 @@ export class AiController {
                 ? minSafeLane
                 : maxSafeLane;
           }
+        }
 
-          // If still laterally overlapping the ahead car (boxed in or mid-lane-change), modulate speed.
-          if (Math.abs(dLat) < sumHalfW + 0.55) {
-            if (otherIsSlowOrStopped && dLong < 18.0) {
-              const stopCap = Math.max(0, (dLong - sumHalfL - 2.0) * 1.1);
-              trafficSpeedCap = Math.min(trafficSpeedCap, stopCap);
-              closestAheadDist = Math.min(closestAheadDist, dLong);
-            } else if (closing > 1.0 && dLong < 16.0) {
-              const followCap = Math.max(4.0, otherFwdSpeed - 1.0 + Math.max(0, dLong - sumHalfL - 3.0) * 0.45);
-              trafficSpeedCap = Math.min(trafficSpeedCap, followCap);
-              closestAheadDist = Math.min(closestAheadDist, dLong);
-            }
+        // Always enforce longitudinal spacing when directly behind another car (even when closing ~= 0)
+        // so trailing AI cars never stay locked bumper-to-bumper pushing the lead car off-line.
+        if (Math.abs(dLat) < sumHalfW + 0.65) {
+          const safeFollowDist = sumHalfL + 2.8 + 0.22 * Math.max(0, otherFwdSpeed);
+          if (otherIsSlowOrStopped && dLong < 22.0) {
+            const stopCap = Math.max(0, (dLong - sumHalfL - 2.2) * 1.1);
+            trafficSpeedCap = Math.min(trafficSpeedCap, stopCap);
+            closestAheadDist = Math.min(closestAheadDist, dLong);
+          } else if (dLong < safeFollowDist) {
+            const gapDeficit = safeFollowDist - dLong;
+            const spacingCap = Math.max(0, otherFwdSpeed - 0.6 - gapDeficit * 1.15);
+            trafficSpeedCap = Math.min(trafficSpeedCap, spacingCap);
+            closestAheadDist = Math.min(closestAheadDist, dLong);
+          } else if (closing > 0.5 && dLong < 20.0) {
+            const followCap = Math.max(
+              3.5,
+              otherFwdSpeed - 0.5 + Math.max(0, dLong - sumHalfL - 3.2) * 0.45,
+            );
+            trafficSpeedCap = Math.min(trafficSpeedCap, followCap);
+            closestAheadDist = Math.min(closestAheadDist, dLong);
           }
         }
       }
     }
 
     this.targetLaneOffsetMeters = clamp(desiredLane, minSafeLane, maxSafeLane);
-    const maxLaneStep = 2.6 * dt;
+    const maxLaneStep = 3.8 * dt;
     this.currentLaneOffsetMeters = clamp(
       this.targetLaneOffsetMeters,
       this.currentLaneOffsetMeters - maxLaneStep,
@@ -904,7 +954,9 @@ export class AiController {
 
     // 3. Pure-Pursuit Steering along E3 centerline + smooth lane offset
     const speedAbs = Math.max(0, forwardSpeed);
-    const lookaheadMeters = clamp(6.0 + 0.42 * speedAbs, 6.0, 26.0);
+    const lookaheadMeters = isFarOffTrack
+      ? clamp(4.5 + 0.25 * speedAbs, 4.5, 14.0)
+      : clamp(6.0 + 0.42 * speedAbs, 6.0, 26.0);
     const lookSamplesFloat = lookaheadMeters / ds;
     const lookStep = Math.floor(lookSamplesFloat);
     const lookFrac = lookSamplesFloat - lookStep;
@@ -960,6 +1012,9 @@ export class AiController {
     const latErr = Math.abs(latOffset - this.currentLaneOffsetMeters);
     if (latErr > 2.5) {
       vGoal *= clamp(1 - (latErr - 2.5) * 0.05, 0.65, 1.0);
+    }
+    if (isFarOffTrack) {
+      vGoal = Math.min(vGoal, 12.0);
     }
     if (headingDotTrack < 0.7) {
       vGoal = Math.min(vGoal, 14.0);

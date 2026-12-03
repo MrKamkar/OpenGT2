@@ -5,6 +5,7 @@ import {
   type GtdbRegionVariant,
   selectDefaultGtdbVariant,
 } from '../../formats/gtdb';
+import type { RaceOpponentCandidate } from '../../game';
 import { type DynoCurveResult } from '../../physics';
 import {
   CHASE_CAMERA_PRESETS,
@@ -112,6 +113,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   const allTracks: readonly TrackAssetEntry[] = assetRepository.trackAssetIndex.listTracks();
   let activeVariant = selectDefaultGtdbVariant(variants) ?? variants[0];
   let viewableCars: CarCatalogEntry[] = [];
+  let opponentCandidates: RaceOpponentCandidate[] = [];
   let selectedCar: CarCatalogEntry | null = null;
   let selectedBodyCode: string | null = null;
   let selectedTrackStem: string | null = allTracks[0]?.stem ?? null;
@@ -672,6 +674,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       bodyCode: selectedBodyCode,
       trackStem: selectedTrackStem,
       colorSlotIndex: selectedColorSlot,
+      opponentCandidates,
     });
   };
 
@@ -773,6 +776,15 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
         return;
       }
       viewableCars = filterViewerCars(result.entries, assetRepository.carAssetIndex, '');
+      opponentCandidates = [];
+      for (const entry of viewableCars) {
+        const bodies = buildCarBodyOptions(entry, assetRepository.carAssetIndex);
+        const dayBody = bodies.find((b) => b.hasDay);
+        if (dayBody !== undefined) {
+          opponentCandidates.push({ carEntry: entry, bodyCode: dayBody.bodyCode });
+        }
+      }
+      session.setOpponentCandidates(opponentCandidates);
       const initial = findInitialViewableCar(viewableCars, assetRepository.carAssetIndex);
       if (initial !== null) {
         selectCarEntry(initial, false);

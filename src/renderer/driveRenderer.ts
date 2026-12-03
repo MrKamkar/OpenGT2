@@ -1,11 +1,13 @@
 import { type CarModel } from '../formats/car';
-import { type IndexedImage, decodeIndexedImageToRgba } from '../formats/ps1';
+import { type IndexedImage } from '../formats/ps1';
 import type { TrackModel } from '../formats/track';
 import type { VehiclePose } from '../physics';
+import {
+  CarGpuSlot,
+  computeCarVisualBottomY,
+} from './carGpuSlot';
 import type { RenderMode, SetCarOptions, WebGL2CarRendererContext } from './carRenderer';
-import { extractFrustumPlanes, isTrackBoxInFrustum } from './frustum';
-import { HdCarTextureArray } from './hdPipeline';
-import { type IndexedTextureHandle, uploadIndexedTexture } from './indexedTexture';
+import { type FrustumPlanes, extractFrustumPlanes, isTrackBoxInFrustum } from './frustum';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { CarRenderMesh } from './mesh';
 import {
@@ -22,7 +24,6 @@ import {
   DEFAULT_PS1_DISPLAY_ASPECT,
   DEFAULT_PS1_HEIGHT,
   DEFAULT_PS1_WIDTH,
-  buildStackedCarPaletteImage,
   computeLetterboxViewport,
   getPaletteRowOffsetForSlot,
 } from './ps1Math';
@@ -45,14 +46,12 @@ import {
   pollGlError,
 } from './types';
 import {
-  CAR_WHEEL_CDP_PALETTE_INDEX,
   type DriveWheelRenderTuple,
   buildWheelLocalMatrix,
-  buildWheelMeshData,
-  computeWheelArchMaxUpJounce,
   computeWheelCenterLateralX,
-  hasCdpWheelPalette,
 } from './wheelMesh';
+
+export { computeCarVisualBottomY };
 
 export type WebGL2DriveRendererContext = WebGL2TrackRendererContext & WebGL2CarRendererContext;
 
@@ -74,6 +73,21 @@ export const EMPTY_DRIVE_RENDER_STATS: DriveRenderStats = Object.freeze({
 
 export interface DriveCameraLike {
   getViewProjectionMatrix(): Float32Array;
+  getPosition?(): readonly [number, number, number];
+}
+
+export interface DriveOpponentCarAsset {
+  readonly id: string;
+  readonly carModel: CarModel;
+  readonly colorSlotIndex: number;
+  readonly wheelFallbackTexture?: IndexedImage | null;
+}
+
+export interface DriveOpponentCarRenderInstance {
+  readonly id: string;
+  readonly pose: VehiclePose;
+  readonly comHeightMeters: number;
+  readonly wheelStates?: DriveWheelRenderTuple;
 }
 
 export interface DriveRendererOptions {
@@ -89,6 +103,7 @@ export interface DriveRendererOptions {
 export interface DriveRenderOptions extends TrackRenderOptions {
   readonly lodIndex?: number;
   readonly wheelStates?: DriveWheelRenderTuple;
+  readonly opponents?: readonly DriveOpponentCarRenderInstance[];
 }
 
 const HD_TRACK_VERTEX_SHADER = `#version 300 es
@@ -578,32 +593,23 @@ void main() {
 }
 `;
 
-/**
- * Returns the lowest local Y coordinate (meters) of the rendered `CarModel` tyre bottoms
- * (`min(wheel.y - radius)`), falling back to LOD `boundingBox.low.y` scaled by `2^(lod.scale - 16)`
- * only when no valid wheels are present. Aligning this coordinate with `pose.position.y - comHeightMeters`
- * places visible tyres flush on the road while preserving `.cdo` body ground clearance (`M9.17`).
- */
-export function computeCarVisualBottomY(carModel: CarModel, lodIndex = 0): number {
-  let minWheelBottom = Infinity;
-  for (const wheel of carModel.wheels) {
-    if (wheel.radiusMeters > 0.05 && Number.isFinite(wheel.positionMeters.y)) {
-      const bottom = wheel.positionMeters.y - wheel.radiusMeters;
-      if (bottom < minWheelBottom) {
-        minWheelBottom = bottom;
-      }
+/** Bounding sphere radius (m) for fast frustum culling of opponent vehicles. */
+const OPPONENT_CULL_RADIUS_METERS = 3.5;
+
+function isSphereInFrustum(
+  planes: FrustumPlanes,
+  cx: number,
+  cy: number,
+  cz: number,
+  radius: number,
+): boolean {
+  for (let i = 0; i < 6; i += 1) {
+    const plane = planes[i]!;
+    if (plane[0] * cx + plane[1] * cy + plane[2] * cz + plane[3] < -radius) {
+      return false;
     }
   }
-  if (Number.isFinite(minWheelBottom)) {
-    return minWheelBottom;
-  }
-
-  const lod = carModel.lods[lodIndex] ?? carModel.lods[0];
-  if (lod !== undefined && Number.isFinite(lod.boundingBox.low.y)) {
-    return (lod.boundingBox.low.y * lod.vertexScale) / PS1_FIXED_POINT_SCALE;
-  }
-
-  return 0;
+  return true;
 }
 
 /**
@@ -729,24 +735,11 @@ export class DriveRenderer {
   private trackAtlas: TrackTextureGpuAtlas | null = null;
   private visibleMask = new Uint8Array(0);
 
-  private carModel: CarModel | null = null;
+  private carSlot: CarGpuSlot<WebGL2DriveRendererContext> | null = null;
   private carLodIndex = 0;
   private carColorSlotIndex = 0;
-  private carVisualBottomY = 0;
-  private carWheelArchMaxUpJounce: readonly [number, number, number, number] = [
-    0.035, 0.035, 0.035, 0.035,
-  ];
-  private carMesh: CarRenderMesh | null = null;
-  private frontWheelMesh: CarRenderMesh | null = null;
-  private rearWheelMesh: CarRenderMesh | null = null;
-  private carUsesCdpWheelPalette = false;
-  private carPs1Tex: IndexedTextureHandle | null = null;
-  private carHdTex: HdCarTextureArray | null = null;
-  private carHdTexDirty = false;
-  private wheelFallbackImage: IndexedImage | null = null;
-  private wheelFallbackPs1Tex: IndexedTextureHandle | null = null;
-  private wheelFallbackHdTex: WebGLTexture | null = null;
-  private wheelFallbackHdTexDirty = false;
+  private pendingWheelFallbackImage: IndexedImage | null = null;
+  private readonly opponentSlots = new Map<string, CarGpuSlot<WebGL2DriveRendererContext>>();
 
   private lastStats: DriveRenderStats = EMPTY_DRIVE_RENDER_STATS;
   private disposed = false;
@@ -889,180 +882,76 @@ export class DriveRenderer {
     const lodIndex = options.lodIndex ?? 0;
     const colorSlotIndex = options.colorSlotIndex ?? carModel.texture?.colorSlotIndex ?? 0;
 
-    if (carModel.texture !== null) {
-      getPaletteRowOffsetForSlot(colorSlotIndex, carModel.texture.source.colorCount);
-    }
-
-    const nextMesh = CarRenderMesh.fromCarModel(this.gl, carModel, lodIndex);
-    const usesCdpWheelPalette = hasCdpWheelPalette(carModel, colorSlotIndex);
-    const rimPaletteIdx = usesCdpWheelPalette ? CAR_WHEEL_CDP_PALETTE_INDEX : 0;
-    let nextFrontWheelMesh: CarRenderMesh | null = null;
-    let nextRearWheelMesh: CarRenderMesh | null = null;
-    let nextPs1Tex: IndexedTextureHandle | null = null;
-    let nextHdTex: HdCarTextureArray | null = null;
-
-    try {
-      if (carModel.wheels.length >= 4) {
-        const frontSpec = carModel.wheels[0]!;
-        const rearSpec = carModel.wheels[2]!;
-        nextFrontWheelMesh = new CarRenderMesh(
-          this.gl,
-          buildWheelMeshData(frontSpec.radiusMeters, frontSpec.widthMeters, rimPaletteIdx),
-        );
-        nextRearWheelMesh = new CarRenderMesh(
-          this.gl,
-          buildWheelMeshData(rearSpec.radiusMeters, rearSpec.widthMeters, rimPaletteIdx),
-        );
-      }
-
-      if (carModel.texture !== null) {
-        const stacked = buildStackedCarPaletteImage(
-          carModel.texture.source,
-          carModel.texture.emptyEntryFallback,
-        );
-        nextPs1Tex = uploadIndexedTexture(this.gl, stacked, {
-          transparencyMode: 'transparent-zero',
-        });
-
-        if (this.mode === 'hd') {
-          nextHdTex = new HdCarTextureArray(
-            this.gl,
-            carModel.texture.source,
-            colorSlotIndex,
-            carModel.texture.emptyEntryFallback,
-          );
-        }
-      }
-    } catch (error) {
-      nextMesh.dispose();
-      nextFrontWheelMesh?.dispose();
-      nextRearWheelMesh?.dispose();
-      nextPs1Tex?.dispose();
-      nextHdTex?.dispose();
-      throw error;
-    }
+    const nextSlot = new CarGpuSlot(this.gl, carModel, this.mode, {
+      lodIndex,
+      colorSlotIndex,
+      enableDistanceLod: false,
+      wheelFallbackTexture: this.pendingWheelFallbackImage,
+    });
 
     this.releaseCarResources();
-    this.carModel = carModel;
+    this.carSlot = nextSlot;
     this.carLodIndex = lodIndex;
     this.carColorSlotIndex = colorSlotIndex;
-    this.carVisualBottomY = computeCarVisualBottomY(carModel, lodIndex);
-    this.carWheelArchMaxUpJounce = computeWheelArchMaxUpJounce(carModel, lodIndex);
-    this.carMesh = nextMesh;
-    this.frontWheelMesh = nextFrontWheelMesh;
-    this.rearWheelMesh = nextRearWheelMesh;
-    this.carUsesCdpWheelPalette = usesCdpWheelPalette;
-    this.carPs1Tex = nextPs1Tex;
-    this.carHdTex = nextHdTex;
-    this.carHdTexDirty = this.mode !== 'hd' && carModel.texture !== null;
   }
 
   public setWheelFallbackTexture(image: IndexedImage | null): void {
     if (this.disposed) {
       throw new Error('Cannot setWheelFallbackTexture on a disposed DriveRenderer.');
     }
-
-    let nextPs1Tex: IndexedTextureHandle | null = null;
-    let nextHdTex: WebGLTexture | null = null;
-    try {
-      if (image !== null) {
-        nextPs1Tex = uploadIndexedTexture(this.gl, image, {
-          transparencyMode: 'transparent-zero',
-        });
-        if (this.mode === 'hd') {
-          nextHdTex = this.createWheelFallbackHdTexture(image);
-        }
-      }
-    } catch (error) {
-      nextPs1Tex?.dispose();
-      if (nextHdTex !== null) {
-        this.gl.deleteTexture(nextHdTex);
-      }
-      throw error;
-    }
-
-    this.releaseWheelFallbackResources();
-    this.wheelFallbackImage = image;
-    this.wheelFallbackPs1Tex = nextPs1Tex;
-    this.wheelFallbackHdTex = nextHdTex;
-    this.wheelFallbackHdTexDirty = image !== null && nextHdTex === null;
-  }
-
-  private createWheelFallbackHdTexture(image: IndexedImage): WebGLTexture {
-    const gl = this.gl;
-    const rgba = decodeIndexedImageToRgba(image, 0, {
-      transparencyMode: 'transparent-zero',
-    });
-    const tex = gl.createTexture();
-    if (tex === null) {
-      throw new Error('Failed to create fallback wheel HD texture array.');
-    }
-    try {
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texImage3D(
-        gl.TEXTURE_2D_ARRAY,
-        0,
-        gl.RGBA8,
-        rgba.width,
-        rgba.height,
-        1,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        rgba.rgba,
-      );
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-      return tex;
-    } catch (error) {
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-      gl.deleteTexture(tex);
-      throw error;
-    }
+    this.pendingWheelFallbackImage = image;
+    this.carSlot?.setWheelFallbackTexture(image, this.mode);
   }
 
   public setPaintSlot(colorSlotIndex: number): void {
     if (this.disposed) {
       throw new Error('Cannot setPaintSlot on a disposed DriveRenderer.');
     }
-    if (this.carModel === null || this.carModel.texture === null) {
-      this.carColorSlotIndex = colorSlotIndex;
-      return;
-    }
-    getPaletteRowOffsetForSlot(colorSlotIndex, this.carModel.texture.source.colorCount);
     this.carColorSlotIndex = colorSlotIndex;
-    if (this.mode === 'hd') {
-      this.syncHdCarTextureSlot();
-    } else {
-      this.carHdTexDirty = true;
+    this.carSlot?.setPaintSlot(colorSlotIndex, this.mode);
+  }
+
+  /**
+   * Replaces the active opponent GPU slots (authentic `CDO`/`CDP` models + wheels with distance-based LOD0/1/2).
+   * Rolls back cleanly on any allocation error so zero GPU resources leak.
+   */
+  public setOpponentCars(opponents: readonly DriveOpponentCarAsset[]): void {
+    if (this.disposed) {
+      throw new Error('Cannot setOpponentCars on a disposed DriveRenderer.');
+    }
+    const nextSlots = new Map<string, CarGpuSlot<WebGL2DriveRendererContext>>();
+    try {
+      for (const opp of opponents) {
+        const slot = new CarGpuSlot(this.gl, opp.carModel, this.mode, {
+          lodIndex: 0,
+          colorSlotIndex: opp.colorSlotIndex,
+          enableDistanceLod: true,
+          wheelFallbackTexture: opp.wheelFallbackTexture ?? null,
+        });
+        nextSlots.set(opp.id, slot);
+      }
+    } catch (error) {
+      for (const slot of nextSlots.values()) {
+        slot.dispose();
+      }
+      throw error;
+    }
+
+    this.clearOpponentCars();
+    for (const [id, slot] of nextSlots) {
+      this.opponentSlots.set(id, slot);
     }
   }
 
-  private syncHdCarTextureSlot(): void {
-    const binding = this.carModel?.texture;
-    if (binding === null || binding === undefined) {
-      return;
+  public clearOpponentCars(): void {
+    for (const slot of this.opponentSlots.values()) {
+      slot.dispose();
     }
-    if (this.carHdTex === null) {
-      this.carHdTex = new HdCarTextureArray(
-        this.gl,
-        binding.source,
-        this.carColorSlotIndex,
-        binding.emptyEntryFallback,
-      );
-      this.carHdTexDirty = false;
-      return;
-    }
-    this.carHdTex.updatePaintSlot(
-      binding.source,
-      this.carColorSlotIndex,
-      binding.emptyEntryFallback,
-    );
-    this.carHdTexDirty = false;
+    this.opponentSlots.clear();
+  }
+
+  public getOpponentCarCount(): number {
+    return this.opponentSlots.size;
   }
 
   public render(
@@ -1076,7 +965,7 @@ export class DriveRenderer {
     if (this.disposed) {
       throw new Error('Cannot render with a disposed DriveRenderer.');
     }
-    if (this.trackModel === null && this.carModel === null) {
+    if (this.trackModel === null && this.carSlot === null) {
       this.lastStats = EMPTY_DRIVE_RENDER_STATS;
       return this.lastStats;
     }
@@ -1084,11 +973,15 @@ export class DriveRenderer {
     const safeW = Math.max(1, Math.floor(viewportWidth));
     const safeH = Math.max(1, Math.floor(viewportHeight));
     const viewProj = camera.getViewProjectionMatrix();
+    const planes = extractFrustumPlanes(viewProj);
+    const camPos =
+      typeof camera.getPosition === 'function'
+        ? camera.getPosition()
+        : ([carPose.position.x, carPose.position.y, carPose.position.z] as const);
 
     let visibleCount = 0;
     let totalSegments = 0;
     if (this.trackModel !== null) {
-      const planes = extractFrustumPlanes(viewProj);
       const segments = this.trackModel.segments;
       totalSegments = segments.length;
       if (this.visibleMask.length !== totalSegments) {
@@ -1105,14 +998,13 @@ export class DriveRenderer {
       }
     }
 
-    const modelMatrix = buildCarWorldModelMatrix(carPose, comHeightMeters, this.carVisualBottomY);
-    const carMvp = multiplyMat4(viewProj, modelMatrix);
-
     if (this.mode === 'ps1') {
       return this.renderPs1(
         viewProj,
-        modelMatrix,
-        carMvp,
+        planes,
+        camPos,
+        carPose,
+        comHeightMeters,
         safeW,
         safeH,
         visibleCount,
@@ -1122,8 +1014,10 @@ export class DriveRenderer {
     }
     return this.renderHd(
       viewProj,
-      modelMatrix,
-      carMvp,
+      planes,
+      camPos,
+      carPose,
+      comHeightMeters,
       safeW,
       safeH,
       visibleCount,
@@ -1146,10 +1040,273 @@ export class DriveRenderer {
     program.setInt('u_paletteTex', 1);
   }
 
+  private drawCarSlotHd(
+    slot: CarGpuSlot<WebGL2DriveRendererContext>,
+    mesh: CarRenderMesh,
+    viewProj: Float32Array,
+    pose: VehiclePose,
+    comHeightMeters: number,
+    wheelStates: DriveWheelRenderTuple | undefined,
+    safeW: number,
+    safeH: number,
+    wireframe: boolean,
+  ): { readonly drawCalls: number; readonly renderedTriangles: number } {
+    const gl = this.gl;
+    let drawCalls = 0;
+    let renderedTriangles = 0;
+
+    const hdTex = slot.ensureHdTexture();
+    const carModelMat = buildCarWorldModelMatrix(pose, comHeightMeters, slot.visualBottomY);
+    const carMvp = multiplyMat4(viewProj, carModelMat);
+
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.BLEND);
+
+    this.hdCarProgram.use();
+    this.hdCarProgram.setMat4('u_mvp', carMvp);
+    this.hdCarProgram.setMat4('u_model', carModelMat);
+    this.hdCarProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
+    this.hdCarProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
+
+    if (hdTex !== null) {
+      this.hdCarProgram.setInt('u_hasTexture', 1);
+      this.hdCarProgram.setVec2('u_texSize', hdTex.width, hdTex.height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex.texture);
+      this.hdCarProgram.setInt('u_carTexArray', 0);
+    } else {
+      this.hdCarProgram.setInt('u_hasTexture', 0);
+      this.hdCarProgram.setVec2('u_texSize', 1, 1);
+    }
+
+    mesh.drawBatches();
+    drawCalls += mesh.data.batches.length;
+    renderedTriangles += Math.floor(mesh.data.indicesUint16.length / 3);
+
+    const wheelTransforms: { readonly mesh: CarRenderMesh; readonly mvp: Float32Array }[] = [];
+    if (
+      slot.frontWheelMesh !== null &&
+      slot.rearWheelMesh !== null &&
+      slot.carModel.wheels.length >= 4
+    ) {
+      if (!slot.usesCdpWheelPalette) {
+        const fallbackImg = slot.getWheelFallbackImage();
+        const fallbackTex = slot.ensureWheelFallbackHdTex();
+        if (fallbackImg !== null && fallbackTex !== null) {
+          this.hdCarProgram.setInt('u_hasTexture', 1);
+          this.hdCarProgram.setVec2('u_texSize', fallbackImg.width, fallbackImg.height);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, fallbackTex);
+          this.hdCarProgram.setInt('u_carTexArray', 0);
+        } else {
+          this.hdCarProgram.setInt('u_hasTexture', 0);
+        }
+      }
+
+      for (let wi = 0; wi < 4; wi += 1) {
+        const wSpec = slot.carModel.wheels[wi]!;
+        const wMesh = wSpec.axle === 'front' ? slot.frontWheelMesh : slot.rearWheelMesh;
+        const wState = wheelStates?.[wi];
+        const centerX = computeWheelCenterLateralX(wSpec);
+        const restY = wSpec.positionMeters.y;
+        const maxUp = slot.wheelArchMaxUpJounce[wi] ?? 0.035;
+        const suspY = Math.max(-0.09, Math.min(maxUp, wState?.suspensionDeltaMeters ?? 0));
+        const localMat = buildWheelLocalMatrix(
+          { x: centerX, y: restY + suspY, z: wSpec.positionMeters.z },
+          wSpec.side === 'left',
+          wSpec.axle === 'front' ? (wState?.steerAngleRad ?? 0) : 0,
+          wState?.spinAngleRad ?? 0,
+        );
+        const wheelModelMat = multiplyMat4(carModelMat, localMat);
+        const wheelMvp = multiplyMat4(viewProj, wheelModelMat);
+        if (wireframe) {
+          wheelTransforms.push({ mesh: wMesh, mvp: wheelMvp });
+        }
+
+        this.hdCarProgram.setMat4('u_mvp', wheelMvp);
+        this.hdCarProgram.setMat4('u_model', wheelModelMat);
+        this.hdCarProgram.setFloat('u_vertexScale', wMesh.data.vertexScale);
+        wMesh.drawBatches();
+        drawCalls += wMesh.data.batches.length;
+        renderedTriangles += wMesh.data.triangleCount;
+      }
+    }
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+
+    if (wireframe) {
+      this.carWireframeProgram.use();
+      this.carWireframeProgram.setMat4('u_mvp', carMvp);
+      this.carWireframeProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
+      this.carWireframeProgram.setVec2('u_internalRes', safeW, safeH);
+      this.carWireframeProgram.setInt('u_vertexSnap', 0);
+      this.carWireframeProgram.setVec4('u_wireColor', 0.95, 0.75, 0.2, 1.0);
+      mesh.drawWireframe();
+      drawCalls += 1;
+
+      for (const wt of wheelTransforms) {
+        this.carWireframeProgram.setMat4('u_mvp', wt.mvp);
+        this.carWireframeProgram.setFloat('u_vertexScale', wt.mesh.data.vertexScale);
+        wt.mesh.drawWireframe();
+        drawCalls += 1;
+      }
+    }
+
+    return { drawCalls, renderedTriangles };
+  }
+
+  private drawCarSlotPs1(
+    slot: CarGpuSlot<WebGL2DriveRendererContext>,
+    mesh: CarRenderMesh,
+    viewProj: Float32Array,
+    pose: VehiclePose,
+    comHeightMeters: number,
+    wheelStates: DriveWheelRenderTuple | undefined,
+    vertexSnap: boolean,
+    affineMapping: boolean,
+    dithering: boolean,
+    quantize15: boolean,
+    wireframe: boolean,
+  ): { readonly drawCalls: number; readonly renderedTriangles: number } {
+    const gl = this.gl;
+    let drawCalls = 0;
+    let renderedTriangles = 0;
+
+    const carModelMat = buildCarWorldModelMatrix(pose, comHeightMeters, slot.visualBottomY);
+    const carMvp = multiplyMat4(viewProj, carModelMat);
+
+    gl.depthMask(true);
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthFunc(gl.LEQUAL);
+    gl.disable(gl.BLEND);
+
+    const paletteRowOffset =
+      slot.carModel.texture !== null
+        ? getPaletteRowOffsetForSlot(
+            slot.getColorSlotIndex(),
+            slot.carModel.texture.source.colorCount,
+          )
+        : 0;
+
+    this.ps1CarProgram.use();
+    this.ps1CarProgram.setMat4('u_mvp', carMvp);
+    this.ps1CarProgram.setMat4('u_model', carModelMat);
+    this.ps1CarProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
+    this.ps1CarProgram.setVec2('u_internalRes', this.ps1Width, this.ps1Height);
+    this.ps1CarProgram.setInt('u_vertexSnap', vertexSnap ? 1 : 0);
+    this.ps1CarProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
+    this.ps1CarProgram.setInt('u_paletteRowOffset', paletteRowOffset);
+    this.ps1CarProgram.setInt('u_affineMapping', affineMapping ? 1 : 0);
+    this.ps1CarProgram.setInt('u_dithering', dithering ? 1 : 0);
+    this.ps1CarProgram.setInt('u_quantize15', quantize15 ? 1 : 0);
+
+    if (slot.ps1Tex !== null) {
+      this.ps1CarProgram.setInt('u_hasTexture', 1);
+      this.ps1CarProgram.setIVec2('u_texSize', slot.ps1Tex.width, slot.ps1Tex.height);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, slot.ps1Tex.indexTex);
+      this.ps1CarProgram.setInt('u_indexTex', 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, slot.ps1Tex.paletteTex);
+      this.ps1CarProgram.setInt('u_paletteTex', 1);
+    } else {
+      this.ps1CarProgram.setInt('u_hasTexture', 0);
+      this.ps1CarProgram.setIVec2('u_texSize', 1, 1);
+    }
+
+    mesh.drawBatches();
+    drawCalls += mesh.data.batches.length;
+    renderedTriangles += Math.floor(mesh.data.indicesUint16.length / 3);
+
+    const wheelTransforms: { readonly mesh: CarRenderMesh; readonly mvp: Float32Array }[] = [];
+    if (
+      slot.frontWheelMesh !== null &&
+      slot.rearWheelMesh !== null &&
+      slot.carModel.wheels.length >= 4
+    ) {
+      if (!slot.usesCdpWheelPalette) {
+        const fallbackPs1Tex = slot.getWheelFallbackPs1Tex();
+        if (fallbackPs1Tex !== null) {
+          this.ps1CarProgram.setInt('u_hasTexture', 1);
+          this.ps1CarProgram.setInt('u_paletteRowOffset', 0);
+          this.ps1CarProgram.setIVec2('u_texSize', fallbackPs1Tex.width, fallbackPs1Tex.height);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, fallbackPs1Tex.indexTex);
+          this.ps1CarProgram.setInt('u_indexTex', 0);
+
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, fallbackPs1Tex.paletteTex);
+          this.ps1CarProgram.setInt('u_paletteTex', 1);
+        } else {
+          this.ps1CarProgram.setInt('u_hasTexture', 0);
+        }
+      }
+
+      for (let wi = 0; wi < 4; wi += 1) {
+        const wSpec = slot.carModel.wheels[wi]!;
+        const wMesh = wSpec.axle === 'front' ? slot.frontWheelMesh : slot.rearWheelMesh;
+        const wState = wheelStates?.[wi];
+        const centerX = computeWheelCenterLateralX(wSpec);
+        const restY = wSpec.positionMeters.y;
+        const maxUp = slot.wheelArchMaxUpJounce[wi] ?? 0.035;
+        const suspY = Math.max(-0.09, Math.min(maxUp, wState?.suspensionDeltaMeters ?? 0));
+        const localMat = buildWheelLocalMatrix(
+          { x: centerX, y: restY + suspY, z: wSpec.positionMeters.z },
+          wSpec.side === 'left',
+          wSpec.axle === 'front' ? (wState?.steerAngleRad ?? 0) : 0,
+          wState?.spinAngleRad ?? 0,
+        );
+        const wheelModelMat = multiplyMat4(carModelMat, localMat);
+        const wheelMvp = multiplyMat4(viewProj, wheelModelMat);
+        if (wireframe) {
+          wheelTransforms.push({ mesh: wMesh, mvp: wheelMvp });
+        }
+
+        this.ps1CarProgram.setMat4('u_mvp', wheelMvp);
+        this.ps1CarProgram.setMat4('u_model', wheelModelMat);
+        this.ps1CarProgram.setFloat('u_vertexScale', wMesh.data.vertexScale);
+        wMesh.drawBatches();
+        drawCalls += wMesh.data.batches.length;
+        renderedTriangles += wMesh.data.triangleCount;
+      }
+    }
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    if (wireframe) {
+      this.carWireframeProgram.use();
+      this.carWireframeProgram.setMat4('u_mvp', carMvp);
+      this.carWireframeProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
+      this.carWireframeProgram.setVec2('u_internalRes', this.ps1Width, this.ps1Height);
+      this.carWireframeProgram.setInt('u_vertexSnap', vertexSnap ? 1 : 0);
+      this.carWireframeProgram.setVec4('u_wireColor', 0.95, 0.75, 0.2, 1.0);
+      mesh.drawWireframe();
+      drawCalls += 1;
+
+      for (const wt of wheelTransforms) {
+        this.carWireframeProgram.setMat4('u_mvp', wt.mvp);
+        this.carWireframeProgram.setFloat('u_vertexScale', wt.mesh.data.vertexScale);
+        wt.mesh.drawWireframe();
+        drawCalls += 1;
+      }
+    }
+
+    return { drawCalls, renderedTriangles };
+  }
+
   private renderHd(
     viewProj: Float32Array,
-    carModelMat: Float32Array,
-    carMvp: Float32Array,
+    planes: FrustumPlanes,
+    camPos: readonly [number, number, number],
+    carPose: VehiclePose,
+    comHeightMeters: number,
     safeW: number,
     safeH: number,
     visibleCount: number,
@@ -1176,6 +1333,7 @@ export class DriveRenderer {
 
     let drawCalls = 0;
     let renderedTriangles = 0;
+    const wireframe = options.wireframe === true;
 
     // Pass 1: Track into shared depth-tested FBO
     if (this.trackMesh !== null && this.trackAtlas !== null) {
@@ -1191,7 +1349,7 @@ export class DriveRenderer {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
 
-      if (options.wireframe === true) {
+      if (wireframe) {
         this.trackWireframeProgram.use();
         this.trackWireframeProgram.setMat4('u_viewProj', viewProj);
         this.trackWireframeProgram.setVec2('u_internalRes', safeW, safeH);
@@ -1201,116 +1359,55 @@ export class DriveRenderer {
       }
     }
 
-    // Pass 2: Car into the exact same FBO and depth buffer
-    if (this.carMesh !== null) {
-      if (this.carModel?.texture !== null && this.carModel?.texture !== undefined) {
-        if (this.carHdTex === null || this.carHdTexDirty) {
-          this.syncHdCarTextureSlot();
-        }
+    // Pass 2: Player car + visible frustum-culled opponent cars into the exact same FBO & depth buffer
+    if (this.carSlot !== null) {
+      const playerMesh = this.carSlot.getPrimaryMesh();
+      if (playerMesh !== null) {
+        const res = this.drawCarSlotHd(
+          this.carSlot,
+          playerMesh,
+          viewProj,
+          carPose,
+          comHeightMeters,
+          options.wheelStates,
+          safeW,
+          safeH,
+          wireframe,
+        );
+        drawCalls += res.drawCalls;
+        renderedTriangles += res.renderedTriangles;
       }
+    }
 
-      gl.depthMask(true);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LEQUAL);
-      gl.disable(gl.BLEND);
-
-      this.hdCarProgram.use();
-      this.hdCarProgram.setMat4('u_mvp', carMvp);
-      this.hdCarProgram.setMat4('u_model', carModelMat);
-      this.hdCarProgram.setFloat('u_vertexScale', this.carMesh.data.vertexScale);
-      this.hdCarProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
-
-      if (this.carHdTex !== null) {
-        this.hdCarProgram.setInt('u_hasTexture', 1);
-        this.hdCarProgram.setVec2('u_texSize', this.carHdTex.width, this.carHdTex.height);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.carHdTex.texture);
-        this.hdCarProgram.setInt('u_carTexArray', 0);
-      } else {
-        this.hdCarProgram.setInt('u_hasTexture', 0);
-        this.hdCarProgram.setVec2('u_texSize', 1, 1);
-      }
-
-      this.carMesh.drawBatches();
-      drawCalls += this.carMesh.data.batches.length;
-      renderedTriangles += Math.floor(this.carMesh.data.indicesUint16.length / 3);
-
-      const wheelTransforms: { readonly mesh: CarRenderMesh; readonly mvp: Float32Array }[] = [];
-      if (
-        this.carModel !== null &&
-        this.frontWheelMesh !== null &&
-        this.rearWheelMesh !== null &&
-        this.carModel.wheels.length >= 4
-      ) {
-        if (!this.carUsesCdpWheelPalette) {
-          if (this.wheelFallbackImage !== null) {
-            if (this.wheelFallbackHdTex === null || this.wheelFallbackHdTexDirty) {
-              if (this.wheelFallbackHdTex !== null) {
-                gl.deleteTexture(this.wheelFallbackHdTex);
-              }
-              this.wheelFallbackHdTex = this.createWheelFallbackHdTexture(this.wheelFallbackImage);
-              this.wheelFallbackHdTexDirty = false;
-            }
-            this.hdCarProgram.setInt('u_hasTexture', 1);
-            this.hdCarProgram.setVec2(
-              'u_texSize',
-              this.wheelFallbackImage.width,
-              this.wheelFallbackImage.height,
-            );
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.wheelFallbackHdTex);
-            this.hdCarProgram.setInt('u_carTexArray', 0);
-          } else {
-            this.hdCarProgram.setInt('u_hasTexture', 0);
-          }
+    if (options.opponents !== undefined && this.opponentSlots.size > 0) {
+      for (let i = 0; i < options.opponents.length; i += 1) {
+        const opp = options.opponents[i]!;
+        const slot = this.opponentSlots.get(opp.id);
+        if (slot === undefined) {
+          continue;
         }
-
-        for (let wi = 0; wi < 4; wi += 1) {
-          const wSpec = this.carModel.wheels[wi]!;
-          const wMesh = wSpec.axle === 'front' ? this.frontWheelMesh : this.rearWheelMesh;
-          const wState = options.wheelStates?.[wi];
-          const centerX = computeWheelCenterLateralX(wSpec);
-          const restY = wSpec.positionMeters.y;
-          const maxUp = this.carWheelArchMaxUpJounce[wi] ?? 0.035;
-          const suspY = Math.max(-0.09, Math.min(maxUp, wState?.suspensionDeltaMeters ?? 0));
-          const localMat = buildWheelLocalMatrix(
-            { x: centerX, y: restY + suspY, z: wSpec.positionMeters.z },
-            wSpec.side === 'left',
-            wSpec.axle === 'front' ? (wState?.steerAngleRad ?? 0) : 0,
-            wState?.spinAngleRad ?? 0,
-          );
-          const wheelModelMat = multiplyMat4(carModelMat, localMat);
-          const wheelMvp = multiplyMat4(viewProj, wheelModelMat);
-          wheelTransforms.push({ mesh: wMesh, mvp: wheelMvp });
-
-          this.hdCarProgram.setMat4('u_mvp', wheelMvp);
-          this.hdCarProgram.setMat4('u_model', wheelModelMat);
-          this.hdCarProgram.setFloat('u_vertexScale', wMesh.data.vertexScale);
-          wMesh.drawBatches();
-          drawCalls += wMesh.data.batches.length;
-          renderedTriangles += wMesh.data.triangleCount;
+        const p = opp.pose.position;
+        if (!isSphereInFrustum(planes, p.x, p.y, p.z, OPPONENT_CULL_RADIUS_METERS)) {
+          continue;
         }
-      }
-
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-
-      if (options.wireframe === true) {
-        this.carWireframeProgram.use();
-        this.carWireframeProgram.setMat4('u_mvp', carMvp);
-        this.carWireframeProgram.setFloat('u_vertexScale', this.carMesh.data.vertexScale);
-        this.carWireframeProgram.setVec2('u_internalRes', safeW, safeH);
-        this.carWireframeProgram.setInt('u_vertexSnap', 0);
-        this.carWireframeProgram.setVec4('u_wireColor', 0.95, 0.75, 0.2, 1.0);
-        this.carMesh.drawWireframe();
-        drawCalls += 1;
-
-        for (const wt of wheelTransforms) {
-          this.carWireframeProgram.setMat4('u_mvp', wt.mvp);
-          this.carWireframeProgram.setFloat('u_vertexScale', wt.mesh.data.vertexScale);
-          wt.mesh.drawWireframe();
-          drawCalls += 1;
+        const dist = Math.hypot(p.x - camPos[0], p.y - camPos[1], p.z - camPos[2]);
+        const mesh = slot.getMeshForDistance(dist);
+        if (mesh === null) {
+          continue;
         }
+        const res = this.drawCarSlotHd(
+          slot,
+          mesh,
+          viewProj,
+          opp.pose,
+          opp.comHeightMeters,
+          opp.wheelStates,
+          safeW,
+          safeH,
+          wireframe,
+        );
+        drawCalls += res.drawCalls;
+        renderedTriangles += res.renderedTriangles;
       }
     }
 
@@ -1345,8 +1442,10 @@ export class DriveRenderer {
 
   private renderPs1(
     viewProj: Float32Array,
-    carModelMat: Float32Array,
-    carMvp: Float32Array,
+    planes: FrustumPlanes,
+    camPos: readonly [number, number, number],
+    carPose: VehiclePose,
+    comHeightMeters: number,
     safeW: number,
     safeH: number,
     visibleCount: number,
@@ -1362,6 +1461,7 @@ export class DriveRenderer {
     const dithering = options.ps1Dithering ?? true;
     const quantize15 = options.ps1Quantize15Bit ?? dithering;
     const displayAspect = options.ps1DisplayAspect ?? this.ps1DisplayAspect;
+    const wireframe = options.wireframe === true;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.ps1Fbo);
     gl.viewport(0, 0, this.ps1Width, this.ps1Height);
@@ -1400,7 +1500,7 @@ export class DriveRenderer {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
 
-      if (options.wireframe === true) {
+      if (wireframe) {
         this.trackWireframeProgram.use();
         this.trackWireframeProgram.setMat4('u_viewProj', viewProj);
         this.trackWireframeProgram.setVec2('u_internalRes', this.ps1Width, this.ps1Height);
@@ -1410,128 +1510,59 @@ export class DriveRenderer {
       }
     }
 
-    // Pass 2: Car into the exact same PS1 FBO and depth buffer
-    if (this.carMesh !== null) {
-      gl.depthMask(true);
-      gl.enable(gl.DEPTH_TEST);
-      gl.depthFunc(gl.LEQUAL);
-      gl.disable(gl.BLEND);
-
-      const paletteRowOffset =
-        this.carModel?.texture !== null && this.carModel?.texture !== undefined
-          ? getPaletteRowOffsetForSlot(
-              this.carColorSlotIndex,
-              this.carModel.texture.source.colorCount,
-            )
-          : 0;
-
-      this.ps1CarProgram.use();
-      this.ps1CarProgram.setMat4('u_mvp', carMvp);
-      this.ps1CarProgram.setMat4('u_model', carModelMat);
-      this.ps1CarProgram.setFloat('u_vertexScale', this.carMesh.data.vertexScale);
-      this.ps1CarProgram.setVec2('u_internalRes', this.ps1Width, this.ps1Height);
-      this.ps1CarProgram.setInt('u_vertexSnap', vertexSnap ? 1 : 0);
-      this.ps1CarProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
-      this.ps1CarProgram.setInt('u_paletteRowOffset', paletteRowOffset);
-      this.ps1CarProgram.setInt('u_affineMapping', affineMapping ? 1 : 0);
-      this.ps1CarProgram.setInt('u_dithering', dithering ? 1 : 0);
-      this.ps1CarProgram.setInt('u_quantize15', quantize15 ? 1 : 0);
-
-      if (this.carPs1Tex !== null) {
-        this.ps1CarProgram.setInt('u_hasTexture', 1);
-        this.ps1CarProgram.setIVec2('u_texSize', this.carPs1Tex.width, this.carPs1Tex.height);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.carPs1Tex.indexTex);
-        this.ps1CarProgram.setInt('u_indexTex', 0);
-
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, this.carPs1Tex.paletteTex);
-        this.ps1CarProgram.setInt('u_paletteTex', 1);
-      } else {
-        this.ps1CarProgram.setInt('u_hasTexture', 0);
-        this.ps1CarProgram.setIVec2('u_texSize', 1, 1);
+    // Pass 2: Player car + visible frustum-culled opponent cars into the exact same PS1 FBO
+    if (this.carSlot !== null) {
+      const playerMesh = this.carSlot.getPrimaryMesh();
+      if (playerMesh !== null) {
+        const res = this.drawCarSlotPs1(
+          this.carSlot,
+          playerMesh,
+          viewProj,
+          carPose,
+          comHeightMeters,
+          options.wheelStates,
+          vertexSnap,
+          affineMapping,
+          dithering,
+          quantize15,
+          wireframe,
+        );
+        drawCalls += res.drawCalls;
+        renderedTriangles += res.renderedTriangles;
       }
+    }
 
-      this.carMesh.drawBatches();
-      drawCalls += this.carMesh.data.batches.length;
-      renderedTriangles += Math.floor(this.carMesh.data.indicesUint16.length / 3);
-
-      const wheelTransforms: { readonly mesh: CarRenderMesh; readonly mvp: Float32Array }[] = [];
-      if (
-        this.carModel !== null &&
-        this.frontWheelMesh !== null &&
-        this.rearWheelMesh !== null &&
-        this.carModel.wheels.length >= 4
-      ) {
-        if (!this.carUsesCdpWheelPalette) {
-          if (this.wheelFallbackPs1Tex !== null) {
-            this.ps1CarProgram.setInt('u_hasTexture', 1);
-            this.ps1CarProgram.setInt('u_paletteRowOffset', 0);
-            this.ps1CarProgram.setIVec2(
-              'u_texSize',
-              this.wheelFallbackPs1Tex.width,
-              this.wheelFallbackPs1Tex.height,
-            );
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, this.wheelFallbackPs1Tex.indexTex);
-            this.ps1CarProgram.setInt('u_indexTex', 0);
-
-            gl.activeTexture(gl.TEXTURE1);
-            gl.bindTexture(gl.TEXTURE_2D, this.wheelFallbackPs1Tex.paletteTex);
-            this.ps1CarProgram.setInt('u_paletteTex', 1);
-          } else {
-            this.ps1CarProgram.setInt('u_hasTexture', 0);
-          }
+    if (options.opponents !== undefined && this.opponentSlots.size > 0) {
+      for (let i = 0; i < options.opponents.length; i += 1) {
+        const opp = options.opponents[i]!;
+        const slot = this.opponentSlots.get(opp.id);
+        if (slot === undefined) {
+          continue;
         }
-
-        for (let wi = 0; wi < 4; wi += 1) {
-          const wSpec = this.carModel.wheels[wi]!;
-          const wMesh = wSpec.axle === 'front' ? this.frontWheelMesh : this.rearWheelMesh;
-          const wState = options.wheelStates?.[wi];
-          const centerX = computeWheelCenterLateralX(wSpec);
-          const restY = wSpec.positionMeters.y;
-          const maxUp = this.carWheelArchMaxUpJounce[wi] ?? 0.035;
-          const suspY = Math.max(-0.09, Math.min(maxUp, wState?.suspensionDeltaMeters ?? 0));
-          const localMat = buildWheelLocalMatrix(
-            { x: centerX, y: restY + suspY, z: wSpec.positionMeters.z },
-            wSpec.side === 'left',
-            wSpec.axle === 'front' ? (wState?.steerAngleRad ?? 0) : 0,
-            wState?.spinAngleRad ?? 0,
-          );
-          const wheelModelMat = multiplyMat4(carModelMat, localMat);
-          const wheelMvp = multiplyMat4(viewProj, wheelModelMat);
-          wheelTransforms.push({ mesh: wMesh, mvp: wheelMvp });
-
-          this.ps1CarProgram.setMat4('u_mvp', wheelMvp);
-          this.ps1CarProgram.setMat4('u_model', wheelModelMat);
-          this.ps1CarProgram.setFloat('u_vertexScale', wMesh.data.vertexScale);
-          wMesh.drawBatches();
-          drawCalls += wMesh.data.batches.length;
-          renderedTriangles += wMesh.data.triangleCount;
+        const p = opp.pose.position;
+        if (!isSphereInFrustum(planes, p.x, p.y, p.z, OPPONENT_CULL_RADIUS_METERS)) {
+          continue;
         }
-      }
-
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-
-      if (options.wireframe === true) {
-        this.carWireframeProgram.use();
-        this.carWireframeProgram.setMat4('u_mvp', carMvp);
-        this.carWireframeProgram.setFloat('u_vertexScale', this.carMesh.data.vertexScale);
-        this.carWireframeProgram.setVec2('u_internalRes', this.ps1Width, this.ps1Height);
-        this.carWireframeProgram.setInt('u_vertexSnap', vertexSnap ? 1 : 0);
-        this.carWireframeProgram.setVec4('u_wireColor', 0.95, 0.75, 0.2, 1.0);
-        this.carMesh.drawWireframe();
-        drawCalls += 1;
-
-        for (const wt of wheelTransforms) {
-          this.carWireframeProgram.setMat4('u_mvp', wt.mvp);
-          this.carWireframeProgram.setFloat('u_vertexScale', wt.mesh.data.vertexScale);
-          wt.mesh.drawWireframe();
-          drawCalls += 1;
+        const dist = Math.hypot(p.x - camPos[0], p.y - camPos[1], p.z - camPos[2]);
+        const mesh = slot.getMeshForDistance(dist);
+        if (mesh === null) {
+          continue;
         }
+        const res = this.drawCarSlotPs1(
+          slot,
+          mesh,
+          viewProj,
+          opp.pose,
+          opp.comHeightMeters,
+          opp.wheelStates,
+          vertexSnap,
+          affineMapping,
+          dithering,
+          quantize15,
+          wireframe,
+        );
+        drawCalls += res.drawCalls;
+        renderedTriangles += res.renderedTriangles;
       }
     }
 
@@ -1803,28 +1834,8 @@ export class DriveRenderer {
   }
 
   private releaseCarResources(): void {
-    this.carMesh?.dispose();
-    this.carMesh = null;
-    this.frontWheelMesh?.dispose();
-    this.frontWheelMesh = null;
-    this.rearWheelMesh?.dispose();
-    this.rearWheelMesh = null;
-    this.carUsesCdpWheelPalette = false;
-    this.carPs1Tex?.dispose();
-    this.carPs1Tex = null;
-    this.carHdTex?.dispose();
-    this.carHdTex = null;
-    this.carHdTexDirty = false;
-  }
-
-  private releaseWheelFallbackResources(): void {
-    this.wheelFallbackPs1Tex?.dispose();
-    this.wheelFallbackPs1Tex = null;
-    if (this.wheelFallbackHdTex !== null) {
-      this.gl.deleteTexture(this.wheelFallbackHdTex);
-      this.wheelFallbackHdTex = null;
-    }
-    this.wheelFallbackHdTexDirty = false;
+    this.carSlot?.dispose();
+    this.carSlot = null;
   }
 
   public getLodIndex(): number {
@@ -1850,10 +1861,9 @@ export class DriveRenderer {
       (this.hdMsaaDepthRb !== null ? 1 : 0);
     const fboTexCount =
       (this.ps1ColorTex !== null ? 1 : 0) +
-      (this.hdResolveColorTex !== null ? 1 : 0) +
-      (this.wheelFallbackHdTex !== null ? 1 : 0);
+      (this.hdResolveColorTex !== null ? 1 : 0);
 
-    return addResourceCounts(
+    let counts = addResourceCounts(
       this.hdTrackProgram.getResourceCounts(),
       this.ps1TrackProgram.getResourceCounts(),
       this.hdCarProgram.getResourceCounts(),
@@ -1863,12 +1873,7 @@ export class DriveRenderer {
       this.presentProgram.getResourceCounts(),
       this.trackMesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.trackAtlas?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
-      this.carMesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
-      this.frontWheelMesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
-      this.rearWheelMesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
-      this.carPs1Tex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
-      this.carHdTex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
-      this.wheelFallbackPs1Tex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
+      this.carSlot?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       {
         programs: 0,
         vaos: 1,
@@ -1878,6 +1883,11 @@ export class DriveRenderer {
         renderbuffers: rbCount,
       },
     );
+
+    for (const slot of this.opponentSlots.values()) {
+      counts = addResourceCounts(counts, slot.getResourceCounts());
+    }
+    return counts;
   }
 
   public invalidateOnContextLost(): void {
@@ -1897,18 +1907,13 @@ export class DriveRenderer {
     this.trackMesh = null;
     this.trackAtlas = null;
     this.trackModel = null;
-    this.carMesh = null;
-    this.frontWheelMesh = null;
-    this.rearWheelMesh = null;
-    this.carUsesCdpWheelPalette = false;
-    this.carPs1Tex = null;
-    this.carHdTex = null;
-    this.carHdTexDirty = false;
-    this.wheelFallbackImage = null;
-    this.wheelFallbackPs1Tex = null;
-    this.wheelFallbackHdTex = null;
-    this.wheelFallbackHdTexDirty = false;
-    this.carModel = null;
+    this.carSlot?.invalidateOnContextLost();
+    this.carSlot = null;
+    this.pendingWheelFallbackImage = null;
+    for (const slot of this.opponentSlots.values()) {
+      slot.invalidateOnContextLost();
+    }
+    this.opponentSlots.clear();
   }
 
   public dispose(): void {
@@ -1918,12 +1923,11 @@ export class DriveRenderer {
     this.disposed = true;
     this.releaseTrackResources();
     this.releaseCarResources();
-    this.releaseWheelFallbackResources();
-    this.wheelFallbackImage = null;
+    this.clearOpponentCars();
+    this.pendingWheelFallbackImage = null;
     this.releasePs1Framebuffer();
     this.releaseHdFramebuffers();
     this.trackModel = null;
-    this.carModel = null;
     this.hdTrackProgram.dispose();
     this.ps1TrackProgram.dispose();
     this.hdCarProgram.dispose();

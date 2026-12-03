@@ -1386,4 +1386,209 @@ describe('DriveRenderer, AssetRepository collision upgrade, and DriveSession (M9
     glContext.dispose();
     expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
   });
+
+  it('runs 6-car Race mode (1 player + 5 AI) with 2x3 grid, fallback skip, stale-load guard, HD/PS1 multi-car rendering, and 0 leaked GPU resources (M10.5)', async () => {
+    const harness = createDriveGlHarness();
+    const glContext = new GlContext(harness.canvas, {
+      getDevicePixelRatio: () => 1,
+      createResizeObserver: () => ({ observe: () => {}, disconnect: () => {} }),
+    });
+
+    // Build a closed 8-segment flat loop track (circumference ~320 m, wide 24 m asphalt)
+    const loopSegs: SyntheticSegmentSpec[] = [];
+    const loopPts: readonly [number, number][] = [
+      [2560, 0],
+      [2560, 2560],
+      [2560, 5120],
+      [0, 7680],
+      [-2560, 5120],
+      [-2560, 2560],
+      [-2560, 0],
+      [0, -2560],
+    ];
+    for (let i = 0; i < loopPts.length; i += 1) {
+      const a = loopPts[i]!;
+      const b = loopPts[(i + 1) % loopPts.length]!;
+      const cx = Math.round((a[0] + b[0]) * 0.5);
+      const cy = Math.round((a[1] + b[1]) * 0.5);
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy);
+      const rx = (-dy / len) * 900; // ~14 m half-width
+      const ry = (dx / len) * 900;
+      const cellX = (cx >> 12) * 4096;
+      const cellY = (cy >> 12) * 4096;
+      loopSegs.push({
+        prevSegment: (i - 1 + loopPts.length) % loopPts.length,
+        nextSegment: (i + 1) % loopPts.length,
+        startRaw: [a[0], a[1], 0],
+        centerRaw: [cx, cy, 0],
+        subMesh0: {
+          localVertices: [
+            [Math.round(a[0] - rx - cellX), Math.round(a[1] - ry - cellY), 0],
+            [Math.round(b[0] - rx - cellX), Math.round(b[1] - ry - cellY), 0],
+            [Math.round(b[0] + rx - cellX), Math.round(b[1] + ry - cellY), 0],
+            [Math.round(a[0] + rx - cellX), Math.round(a[1] + ry - cellY), 0],
+          ],
+          polygons: [{ listIndex: 2, vertices: [0, 3, 2, 1], colors: [{ r: 90, g: 90, b: 90 }] }],
+        },
+        subMesh1: { localVertices: [], polygons: [] },
+      });
+    }
+    const loopTro = parseTro(buildSyntheticTro({ segments: loopSegs, uvEntries: [] }));
+    const loopPal = new Array<number>(16).fill(0x8000);
+    loopPal[1] = 0x7fff;
+    const loopTrp = parseTrp(
+      buildSyntheticTrp({
+        tims: [
+          {
+            pixelMode: 0,
+            clutPalettes: [loopPal],
+            clutVramX: 640,
+            clutVramY: 480,
+            imageVramX: 640,
+            imageVramY: 0,
+            imageVramWidth: 8,
+            imageHeight: 32,
+            pixelData: pack4BppPixels(32, 32, () => 1),
+          },
+        ],
+      }),
+    );
+    const closedTrack = buildTrackModel(loopTro, loopTrp, { includeCollision: true });
+
+    const playerModel = makeTestCarModel(0x001f);
+    const rivalModel = makeTestCarModel(0x03e0);
+    const entries: VolEntry[] = [
+      { path: 'carobj/ply00.cdo.gz', kind: 'file', address: 2048, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/bad01.cdo.gz', kind: 'file', address: 4096, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/ai001.cdo.gz', kind: 'file', address: 6144, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/ai002.cdo.gz', kind: 'file', address: 8192, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/ai003.cdo.gz', kind: 'file', address: 10240, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/ai004.cdo.gz', kind: 'file', address: 12288, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/ai005.cdo.gz', kind: 'file', address: 14336, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/loop_trk.tro.gz', kind: 'file', address: 16384, size: 100, unixTime: 0, isGzip: true },
+    ];
+
+    const deferredGate: { resolve: (() => void) | null } = { resolve: null };
+    let holdAiLoads = false;
+    const repo = new AssetRepository({
+      volInfo: {
+        fingerprint: 'fp_multicar_race',
+        fileCount: entries.length,
+        entryCount: entries.length + 1,
+        warnings: [],
+        variant: 'unknown',
+      },
+      entries,
+      backend: {
+        list: async () => entries,
+        read: async () => new Uint8Array(0),
+        readDecompressed: async () => new Uint8Array(0),
+        loadCarResources: vi.fn(async (params: { readonly modelPath: string }) => {
+          const isBad = params.modelPath.includes('bad01');
+          const isPlayer = params.modelPath.includes('ply00');
+          if (isBad) {
+            throw new Error('Simulated corrupt CDO asset');
+          }
+          if (holdAiLoads && !isPlayer) {
+            await new Promise<void>((resolve) => {
+              deferredGate.resolve = resolve;
+            });
+          }
+          return { carModel: isPlayer ? playerModel : rivalModel };
+        }),
+        loadTrackResources: vi.fn(async () => ({ trackModel: closedTrack })),
+      },
+    });
+
+    const playerEntry = createTestCatalogEntry(500);
+    const opponentCandidates = [
+      { carEntry: createTestCatalogEntry(501), bodyCode: 'bad01' }, // fails -> must skip cleanly!
+      { carEntry: createTestCatalogEntry(502), bodyCode: 'ai001' },
+      { carEntry: createTestCatalogEntry(503), bodyCode: 'ai002' },
+      { carEntry: createTestCatalogEntry(504), bodyCode: 'ai003' },
+      { carEntry: createTestCatalogEntry(505), bodyCode: 'ai004' },
+      { carEntry: createTestCatalogEntry(506), bodyCode: 'ai005' },
+    ];
+
+    const input = new InputManager({ initialContext: 'race' });
+    const session = new DriveSession({
+      glContext,
+      gl: harness.gl,
+      inputManager: input,
+      assetRepository: repo,
+      gamepadProvider: () => [],
+      raf: { request: () => 1, cancel: () => {} },
+    });
+
+    session.start();
+    const ok = await session.loadSession({
+      carEntry: playerEntry,
+      bodyCode: 'ply00',
+      trackStem: 'loop_trk',
+      opponentCandidates,
+    });
+    expect(ok).toBe(true);
+    const singleCarDraws = session.getDebugStats().renderStats.drawCalls;
+
+    // 1. Stale async opponent cancellation check: start race, immediately switch back to Free Drive
+    holdAiLoads = true;
+    session.startRace({ targetLaps: 3, countdownSeconds: 1 });
+    session.setSessionMode('free-drive');
+    deferredGate.resolve?.();
+    await session.waitForOpponentsReady();
+    expect(session.getSessionMode()).toBe('free-drive');
+    expect(session.getTelemetry().race.totalRacers).toBe(1);
+
+    // 2. Full 6-car Race mode (bad01 skips cleanly -> 5 valid opponents ai001..ai005 loaded)
+    holdAiLoads = false;
+    session.startRace({ targetLaps: 3, countdownSeconds: 1 });
+    await session.waitForOpponentsReady();
+
+    const gridTelem = session.getTelemetry();
+    expect(gridTelem.race.sessionMode).toBe('race');
+    expect(gridTelem.race.phase).toBe('countdown');
+    expect(gridTelem.race.totalRacers).toBe(6);
+    expect(gridTelem.race.position).toBe(6); // Player starts P6 on 2x3 standing grid!
+    const multiCarDrawsHd = session.getDebugStats().renderStats.drawCalls;
+    expect(multiCarDrawsHd).toBeGreaterThan(singleCarDraws);
+
+    // Switch to PS1 pipeline mid-race without leaking or reloading assets
+    session.setRenderMode('ps1');
+    session.renderCurrentFrame();
+    expect(session.getDebugStats().renderStats.drawCalls).toBeGreaterThan(singleCarDraws);
+    session.setRenderMode('hd');
+
+    // Advance past 1 s countdown + 1.5 s racing -> all 6 cars launch and move cleanly
+    input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+    for (let i = 0; i < 60; i += 1) {
+      session.stepFrame(0.05);
+    }
+    input.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+    const midRace = session.getTelemetry();
+    expect(midRace.race.phase).toBe('racing');
+    expect(midRace.race.totalRacers).toBe(6);
+    expect(midRace.race.position).toBeGreaterThanOrEqual(1);
+    expect(midRace.race.position).toBeLessThanOrEqual(6);
+    expect(midRace.speedKph).toBeGreaterThan(15);
+
+    // KeyR resets all 6 cars cleanly to grid and restarts countdown
+    session.resetCar();
+    const afterReset = session.getTelemetry();
+    expect(afterReset.race.phase).toBe('countdown');
+    expect(afterReset.race.totalRacers).toBe(6);
+    expect(afterReset.race.position).toBe(6);
+
+    // Repeated Race <-> Free Drive switches + dispose must leak 0 GPU resources
+    session.setSessionMode('free-drive');
+    expect(session.getTelemetry().race.totalRacers).toBe(1);
+    session.startRace({ targetLaps: 3, countdownSeconds: 1 });
+    await session.waitForOpponentsReady();
+    expect(session.getTelemetry().race.totalRacers).toBe(6);
+
+    session.dispose();
+    glContext.dispose();
+    expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+  });
 });

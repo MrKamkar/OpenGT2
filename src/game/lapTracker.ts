@@ -267,18 +267,24 @@ export class LapTracker {
   /**
    * Registers (or resets) a racer at `initialPosition`.
    * Racers spawned in the grid zone immediately behind Start/Finish (`[-startBehindTolerance, 0)`)
-   * start with `lapStarted = false` so their initial launch across `CP0` arms Lap 1 cleanly.
+   * or explicitly marked `startBehindFinish: true` start with `lapStarted = false` so their initial
+   * launch across `CP0` arms Lap 1 cleanly (even when the grid sits on a curved approach to `CP0`).
    */
-  public registerRacer(racerId: string, initialPosition: Vec3): RacerLapSnapshot {
+  public registerRacer(
+    racerId: string,
+    initialPosition: Vec3,
+    options: { readonly startBehindFinish?: boolean } = {},
+  ): RacerLapSnapshot {
     const startPlane = this.planes[0]!;
     const d0 = signedHorizontalDistance(initialPosition, startPlane);
     const lat0 = lateralHorizontalDistance(initialPosition, startPlane);
     const vert0 = Math.abs(initialPosition.y - startPlane.point.y);
     const inBehindStartGrid =
-      d0 < 0 &&
-      d0 >= -this.startBehindToleranceMeters &&
-      lat0 <= startPlane.halfWidth &&
-      vert0 <= this.maxVerticalOffset;
+      options.startBehindFinish === true ||
+      (d0 < 0 &&
+        d0 >= -this.startBehindToleranceMeters &&
+        lat0 <= startPlane.halfWidth &&
+        vert0 <= this.maxVerticalOffset);
 
     const state: MutableRacerLapState = {
       racerId,
@@ -313,8 +319,12 @@ export class LapTracker {
   /**
    * Resets a single racer cleanly to `initialPosition` (identical to `registerRacer`).
    */
-  public resetRacer(racerId: string, initialPosition: Vec3): RacerLapSnapshot {
-    return this.registerRacer(racerId, initialPosition);
+  public resetRacer(
+    racerId: string,
+    initialPosition: Vec3,
+    options: { readonly startBehindFinish?: boolean } = {},
+  ): RacerLapSnapshot {
+    return this.registerRacer(racerId, initialPosition, options);
   }
 
   /**

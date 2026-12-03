@@ -16,21 +16,31 @@ import {
   type TrackSegmentInfo,
 } from '../formats/track';
 import {
+  AiController,
+  type AiTrackProfile,
   DEFAULT_RACE_COUNTDOWN_SECONDS,
   DEFAULT_RACE_TARGET_LAPS,
   LapTracker,
   type RaceCountdownCue,
+  type RaceOpponentCandidate,
   type RacePhase,
   RaceStandings,
   RaceStateMachine,
+  type ResolvedTrackCourse,
+  buildAiTrackProfile,
+  buildRaceStartGrid,
   resolveTrackCourse,
+  selectRaceOpponents,
 } from '../game';
 import type { VolReaderEngineAudioResult } from '../workers/volReaderProtocol';
 import {
+  CAR_COLLISION_AUDIO_THRESHOLD_MPS,
+  type CarCollisionBody,
   type CarPhysicsSpec,
   CollisionIndex,
   DriveControlAdapter,
   FIXED_DT,
+  FixedTimestepLoop,
   type PhysicsVec3,
   type TransmissionMode,
   VEC3_FORWARD,
@@ -39,6 +49,7 @@ import {
   VehicleSimulation,
   buildCarPhysicsSpec,
   quatRotateVec3,
+  resolveMultiCarCollisions,
 } from '../physics';
 import type { RenderMode } from './carRenderer';
 import type {
@@ -52,6 +63,8 @@ import type {
 import { ChaseCamera, type ChaseCameraPresetId } from './chaseCamera';
 import { FreeCamera } from './freecam';
 import {
+  type DriveOpponentCarAsset,
+  type DriveOpponentCarRenderInstance,
   DriveRenderer,
   type DriveRendererOptions,
   type DriveRenderStats,
@@ -205,6 +218,32 @@ export interface DriveSessionOptions {
 const MAX_FRAME_DT_SECONDS = 0.1;
 const FPS_WINDOW_MS = 250;
 const RAD_TO_DEG = 180 / Math.PI;
+const DEFAULT_RACE_OPPONENT_COUNT = 5;
+const CAR_IMPACT_SFX_COOLDOWN_SECONDS = 0.12;
+
+interface MutableNearbyCarScratch {
+  id: string;
+  position: { x: number; y: number; z: number };
+  linearVelocity: { x: number; y: number; z: number };
+  halfWidthMeters: number;
+  halfLengthMeters: number;
+  finished: boolean;
+}
+
+interface AiRacerRuntime {
+  readonly id: string;
+  readonly gridOrder: number;
+  readonly carEntry: CarCatalogEntry;
+  readonly bodyCode: string;
+  readonly colorSlotIndex: number;
+  readonly carModel: CarModel;
+  readonly wheelFallbackTexture: IndexedImage | null;
+  readonly spec: CarPhysicsSpec;
+  readonly simulation: VehicleSimulation;
+  readonly controller: AiController;
+  readonly gridPose: DriveSpawnPose;
+  readonly collisionBody: CarCollisionBody;
+}
 
 interface WebGL2ReadPixelsContext {
   readonly RGBA: number;
@@ -409,7 +448,24 @@ export class DriveSession {
   private activePhysicsSpec: CarPhysicsSpec | null = null;
   private collisionIndex: CollisionIndex | null = null;
   private simulation: VehicleSimulation | null = null;
+  private readonly simLoop = new FixedTimestepLoop({
+    fixedDt: FIXED_DT,
+    maxFrameDt: MAX_FRAME_DT_SECONDS,
+  });
+  private playerCollisionBody: CarCollisionBody | null = null;
   private spawnPose: DriveSpawnPose = { position: { x: 0, y: 0.5, z: 0 }, yawRad: 0 };
+  private playerGridPose: DriveSpawnPose | null = null;
+  private opponentCandidates: readonly RaceOpponentCandidate[] = [];
+  private aiRacers: AiRacerRuntime[] = [];
+  private collisionBodies: CarCollisionBody[] = [];
+  private nearbyScratch: MutableNearbyCarScratch[] = [];
+  private renderOpponentsScratch: DriveOpponentCarRenderInstance[] = [];
+  private cachedTrackCourse: ResolvedTrackCourse | null = null;
+  private cachedAiTrackProfile: AiTrackProfile | null = null;
+  private opponentLoadGeneration = 0;
+  private activeOpponentAbort: AbortController | null = null;
+  private activeOpponentLoadPromise: Promise<void> | null = null;
+  private carImpactSfxCooldownSec = 0;
   private engineAudio: EngineAudio | null = null;
   private vehicleSfx: VehicleSfx | null = null;
   private pendingEngineAudioBundle: VolReaderEngineAudioResult | null = null;
@@ -730,12 +786,22 @@ export class DriveSession {
     if (this.disposed || this.simulation === null) {
       return;
     }
-    this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+    const targetPlayerPose =
+      this.sessionMode === 'race' && this.playerGridPose !== null
+        ? this.playerGridPose
+        : this.spawnPose;
+    this.simulation.reset(targetPlayerPose.position, targetPlayerPose.yawRad);
+    for (const ai of this.aiRacers) {
+      ai.simulation.reset(ai.gridPose.position, ai.gridPose.yawRad);
+      ai.controller.reset(ai.gridPose.position);
+    }
+    this.simLoop.reset();
     this.elapsedSeconds = 0;
     this.prevWallCollisionCount = 0;
     this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
     this.prevAudioGear = this.simulation.getSnapshot().gear;
-    this.resetRaceTrackers(this.spawnPose.position, this.sessionMode === 'race');
+    this.carImpactSfxCooldownSec = 0;
+    this.resetRaceTrackers(targetPlayerPose.position, this.sessionMode === 'race');
     this.inputManager.releaseAll();
     this.camera.snapToPose(this.simulation.getPose());
     this.renderCurrentFrame();
@@ -748,37 +814,66 @@ export class DriveSession {
   }
 
   /**
-   * Switches between `'free-drive'` (immediate driving with live lap/best timing) and
-   * `'race'` (timed multi-lap race with `Grid -> Countdown -> Racing -> Finished`).
+   * Registers the authentic `CarCatalog` candidate pool used to pick 5 `PS / kg`-matched AI
+   * opponents in Race mode (zero placeholder assets per §1.1).
+   */
+  public setOpponentCandidates(candidates: readonly RaceOpponentCandidate[]): void {
+    this.opponentCandidates = [...candidates];
+  }
+
+  /**
+   * Resolves once any in-flight async opponent asset loading has settled (or immediately if idle).
+   */
+  public async waitForOpponentsReady(): Promise<void> {
+    if (this.activeOpponentLoadPromise !== null) {
+      await this.activeOpponentLoadPromise;
+    }
+  }
+
+  /**
+   * Switches between `'free-drive'` (single-car immediate driving with live lap/best timing) and
+   * `'race'` (6-car timed multi-lap race on closed circuits with `Grid -> Countdown -> Racing -> Finished`).
    */
   public setSessionMode(mode: DriveSessionMode): void {
     if (this.disposed || this.sessionMode === mode) {
       return;
     }
     this.sessionMode = mode;
-    if (this.simulation !== null) {
-      this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
-      this.elapsedSeconds = 0;
-      this.prevWallCollisionCount = 0;
-      this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
-      this.prevAudioGear = this.simulation.getSnapshot().gear;
-      this.inputManager.releaseAll();
-      this.camera.snapToPose(this.simulation.getPose());
-      this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, mode === 'race');
-      this.renderCurrentFrame();
-    } else {
-      this.raceStateMachine.reset({
-        targetLaps: this.targetLaps,
-        countdownSeconds: this.countdownSeconds,
-      });
+    if (mode === 'free-drive') {
+      this.clearAiOpponents();
+      if (this.simulation !== null) {
+        this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+        this.simLoop.reset();
+        this.elapsedSeconds = 0;
+        this.prevWallCollisionCount = 0;
+        this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+        this.prevAudioGear = this.simulation.getSnapshot().gear;
+        this.carImpactSfxCooldownSec = 0;
+        this.inputManager.releaseAll();
+        this.camera.snapToPose(this.simulation.getPose());
+        this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, false);
+        this.renderCurrentFrame();
+      } else {
+        this.raceStateMachine.reset({
+          targetLaps: this.targetLaps,
+          countdownSeconds: this.countdownSeconds,
+        });
+      }
+      this.emitStateChange();
+      this.emitTelemetry();
+      return;
     }
-    this.emitStateChange();
-    this.emitTelemetry();
+
+    this.startRace({
+      targetLaps: this.targetLaps,
+      countdownSeconds: this.countdownSeconds,
+      autoStartCountdown: true,
+    });
   }
 
   /**
-   * Enters `'race'` mode, resets the vehicle to the start grid, and starts (or holds in `grid`
-   * when `autoStartCountdown === false`) a timed race with the specified lap/countdown config.
+   * Enters `'race'` mode, places the player (and 5 AI opponents on closed circuits when catalog
+   * candidates are available) on the standing grid, and starts (or holds in `grid`) the race.
    */
   public startRace(options?: {
     readonly targetLaps?: number;
@@ -797,12 +892,50 @@ export class DriveSession {
     this.sessionMode = 'race';
     const autoStart = options?.autoStartCountdown !== false;
 
-    if (this.simulation !== null) {
+    if (this.simulation !== null && this.activeTrackModel !== null) {
+      const course = this.getOrBuildTrackCourse(this.activeTrackModel);
+      const canSpawnOpponents =
+        course !== null &&
+        !course.hasJumpReturnEdge &&
+        course.centerline.length >= 4 &&
+        this.opponentCandidates.length > 0 &&
+        this.carEntry !== null &&
+        this.bodyCode !== null;
+
+      if (canSpawnOpponents) {
+        if (this.aiRacers.length > 0 && this.playerGridPose !== null) {
+          this.resetRaceGridSynchronously(autoStart);
+          this.emitStateChange();
+          this.emitTelemetry();
+          return;
+        }
+        // Hold cleanly in Grid while authentic opponent CDO/CDP models load asynchronously.
+        this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+        this.simLoop.reset();
+        this.elapsedSeconds = 0;
+        this.prevWallCollisionCount = 0;
+        this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+        this.prevAudioGear = this.simulation.getSnapshot().gear;
+        this.carImpactSfxCooldownSec = 0;
+        this.inputManager.releaseAll();
+        this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, false);
+        this.camera.snapToPose(this.simulation.getPose());
+        this.renderCurrentFrame();
+        this.emitStateChange();
+        this.emitTelemetry();
+        void this.loadRaceOpponentsForCurrentSession(autoStart);
+        return;
+      }
+
+      // Single-car Race fallback (straight-line jump-edge strips or no opponent catalog provided).
+      this.clearAiOpponents();
       this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+      this.simLoop.reset();
       this.elapsedSeconds = 0;
       this.prevWallCollisionCount = 0;
       this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
       this.prevAudioGear = this.simulation.getSnapshot().gear;
+      this.carImpactSfxCooldownSec = 0;
       this.inputManager.releaseAll();
       this.camera.snapToPose(this.simulation.getPose());
       this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, autoStart);
@@ -908,6 +1041,7 @@ export class DriveSession {
     readonly bodyCode: string;
     readonly trackStem: string;
     readonly colorSlotIndex?: number;
+    readonly opponentCandidates?: readonly RaceOpponentCandidate[];
   }): Promise<boolean> {
     if (this.disposed) {
       return false;
@@ -916,9 +1050,13 @@ export class DriveSession {
     const normalizedBody = params.bodyCode.trim().toLowerCase();
     const normalizedStem = params.trackStem.trim().toLowerCase();
     const requestedSlot = params.colorSlotIndex ?? 0;
+    if (params.opponentCandidates !== undefined) {
+      this.opponentCandidates = [...params.opponentCandidates];
+    }
 
     this.loadGeneration += 1;
     const generation = this.loadGeneration;
+    this.clearAiOpponents();
 
     if (this.activeLoadAbort !== null) {
       this.activeLoadAbort.abort('Superseded by newer Drive selection');
@@ -1015,10 +1153,15 @@ export class DriveSession {
       this.activeCarModel = carModel;
       this.activeWheelFallbackTexture = wheelFallbackTexture;
       this.activeTrackModel = trackModel;
+      this.cachedTrackCourse = null;
+      this.cachedAiTrackProfile = null;
       this.activePhysicsSpec = spec;
       this.collisionIndex = colIndex;
       this.spawnPose = spawn;
+      this.playerGridPose = null;
       this.simulation = sim;
+      this.playerCollisionBody = sim.createCarCollisionBody('player');
+      this.simLoop.reset();
       this.activeCarIsTurbo = isStockTurbo;
       this.pendingEngineAudioBundle = engineAudioBundle;
       if (raceSfxBank !== null) {
@@ -1028,10 +1171,23 @@ export class DriveSession {
       this.prevWallCollisionCount = initialSimSnap.wallCollisionCount;
       this.prevLinearVelocity = { ...initialSimSnap.linearVelocity };
       this.prevAudioGear = initialSimSnap.gear;
+      this.carImpactSfxCooldownSec = 0;
       this.ensureAudioAttached();
       this.colorSlotIndex = clampedSlot;
       this.elapsedSeconds = 0;
-      this.initRaceTrackersForTrack(trackModel, spawn.position, this.sessionMode === 'race');
+
+      const course = this.getOrBuildTrackCourse(trackModel);
+      const shouldSpawnOpponents =
+        this.sessionMode === 'race' &&
+        course !== null &&
+        !course.hasJumpReturnEdge &&
+        course.centerline.length >= 4 &&
+        this.opponentCandidates.length > 0;
+      this.initRaceTrackersForTrack(
+        trackModel,
+        spawn.position,
+        this.sessionMode === 'race' && !shouldSpawnOpponents,
+      );
       this.paused = false;
       this.loading = false;
       this.loadProgress = 1;
@@ -1046,6 +1202,7 @@ export class DriveSession {
         renderer.setTrack(trackModel);
         renderer.setCar(carModel, { lodIndex: 0, colorSlotIndex: clampedSlot });
         renderer.setWheelFallbackTexture(wheelFallbackTexture);
+        renderer.clearOpponentCars();
       } else {
         this.renderer?.dispose();
         this.renderer = null;
@@ -1055,6 +1212,10 @@ export class DriveSession {
       this.emitStateChange();
       this.emitTelemetry();
       this.emitDebugStats();
+
+      if (shouldSpawnOpponents) {
+        void this.loadRaceOpponentsForCurrentSession(true);
+      }
       return true;
     } catch (error: unknown) {
       if (this.disposed || generation !== this.loadGeneration) {
@@ -1122,28 +1283,123 @@ export class DriveSession {
 
     let renderPose: VehiclePose | null = null;
     let renderWheels: DriveWheelRenderTuple | null = null;
+    let renderOpponents: readonly DriveOpponentCarRenderInstance[] | undefined;
     let phaseChanged = false;
     if (this.simulation !== null && !this.loading) {
       if (!this.paused) {
-        const effectiveControls = this.resolveControlsForRacePhase(frameInput.controls);
-        const updateOut = this.simulation.update(safeDt, effectiveControls);
+        const sim = this.simulation;
+        const prevPhase = this.raceStateMachine.getPhase();
+        let lastPlayerThrottle = 0;
+        let maxPlayerCarImpactClosing = 0;
+
+        if (this.carImpactSfxCooldownSec > 0) {
+          this.carImpactSfxCooldownSec = Math.max(0, this.carImpactSfxCooldownSec - safeDt);
+        }
+
+        const stepResult = this.simLoop.advance(safeDt, (dt) => {
+          const isRaceMode = this.sessionMode === 'race';
+          const effectiveControls = this.resolveControlsForRacePhase(frameInput.controls);
+          lastPlayerThrottle = effectiveControls.throttle;
+          const raceStateBefore = isRaceMode ? this.raceStateMachine.getState() : null;
+          const launchLocked = raceStateBefore?.launchLocked === true;
+          const isRacingTick = !isRaceMode || raceStateBefore?.phase === 'racing';
+
+          if (isRaceMode) {
+            this.raceStateMachine.step(dt);
+          }
+
+          // 1. Step AI controllers & vehicles in lockstep with player at 120 Hz (zero per-tick array allocs).
+          const aiCount = this.aiRacers.length;
+          if (aiCount > 0) {
+            this.syncNearbyCarsScratch();
+            for (let i = 0; i < aiCount; i += 1) {
+              const ai = this.aiRacers[i]!;
+              const aiSnap = ai.simulation.getSnapshot();
+              const aiLapFinished =
+                this.lapTracker !== null &&
+                this.lapTracker.hasRacer(ai.id) &&
+                this.lapTracker.getRacerSnapshot(ai.id).finished;
+              const aiControls = ai.controller.step(
+                {
+                  position: aiSnap.pose.position,
+                  orientation: aiSnap.pose.orientation,
+                  linearVelocity: aiSnap.linearVelocity,
+                  angularVelocity: aiSnap.angularVelocity,
+                  forwardSpeedMps: aiSnap.forwardSpeedMps,
+                  gear: aiSnap.gear,
+                  wallCollisionCount: aiSnap.wallCollisionCount,
+                },
+                this.nearbyScratch,
+                dt,
+                { launchLocked, finished: aiLapFinished },
+              );
+              ai.simulation.stepFixed(aiControls, dt);
+            }
+          }
+
+          sim.stepFixed(effectiveControls, dt);
+
+          // 2. Horizontal OBB car-to-car collision resolution + immediate swept wall-sandwich clamping.
+          if (aiCount > 0 && !launchLocked && this.playerCollisionBody !== null) {
+            sim.syncCarCollisionBody(this.playerCollisionBody);
+            for (let i = 0; i < aiCount; i += 1) {
+              const ai = this.aiRacers[i]!;
+              ai.simulation.syncCarCollisionBody(ai.collisionBody);
+            }
+            const colSummary = resolveMultiCarCollisions(this.collisionBodies, 2);
+            if (colSummary.pairCollisionCount > 0) {
+              if (this.playerCollisionBody.collided) {
+                sim.applyExternalCarCollisionResponse(
+                  this.playerCollisionBody.deltaPosX,
+                  this.playerCollisionBody.deltaPosZ,
+                  this.playerCollisionBody.deltaVelX,
+                  this.playerCollisionBody.deltaVelZ,
+                  this.playerCollisionBody.deltaYawRate,
+                );
+              }
+              for (let i = 0; i < aiCount; i += 1) {
+                const ai = this.aiRacers[i]!;
+                if (ai.collisionBody.collided) {
+                  ai.simulation.applyExternalCarCollisionResponse(
+                    ai.collisionBody.deltaPosX,
+                    ai.collisionBody.deltaPosZ,
+                    ai.collisionBody.deltaVelX,
+                    ai.collisionBody.deltaVelZ,
+                    ai.collisionBody.deltaYawRate,
+                  );
+                }
+              }
+              if (colSummary.playerMaxClosingSpeedMps > maxPlayerCarImpactClosing) {
+                maxPlayerCarImpactClosing = colSummary.playerMaxClosingSpeedMps;
+              }
+            }
+          }
+
+          // 3. Per-tick lap & standings tracking for player + all AI opponents.
+          this.stepAllRacersTracking(sim.getPose(), dt, isRacingTick);
+        });
+
         this.elapsedSeconds += safeDt;
-        renderPose = updateOut.interpolatedPose;
-        renderWheels = updateOut.interpolatedWheels;
-        const simSnap = this.simulation.getSnapshot();
-        phaseChanged = this.stepRaceTracking(simSnap.pose, updateOut.stepsExecuted);
+        const alpha = stepResult.alpha;
+        renderPose = sim.getInterpolatedPose(alpha);
+        renderWheels = sim.getInterpolatedWheelStates(alpha);
+        renderOpponents = this.buildInterpolatedOpponentRenderList(alpha);
+        const simSnap = sim.getSnapshot();
+        phaseChanged =
+          this.sessionMode === 'race' && this.raceStateMachine.getPhase() !== prevPhase;
         this.camera.update(renderPose, safeDt, simSnap.linearVelocity);
-        this.updateAudioFromSimulation(simSnap, effectiveControls.throttle);
+        this.updateAudioFromSimulation(simSnap, lastPlayerThrottle, maxPlayerCarImpactClosing);
       } else {
         this.silenceAudio();
         renderPose = this.simulation.getPose();
         renderWheels = this.simulation.getInterpolatedWheelStates(1);
+        renderOpponents = this.buildInterpolatedOpponentRenderList(1);
       }
     } else {
       this.silenceAudio();
     }
 
-    this.renderCurrentFrame(renderPose ?? undefined, renderWheels ?? undefined);
+    this.renderCurrentFrame(renderPose ?? undefined, renderWheels ?? undefined, renderOpponents);
     if (phaseChanged) {
       this.emitStateChange();
     }
@@ -1153,6 +1409,7 @@ export class DriveSession {
   public renderCurrentFrame(
     poseOverride?: VehiclePose,
     wheelStatesOverride?: DriveWheelRenderTuple,
+    opponentsOverride?: readonly DriveOpponentCarRenderInstance[],
   ): void {
     if (this.disposed || this.contextLost || this.glContext.isContextLost()) {
       return;
@@ -1176,6 +1433,7 @@ export class DriveSession {
         colorSlotIndex: this.colorSlotIndex,
       });
       renderer.setWheelFallbackTexture(this.activeWheelFallbackTexture);
+      this.syncOpponentSlotsToRenderer(renderer);
     }
 
     const { width, height } = this.glContext.getSize();
@@ -1210,6 +1468,9 @@ export class DriveSession {
       },
     ];
     const pose = poseOverride ?? simSnapshot.pose;
+    const opponents =
+      opponentsOverride ??
+      (this.aiRacers.length > 0 ? this.buildInterpolatedOpponentRenderList(1) : undefined);
     const activeCamera = this.debugFreeCamActive ? this.freeCamera : this.camera;
     this.lastRenderStats = renderer.render(
       activeCamera,
@@ -1224,6 +1485,7 @@ export class DriveSession {
         ps1Dithering: this.ps1Dithering,
         ps1Quantize15Bit: this.ps1Dithering,
         wheelStates,
+        ...(opponents !== undefined ? { opponents } : {}),
       },
     );
 
@@ -1491,6 +1753,7 @@ export class DriveSession {
       this.activeLoadAbort.abort('DriveSession disposed');
       this.activeLoadAbort = null;
     }
+    this.clearAiOpponents();
     this.unsubscribeAudioUnlock?.();
     this.unsubscribeAudioUnlock = null;
     this.unsubscribeAudioMixer?.();
@@ -1504,9 +1767,13 @@ export class DriveSession {
     this.activeCarModel = null;
     this.activeWheelFallbackTexture = null;
     this.activeTrackModel = null;
+    this.cachedTrackCourse = null;
+    this.cachedAiTrackProfile = null;
     this.activePhysicsSpec = null;
     this.collisionIndex = null;
     this.simulation = null;
+    this.playerCollisionBody = null;
+    this.playerGridPose = null;
     this.lapTracker = null;
     this.raceStandings = null;
   }
@@ -1555,6 +1822,7 @@ export class DriveSession {
           colorSlotIndex: this.colorSlotIndex,
         });
         renderer.setWheelFallbackTexture(this.activeWheelFallbackTexture);
+        this.syncOpponentSlotsToRenderer(renderer);
       }
       this.pausedByContextLoss = false;
       this.start();
@@ -1653,6 +1921,7 @@ export class DriveSession {
   private updateAudioFromSimulation(
     simSnap: ReturnType<VehicleSimulation['getSnapshot']>,
     throttle: number,
+    playerCarImpactClosingMps = 0,
   ): void {
     if (this.audioMixer === undefined) {
       return;
@@ -1680,6 +1949,12 @@ export class DriveSession {
         const dvz = simSnap.linearVelocity.z - this.prevLinearVelocity.z;
         const deltaV = Math.hypot(dvx, dvy, dvz);
         this.vehicleSfx.triggerWallImpact(deltaV);
+      } else if (
+        playerCarImpactClosingMps >= CAR_COLLISION_AUDIO_THRESHOLD_MPS &&
+        this.carImpactSfxCooldownSec <= 0
+      ) {
+        this.vehicleSfx.triggerWallImpact(playerCarImpactClosingMps);
+        this.carImpactSfxCooldownSec = CAR_IMPACT_SFX_COOLDOWN_SECONDS;
       }
 
       if (simSnap.gear !== this.prevAudioGear) {
@@ -1740,9 +2015,406 @@ export class DriveSession {
     return inputControls;
   }
 
+  private getOrBuildTrackCourse(track: TrackModel | null): ResolvedTrackCourse | null {
+    if (track === null) {
+      return null;
+    }
+    if (this.cachedTrackCourse !== null && this.activeTrackModel === track) {
+      return this.cachedTrackCourse;
+    }
+    const course = resolveTrackCourse(track);
+    if (this.activeTrackModel === track) {
+      this.cachedTrackCourse = course;
+    }
+    return course;
+  }
+
+  private getOrBuildAiTrackProfile(
+    course: ResolvedTrackCourse,
+    collisionIndex: CollisionIndex,
+  ): AiTrackProfile {
+    if (this.cachedAiTrackProfile !== null) {
+      return this.cachedAiTrackProfile;
+    }
+    const profile = buildAiTrackProfile(course, { collisionIndex });
+    this.cachedAiTrackProfile = profile;
+    return profile;
+  }
+
+  private clearAiOpponents(): void {
+    this.opponentLoadGeneration += 1;
+    if (this.activeOpponentAbort !== null) {
+      this.activeOpponentAbort.abort('Cleared race opponents');
+      this.activeOpponentAbort = null;
+    }
+    this.activeOpponentLoadPromise = null;
+    this.aiRacers = [];
+    this.playerGridPose = null;
+    this.collisionBodies = this.playerCollisionBody !== null ? [this.playerCollisionBody] : [];
+    this.nearbyScratch = [];
+    this.renderOpponentsScratch = [];
+    this.renderer?.clearOpponentCars();
+  }
+
+  private syncOpponentSlotsToRenderer(renderer: DriveRenderer): void {
+    if (this.aiRacers.length === 0) {
+      renderer.clearOpponentCars();
+      return;
+    }
+    const assets: DriveOpponentCarAsset[] = this.aiRacers.map((ai) => ({
+      id: ai.id,
+      carModel: ai.carModel,
+      colorSlotIndex: ai.colorSlotIndex,
+      wheelFallbackTexture: ai.wheelFallbackTexture,
+    }));
+    renderer.setOpponentCars(assets);
+  }
+
+  private resetRaceGridSynchronously(autoStartCountdown: boolean): void {
+    if (this.simulation === null || this.playerGridPose === null) {
+      return;
+    }
+    this.simulation.reset(this.playerGridPose.position, this.playerGridPose.yawRad);
+    for (const ai of this.aiRacers) {
+      ai.simulation.reset(ai.gridPose.position, ai.gridPose.yawRad);
+      ai.controller.reset(ai.gridPose.position);
+    }
+    this.simLoop.reset();
+    this.elapsedSeconds = 0;
+    this.prevWallCollisionCount = 0;
+    this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+    this.prevAudioGear = this.simulation.getSnapshot().gear;
+    this.carImpactSfxCooldownSec = 0;
+    this.inputManager.releaseAll();
+    this.camera.snapToPose(this.simulation.getPose());
+    this.initRaceTrackersForTrack(
+      this.activeTrackModel,
+      this.playerGridPose.position,
+      autoStartCountdown,
+    );
+    this.renderCurrentFrame();
+  }
+
+  private async loadRaceOpponentsForCurrentSession(autoStartCountdown: boolean): Promise<void> {
+    if (
+      this.disposed ||
+      this.sessionMode !== 'race' ||
+      this.activeTrackModel === null ||
+      this.collisionIndex === null ||
+      this.activePhysicsSpec === null ||
+      this.simulation === null ||
+      this.carEntry === null ||
+      this.bodyCode === null
+    ) {
+      return;
+    }
+
+    const course = this.getOrBuildTrackCourse(this.activeTrackModel);
+    if (course === null || course.hasJumpReturnEdge || course.centerline.length < 4) {
+      return;
+    }
+
+    this.opponentLoadGeneration += 1;
+    const oppGen = this.opponentLoadGeneration;
+    const loadGen = this.loadGeneration;
+    if (this.activeOpponentAbort !== null) {
+      this.activeOpponentAbort.abort('Superseded by newer opponent load');
+    }
+    const controller = new AbortController();
+    this.activeOpponentAbort = controller;
+
+    const playerCar = this.carEntry;
+    const playerBodyCode = this.bodyCode;
+    const playerSpec = this.activePhysicsSpec;
+    const colIndex = this.collisionIndex;
+    const trackModel = this.activeTrackModel;
+
+    const task = (async (): Promise<void> => {
+      // Request extra ranked candidates so any failing CDO/CDP skips cleanly to the next valid catalog entry.
+      const poolSize = Math.min(
+        Math.max(DEFAULT_RACE_OPPONENT_COUNT, Math.min(12, this.opponentCandidates.length)),
+        12,
+      );
+      const rankedOpponents = selectRaceOpponents({
+        playerCar,
+        playerBodyCode,
+        playerColorSlotIndex: this.colorSlotIndex,
+        candidates: this.opponentCandidates,
+        count: poolSize,
+      });
+
+      const loaded: {
+        readonly selected: (typeof rankedOpponents)[number];
+        readonly carModel: CarModel;
+        readonly colorSlotIndex: number;
+        readonly wheelFallbackTexture: IndexedImage | null;
+        readonly spec: CarPhysicsSpec;
+      }[] = [];
+
+      for (const candidate of rankedOpponents) {
+        if (loaded.length >= DEFAULT_RACE_OPPONENT_COUNT) {
+          break;
+        }
+        if (
+          this.disposed ||
+          oppGen !== this.opponentLoadGeneration ||
+          loadGen !== this.loadGeneration ||
+          this.sessionMode !== 'race'
+        ) {
+          return;
+        }
+        try {
+          const carModel = await this.assetRepository.getCarModel(candidate.bodyCode, 'day', {
+            signal: controller.signal,
+          });
+          if (
+            this.disposed ||
+            oppGen !== this.opponentLoadGeneration ||
+            loadGen !== this.loadGeneration ||
+            this.sessionMode !== 'race'
+          ) {
+            return;
+          }
+          const maxSlots = carModel.texture?.source.colorCount ?? 1;
+          const clampedSlot = candidate.colorSlotIndex % Math.max(1, maxSlots);
+
+          let wheelFallbackTexture: IndexedImage | null = null;
+          if (
+            !hasCdpWheelPalette(carModel, clampedSlot) &&
+            this.assetRepository.wheelAssetIndex.getCount() > 0
+          ) {
+            const wheelPath = this.assetRepository.wheelAssetIndex.getPathByIndex(
+              candidate.carEntry.carId,
+            );
+            if (wheelPath !== null) {
+              wheelFallbackTexture = await this.assetRepository
+                .getWheelTexture(wheelPath, { signal: controller.signal })
+                .catch(() => null);
+              if (
+                this.disposed ||
+                oppGen !== this.opponentLoadGeneration ||
+                loadGen !== this.loadGeneration ||
+                this.sessionMode !== 'race'
+              ) {
+                return;
+              }
+            }
+          }
+
+          const spec = buildCarPhysicsSpec(candidate.carEntry, { carModel });
+          loaded.push({
+            selected: candidate,
+            carModel,
+            colorSlotIndex: clampedSlot,
+            wheelFallbackTexture,
+            spec,
+          });
+        } catch (error: unknown) {
+          if (error instanceof Error && error.name === 'AbortError') {
+            return;
+          }
+          // Skip cleanly to the next valid catalog entry (zero placeholder models per §1.1).
+          continue;
+        }
+      }
+
+      if (
+        this.disposed ||
+        oppGen !== this.opponentLoadGeneration ||
+        loadGen !== this.loadGeneration ||
+        this.sessionMode !== 'race' ||
+        this.simulation === null
+      ) {
+        return;
+      }
+
+      const aiTrackProfile = this.getOrBuildAiTrackProfile(course, colIndex);
+      const totalGridSlots = loaded.length + 1;
+      const comHeights: number[] = [
+        ...loaded.map((item) => item.spec.comHeightMeters),
+        playerSpec.comHeightMeters,
+      ];
+      const gridSlots = buildRaceStartGrid(course, aiTrackProfile, colIndex, {
+        slotCount: totalGridSlots,
+        comHeightsMeters: comHeights,
+        defaultComHeightMeters: playerSpec.comHeightMeters,
+      });
+
+      const nextAiRacers: AiRacerRuntime[] = [];
+      for (let i = 0; i < loaded.length; i += 1) {
+        const item = loaded[i]!;
+        const slotPose = gridSlots[i]!;
+        const id = `ai-${String(i)}`;
+        const gridPose: DriveSpawnPose = {
+          position: slotPose.position,
+          yawRad: slotPose.yawRad,
+        };
+        const aiSim = new VehicleSimulation(item.spec, colIndex, {
+          initialPosition: gridPose.position,
+          initialYawRad: gridPose.yawRad,
+          transmissionMode: 'auto',
+          absEnabled: true,
+        });
+        const aiCtrl = new AiController({
+          racerId: id,
+          trackProfile: aiTrackProfile,
+          spec: item.spec,
+          skill: item.selected.skill,
+          preferredLaneOffsetMeters: item.selected.preferredLaneOffsetMeters,
+        });
+        aiCtrl.reset(gridPose.position);
+        nextAiRacers.push({
+          id,
+          gridOrder: i,
+          carEntry: item.selected.carEntry,
+          bodyCode: item.selected.bodyCode,
+          colorSlotIndex: item.colorSlotIndex,
+          carModel: item.carModel,
+          wheelFallbackTexture: item.wheelFallbackTexture,
+          spec: item.spec,
+          simulation: aiSim,
+          controller: aiCtrl,
+          gridPose,
+          collisionBody: aiSim.createCarCollisionBody(id),
+        });
+      }
+
+      const playerSlot = gridSlots[loaded.length]!;
+      const nextPlayerGridPose: DriveSpawnPose = {
+        position: playerSlot.position,
+        yawRad: playerSlot.yawRad,
+      };
+
+      this.aiRacers = nextAiRacers;
+      this.playerGridPose = nextPlayerGridPose;
+      this.rebuildMultiCarScratchBuffers();
+
+      this.simulation.reset(nextPlayerGridPose.position, nextPlayerGridPose.yawRad);
+      this.simLoop.reset();
+      this.elapsedSeconds = 0;
+      const initialSnap = this.simulation.getSnapshot();
+      this.prevWallCollisionCount = initialSnap.wallCollisionCount;
+      this.prevLinearVelocity = { ...initialSnap.linearVelocity };
+      this.prevAudioGear = initialSnap.gear;
+      this.carImpactSfxCooldownSec = 0;
+
+      this.initRaceTrackersForTrack(trackModel, nextPlayerGridPose.position, autoStartCountdown);
+      this.camera.snapToPose(this.simulation.getPose());
+
+      if (this.renderer !== null && !this.renderer.isDisposed()) {
+        this.syncOpponentSlotsToRenderer(this.renderer);
+      }
+
+      this.renderCurrentFrame();
+      this.emitStateChange();
+      this.emitTelemetry();
+      this.emitDebugStats();
+    })().finally(() => {
+      if (this.activeOpponentAbort === controller) {
+        this.activeOpponentAbort = null;
+      }
+      if (this.activeOpponentLoadPromise === task) {
+        this.activeOpponentLoadPromise = null;
+      }
+    });
+
+    this.activeOpponentLoadPromise = task;
+    await task;
+  }
+
+  private rebuildMultiCarScratchBuffers(): void {
+    const bodies: CarCollisionBody[] = [];
+    const nearby: MutableNearbyCarScratch[] = [];
+    if (this.playerCollisionBody !== null && this.activePhysicsSpec !== null) {
+      bodies.push(this.playerCollisionBody);
+      nearby.push({
+        id: 'player',
+        position: { x: 0, y: 0, z: 0 },
+        linearVelocity: { x: 0, y: 0, z: 0 },
+        halfWidthMeters: this.activePhysicsSpec.halfExtents.x,
+        halfLengthMeters: this.activePhysicsSpec.halfExtents.z,
+        finished: false,
+      });
+    }
+    for (const ai of this.aiRacers) {
+      bodies.push(ai.collisionBody);
+      nearby.push({
+        id: ai.id,
+        position: { x: 0, y: 0, z: 0 },
+        linearVelocity: { x: 0, y: 0, z: 0 },
+        halfWidthMeters: ai.spec.halfExtents.x,
+        halfLengthMeters: ai.spec.halfExtents.z,
+        finished: false,
+      });
+    }
+    this.collisionBodies = bodies;
+    this.nearbyScratch = nearby;
+    this.renderOpponentsScratch = new Array<DriveOpponentCarRenderInstance>(this.aiRacers.length);
+  }
+
+  private syncNearbyCarsScratch(): void {
+    if (this.simulation === null) {
+      return;
+    }
+    const pSlot = this.nearbyScratch[0];
+    if (pSlot !== undefined) {
+      const pSnap = this.simulation.getSnapshot();
+      pSlot.position.x = pSnap.pose.position.x;
+      pSlot.position.y = pSnap.pose.position.y;
+      pSlot.position.z = pSnap.pose.position.z;
+      pSlot.linearVelocity.x = pSnap.linearVelocity.x;
+      pSlot.linearVelocity.y = pSnap.linearVelocity.y;
+      pSlot.linearVelocity.z = pSnap.linearVelocity.z;
+      pSlot.finished =
+        this.lapTracker !== null &&
+        this.lapTracker.hasRacer('player') &&
+        this.lapTracker.getRacerSnapshot('player').finished;
+    }
+    for (let i = 0; i < this.aiRacers.length; i += 1) {
+      const ai = this.aiRacers[i]!;
+      const slot = this.nearbyScratch[i + 1];
+      if (slot === undefined) {
+        continue;
+      }
+      const snap = ai.simulation.getSnapshot();
+      slot.position.x = snap.pose.position.x;
+      slot.position.y = snap.pose.position.y;
+      slot.position.z = snap.pose.position.z;
+      slot.linearVelocity.x = snap.linearVelocity.x;
+      slot.linearVelocity.y = snap.linearVelocity.y;
+      slot.linearVelocity.z = snap.linearVelocity.z;
+      slot.finished =
+        this.lapTracker !== null &&
+        this.lapTracker.hasRacer(ai.id) &&
+        this.lapTracker.getRacerSnapshot(ai.id).finished;
+    }
+  }
+
+  private buildInterpolatedOpponentRenderList(
+    alpha: number,
+  ): readonly DriveOpponentCarRenderInstance[] | undefined {
+    const count = this.aiRacers.length;
+    if (count === 0) {
+      return undefined;
+    }
+    if (this.renderOpponentsScratch.length !== count) {
+      this.renderOpponentsScratch = new Array<DriveOpponentCarRenderInstance>(count);
+    }
+    for (let i = 0; i < count; i += 1) {
+      const ai = this.aiRacers[i]!;
+      this.renderOpponentsScratch[i] = {
+        id: ai.id,
+        pose: ai.simulation.getInterpolatedPose(alpha),
+        comHeightMeters: ai.spec.comHeightMeters,
+        wheelStates: ai.simulation.getInterpolatedWheelStates(alpha),
+      };
+    }
+    return this.renderOpponentsScratch;
+  }
+
   private initRaceTrackersForTrack(
     track: TrackModel | null,
-    spawnPosition: PhysicsVec3,
+    playerSpawnPosition: PhysicsVec3,
     autoStartCountdown: boolean,
   ): void {
     this.raceStateMachine.reset({
@@ -1759,24 +2431,43 @@ export class DriveSession {
       return;
     }
 
-    const course = resolveTrackCourse(track);
-    if (course.checkpoints.length >= 2 && course.centerline.length >= 2 && course.totalLengthMeters > 1e-4) {
+    const course = this.getOrBuildTrackCourse(track);
+    if (
+      course !== null &&
+      course.checkpoints.length >= 2 &&
+      course.centerline.length >= 2 &&
+      course.totalLengthMeters > 1e-4
+    ) {
       const tracker = new LapTracker({
         checkpoints: course.checkpoints,
         targetLaps: this.sessionMode === 'race' ? this.targetLaps : null,
       });
-      const initialLapSnap = tracker.registerRacer('player', spawnPosition);
       const standings = new RaceStandings({ centerline: course.centerline });
-      standings.registerRacer('player', spawnPosition, {
-        gridOrder: 0,
-        lapStarted: initialLapSnap.lapStarted,
+
+      const isMultiCarGrid = this.sessionMode === 'race' && this.aiRacers.length > 0;
+      for (const ai of this.aiRacers) {
+        const aiLapSnap = tracker.registerRacer(ai.id, ai.gridPose.position, {
+          startBehindFinish: isMultiCarGrid,
+        });
+        standings.registerRacer(ai.id, ai.gridPose.position, {
+          gridOrder: ai.gridOrder,
+          lapStarted: aiLapSnap.lapStarted,
+        });
+      }
+
+      const playerLapSnap = tracker.registerRacer('player', playerSpawnPosition, {
+        startBehindFinish: isMultiCarGrid,
+      });
+      standings.registerRacer('player', playerSpawnPosition, {
+        gridOrder: this.aiRacers.length,
+        lapStarted: playerLapSnap.lapStarted,
       });
       this.lapTracker = tracker;
       this.raceStandings = standings;
     }
   }
 
-  private resetRaceTrackers(spawnPosition: PhysicsVec3, autoStartCountdown: boolean): void {
+  private resetRaceTrackers(playerSpawnPosition: PhysicsVec3, autoStartCountdown: boolean): void {
     this.raceStateMachine.reset({
       targetLaps: this.targetLaps,
       countdownSeconds: this.countdownSeconds,
@@ -1785,75 +2476,95 @@ export class DriveSession {
       this.raceStateMachine.startCountdown();
     }
     if (this.lapTracker !== null && this.raceStandings !== null) {
-      const lapSnap = this.lapTracker.resetRacer('player', spawnPosition);
-      this.raceStandings.resetRacer('player', spawnPosition, lapSnap.lapStarted);
+      const isMultiCarGrid = this.sessionMode === 'race' && this.aiRacers.length > 0;
+      for (const ai of this.aiRacers) {
+        const aiSnap = this.lapTracker.resetRacer(ai.id, ai.gridPose.position, {
+          startBehindFinish: isMultiCarGrid,
+        });
+        this.raceStandings.resetRacer(ai.id, ai.gridPose.position, aiSnap.lapStarted);
+      }
+      const lapSnap = this.lapTracker.resetRacer('player', playerSpawnPosition, {
+        startBehindFinish: isMultiCarGrid,
+      });
+      this.raceStandings.resetRacer('player', playerSpawnPosition, lapSnap.lapStarted);
     } else if (this.activeTrackModel !== null) {
-      this.initRaceTrackersForTrack(this.activeTrackModel, spawnPosition, autoStartCountdown);
+      this.initRaceTrackersForTrack(
+        this.activeTrackModel,
+        playerSpawnPosition,
+        autoStartCountdown,
+      );
     }
   }
 
-  private stepRaceTracking(pose: VehiclePose, stepsExecuted: number): boolean {
-    if (stepsExecuted <= 0) {
-      return false;
+  private stepAllRacersTracking(
+    playerPose: VehiclePose,
+    dtSeconds: number,
+    isRacingTick: boolean,
+  ): void {
+    if (this.lapTracker === null || this.raceStandings === null) {
+      return;
     }
 
-    const prevPhase = this.raceStateMachine.getPhase();
-    let racingDt = 0;
+    // Update player tracking
+    if (isRacingTick) {
+      const prevProj = this.raceStandings.getRacerProjection('player');
+      const forwardDir = quatRotateVec3(playerPose.orientation, VEC3_FORWARD);
+      this.lapTracker.updateRacer(
+        'player',
+        {
+          position: playerPose.position,
+          forwardDir,
+          trackForwardDir: prevProj.tangent,
+        },
+        dtSeconds,
+      );
+    }
+    const playerLap = this.lapTracker.getRacerSnapshot('player');
+    this.raceStandings.updateRacer('player', {
+      position: playerPose.position,
+      completedLaps: playerLap.completedLaps,
+      lapStarted: playerLap.lapStarted,
+      finished: playerLap.finished,
+      finishTimeSec: playerLap.finishTimeSec,
+    });
 
-    if (this.sessionMode === 'race') {
-      for (let i = 0; i < stepsExecuted; i += 1) {
-        const beforeStepPhase = this.raceStateMachine.getPhase();
-        this.raceStateMachine.step(FIXED_DT);
-        if (beforeStepPhase === 'racing') {
-          racingDt += FIXED_DT;
-        }
+    if (
+      this.sessionMode === 'race' &&
+      playerLap.finished &&
+      this.raceStateMachine.getPhase() === 'racing'
+    ) {
+      this.raceStateMachine.finishRace(playerLap.finishTimeSec ?? undefined);
+    }
+
+    // Update every AI racer's lap timing and standings
+    for (let i = 0; i < this.aiRacers.length; i += 1) {
+      const ai = this.aiRacers[i]!;
+      if (!this.lapTracker.hasRacer(ai.id)) {
+        continue;
       }
-    } else {
-      racingDt = stepsExecuted * FIXED_DT;
-    }
-
-    if (this.lapTracker !== null && this.raceStandings !== null) {
-      if (racingDt > 0) {
-        const prevProj = this.raceStandings.getRacerProjection('player');
-        const forwardDir = quatRotateVec3(pose.orientation, VEC3_FORWARD);
+      const aiPose = ai.simulation.getPose();
+      if (isRacingTick) {
+        const prevProj = this.raceStandings.getRacerProjection(ai.id);
+        const forwardDir = quatRotateVec3(aiPose.orientation, VEC3_FORWARD);
         this.lapTracker.updateRacer(
-          'player',
+          ai.id,
           {
-            position: pose.position,
+            position: aiPose.position,
             forwardDir,
             trackForwardDir: prevProj.tangent,
           },
-          racingDt,
+          dtSeconds,
         );
-        const lapSnap = this.lapTracker.getRacerSnapshot('player');
-        this.raceStandings.updateRacer('player', {
-          position: pose.position,
-          completedLaps: lapSnap.completedLaps,
-          lapStarted: lapSnap.lapStarted,
-          finished: lapSnap.finished,
-          finishTimeSec: lapSnap.finishTimeSec,
-        });
-
-        if (
-          this.sessionMode === 'race' &&
-          lapSnap.finished &&
-          this.raceStateMachine.getPhase() === 'racing'
-        ) {
-          this.raceStateMachine.finishRace(lapSnap.finishTimeSec ?? undefined);
-        }
-      } else {
-        const lapSnap = this.lapTracker.getRacerSnapshot('player');
-        this.raceStandings.updateRacer('player', {
-          position: pose.position,
-          completedLaps: lapSnap.completedLaps,
-          lapStarted: lapSnap.lapStarted,
-          finished: lapSnap.finished,
-          finishTimeSec: lapSnap.finishTimeSec,
-        });
       }
+      const aiLap = this.lapTracker.getRacerSnapshot(ai.id);
+      this.raceStandings.updateRacer(ai.id, {
+        position: aiPose.position,
+        completedLaps: aiLap.completedLaps,
+        lapStarted: aiLap.lapStarted,
+        finished: aiLap.finished,
+        finishTimeSec: aiLap.finishTimeSec,
+      });
     }
-
-    return this.sessionMode === 'race' && this.raceStateMachine.getPhase() !== prevPhase;
   }
 
   private buildRaceTelemetry(): DriveRaceTelemetry {

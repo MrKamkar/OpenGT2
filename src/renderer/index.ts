@@ -228,6 +228,8 @@ export {
 } from './chaseCamera';
 export {
   type DriveCameraLike,
+  type DriveOpponentCarAsset,
+  type DriveOpponentCarRenderInstance,
   DriveRenderer,
   EMPTY_DRIVE_RENDER_STATS,
   buildCarWorldModelMatrix,
@@ -237,6 +239,10 @@ export {
   type DriveRendererOptions,
   type WebGL2DriveRendererContext,
 } from './driveRenderer';
+export {
+  OPPONENT_LOD1_DISTANCE_METERS,
+  OPPONENT_LOD2_DISTANCE_METERS,
+} from './carGpuSlot';
 export {
   type DriveDebugStats,
   DriveSession,
