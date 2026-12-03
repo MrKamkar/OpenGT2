@@ -1,11 +1,13 @@
 import type { AssetRepository, TrackAssetEntry } from '../../assets';
 import type { AudioMixer, AudioMixerSnapshot } from '../../audio';
+import type { InputManager } from '../../core/input';
 import {
   type CarCatalogEntry,
   type GtdbRegionVariant,
   selectDefaultGtdbVariant,
 } from '../../formats/gtdb';
-import type { RaceOpponentCandidate } from '../../game';
+import type { RaceOpponentCandidate, RacePhase } from '../../game';
+import type { GhostStore } from '../../io';
 import { type DynoCurveResult } from '../../physics';
 import {
   CHASE_CAMERA_PRESETS,
@@ -23,6 +25,15 @@ import {
   formatPaintSlotLabel,
   samplePaintSlotPreviewCss,
 } from '../carViewer/carViewerModel';
+import {
+  RaceFlowController,
+  type RaceFlowCommand,
+  type RaceResultsData,
+  type RaceSetupCarOption,
+  type RaceSetupTrackOption,
+  buildRaceSetupCarStats,
+  mountRaceScreens,
+} from '../race';
 import {
   computeRpmFillFraction,
   formatElapsedTime,
@@ -48,6 +59,8 @@ export interface DriveViewMountOptions {
   readonly variants: readonly GtdbRegionVariant[];
   readonly loadCarCatalog: LoadCarCatalogFn;
   readonly assetRepository: AssetRepository;
+  readonly inputManager: InputManager;
+  readonly ghostStore?: GhostStore;
   readonly session: DriveSession;
   readonly audioMixer?: AudioMixer;
   readonly debugMode: boolean;
@@ -95,6 +108,8 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     variants,
     loadCarCatalog,
     assetRepository,
+    inputManager,
+    ghostStore,
     session,
     audioMixer,
     debugMode,
@@ -125,14 +140,29 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   let catalogAbort: AbortController | null = null;
   let drawerCollapsed = false;
   let currentPaused = false;
+  let prevRacePhase: RacePhase = 'grid';
+  let prevGhostSaved = false;
   let dynoOpen = false;
   let activeDynoCurve: DynoCurveResult | null = null;
   let lastDynoSpecRef: unknown = null;
   let lastEngineRpm = 0;
 
+  const raceFlow = new RaceFlowController(inputManager);
+  const initialTrackOptions: RaceSetupTrackOption[] = allTracks.map((t) => ({
+    stem: t.stem,
+    compressedBytes: t.totalCompressedBytes,
+    topology: 'unknown',
+    lengthMeters: null,
+    hasGhost: false,
+    ghostBestLapSec: null,
+    bestLapSec: null,
+    bestRaceTimeSec: null,
+  }));
+  raceFlow.setTracks(initialTrackOptions, selectedTrackStem);
+
   const refocusCanvas = (controlToBlur?: HTMLElement): void => {
     controlToBlur?.blur();
-    if (visible && !currentPaused) {
+    if (visible && !currentPaused && raceFlow.getScreen() === 'none') {
       canvas.focus({ preventScroll: true });
     }
   };
@@ -262,18 +292,40 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   }
   trackRow.append(trackLabel, trackSelect);
 
-  // Session Mode toggle (Free Drive / Race)
+  // Session Mode toggle (Free Drive / Time Trial / Race)
+  const openSetupBtn = el('button', 'ogt2-button ogt2-button-primary', 'Race Setup (Car / Track)');
+  openSetupBtn.type = 'button';
+  openSetupBtn.dataset['testid'] = 'drive-open-setup-btn';
+
   const sessionModeField = el('div', 'ogt2-viewer-field');
   sessionModeField.append(el('span', 'ogt2-viewer-label', 'Session Mode'));
-  const sessionModeSeg = el('div', 'ogt2-viewer-seg');
+  const sessionModeSeg = el('div', 'ogt2-viewer-seg ogt2-drive-mode-seg');
   const freeDriveBtn = el('button', 'ogt2-button ogt2-button-subtle is-active', 'Free Drive');
   freeDriveBtn.type = 'button';
   freeDriveBtn.dataset['testid'] = 'drive-session-free';
+  const timeTrialBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Time Trial');
+  timeTrialBtn.type = 'button';
+  timeTrialBtn.dataset['testid'] = 'drive-session-tt';
   const raceModeBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Race (3 Laps)');
   raceModeBtn.type = 'button';
   raceModeBtn.dataset['testid'] = 'drive-session-race';
-  sessionModeSeg.append(freeDriveBtn, raceModeBtn);
+  sessionModeSeg.append(freeDriveBtn, timeTrialBtn, raceModeBtn);
   sessionModeField.append(sessionModeSeg);
+
+  // Ghost Replay toggle
+  const ghostField = el('div', 'ogt2-viewer-field');
+  ghostField.append(el('span', 'ogt2-viewer-label', 'Ghost Car'));
+  const ghostSeg = el('div', 'ogt2-viewer-seg');
+  const ghostOnBtn = el('button', 'ogt2-button ogt2-button-subtle is-active', 'Ghost On');
+  ghostOnBtn.type = 'button';
+  ghostOnBtn.dataset['testid'] = 'drive-ghost-on';
+  const ghostOffBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Ghost Off');
+  ghostOffBtn.type = 'button';
+  ghostOffBtn.dataset['testid'] = 'drive-ghost-off';
+  ghostSeg.append(ghostOnBtn, ghostOffBtn);
+  const ghostMetaText = el('span', 'ogt2-viewer-count', 'No ghost saved for this track');
+  ghostMetaText.dataset['testid'] = 'drive-ghost-meta';
+  ghostField.append(ghostSeg, ghostMetaText);
 
   // Transmission toggle (Auto / Manual)
   const transField = el('div', 'ogt2-viewer-field');
@@ -464,11 +516,13 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   }
 
   drawerBody.append(
+    openSetupBtn,
     regionRow,
     carRow,
     paintField,
     trackRow,
     sessionModeField,
+    ghostField,
     transField,
     absField,
     modeField,
@@ -496,28 +550,6 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   progressBar.max = 100;
   progressBar.value = 0;
   progressBanner.append(progressText, progressBar);
-
-  // Pause overlay
-  const pauseOverlay = el('div', 'ogt2-drive-pause-overlay');
-  pauseOverlay.dataset['testid'] = 'drive-pause-overlay';
-  pauseOverlay.hidden = true;
-  const pauseCard = el('div', 'ogt2-drive-pause-card');
-  const pauseTitle = el('h2', 'ogt2-drive-pause-title', 'Paused');
-  const pauseSub = el(
-    'p',
-    'ogt2-viewer-hint',
-    'Press Esc or P to resume driving, or R to reset the car to the track.',
-  );
-  const pauseActions = el('div', 'ogt2-drive-pause-actions');
-  const resumeBtn = el('button', 'ogt2-button ogt2-button-primary', 'Resume (Esc / P)');
-  resumeBtn.type = 'button';
-  resumeBtn.dataset['testid'] = 'drive-resume-btn';
-  const pauseResetBtn = el('button', 'ogt2-button', 'Reset Car (R)');
-  pauseResetBtn.type = 'button';
-  pauseResetBtn.dataset['testid'] = 'drive-pause-reset-btn';
-  pauseActions.append(resumeBtn, pauseResetBtn);
-  pauseCard.append(pauseTitle, pauseSub, pauseActions);
-  pauseOverlay.append(pauseCard);
 
   // Race Cue & Warnings overlay (Countdown 3-2-1-GO, FINISH, WRONG WAY, SHORTCUT)
   const raceCueOverlay = el('div', 'ogt2-drive-race-cue-wrap');
@@ -578,10 +610,13 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   transBadgeEl.dataset['testid'] = 'drive-hud-transmission';
   const absBadgeEl = el('span', 'ogt2-drive-hud-badge', 'ABS');
   absBadgeEl.dataset['testid'] = 'drive-hud-abs';
+  const ghostBadgeEl = el('span', 'ogt2-drive-hud-badge is-ghost', 'GHOST');
+  ghostBadgeEl.dataset['testid'] = 'drive-hud-ghost';
+  ghostBadgeEl.hidden = true;
   const muteBadgeEl = el('span', 'ogt2-drive-hud-badge is-muted', 'MUTED');
   muteBadgeEl.dataset['testid'] = 'drive-hud-muted';
   muteBadgeEl.hidden = true;
-  badgePill.append(camBadgeEl, transBadgeEl, absBadgeEl, muteBadgeEl);
+  badgePill.append(camBadgeEl, transBadgeEl, absBadgeEl, ghostBadgeEl, muteBadgeEl);
 
   const gaugeCard = el('div', 'ogt2-drive-hud-card ogt2-drive-hud-gauges');
   const speedWrap = el('div', 'ogt2-drive-speed-wrap');
@@ -611,7 +646,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   gaugeCard.append(speedWrap, gearWrap, rpmWrap);
   hudCluster.append(timerPill, badgePill, gaugeCard);
 
-  centerStage.append(statusBanner, progressBanner, raceCueOverlay, pauseOverlay, hudCluster);
+  centerStage.append(statusBanner, progressBanner, raceCueOverlay, hudCluster);
 
   // Right ?debug=1 telemetry panel
   const debugPanel = el('aside', 'ogt2-viewer-panel ogt2-viewer-debug ogt2-drive-debug');
@@ -665,11 +700,34 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   hud.append(topbar, workspace);
 
   // ----- Data & Selection Helpers --------------------------------------------------------------
-  const triggerSessionLoad = (): void => {
-    if (disposed || selectedCar === null || selectedBodyCode === null || selectedTrackStem === null) {
+  const refreshGhostSummaries = async (): Promise<void> => {
+    if (disposed || ghostStore === undefined) {
       return;
     }
-    void session.loadSession({
+    try {
+      const summaries = await ghostStore.listGhostSummaries(assetRepository.volInfo.fingerprint);
+      if (disposed) {
+        return;
+      }
+      const byTrack = new Map(summaries.map((s) => [s.trackId, s]));
+      for (const track of allTracks) {
+        const match = byTrack.get(track.stem);
+        raceFlow.updateTrackMeta(track.stem, {
+          hasGhost: match !== undefined,
+          ghostBestLapSec: match?.bestLapTimeSec ?? null,
+        });
+      }
+      raceScreens.render();
+    } catch {
+      // Ignore ghost listing failures cleanly.
+    }
+  };
+
+  const triggerSessionLoad = async (): Promise<boolean> => {
+    if (disposed || selectedCar === null || selectedBodyCode === null || selectedTrackStem === null) {
+      return false;
+    }
+    return session.loadSession({
       carEntry: selectedCar,
       bodyCode: selectedBodyCode,
       trackStem: selectedTrackStem,
@@ -677,6 +735,96 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       opponentCandidates,
     });
   };
+
+  const handleRaceFlowCommand = (cmd: RaceFlowCommand): void => {
+    switch (cmd.type) {
+      case 'resume-race':
+        session.setPaused(false);
+        canvas.focus({ preventScroll: true });
+        break;
+      case 'restart-race':
+        session.resetCar();
+        session.setPaused(false);
+        canvas.focus({ preventScroll: true });
+        break;
+      case 'open-setup':
+        session.setPaused(true);
+        void refreshGhostSummaries();
+        break;
+      case 'toggle-mute':
+        if (audioMixer !== undefined) {
+          audioMixer.unlockFromUserGesture();
+          audioMixer.toggleMuted();
+        } else {
+          session.setMuted(!session.getSnapshot().muted);
+        }
+        break;
+      case 'start-session': {
+        const matchedCar = viewableCars.find((c) => c.carId === cmd.car.carId) ?? null;
+        if (matchedCar === null) {
+          return;
+        }
+        const snap = session.getSnapshot();
+        const needsReload =
+          !snap.ready ||
+          snap.carId !== matchedCar.carId ||
+          snap.bodyCode !== cmd.car.bodyCode ||
+          snap.trackStem !== cmd.track.stem;
+
+        selectedCar = matchedCar;
+        selectedBodyCode = cmd.car.bodyCode;
+        selectedTrackStem = cmd.track.stem;
+        selectedColorSlot = cmd.paintIndex;
+        carSelect.value = String(matchedCar.carId);
+        trackSelect.value = cmd.track.stem;
+
+        session.setTransmissionMode(cmd.transmissionMode);
+        session.setGhostEnabled(cmd.ghostEnabled);
+
+        const applyModeAndUnpause = (): void => {
+          if (disposed) {
+            return;
+          }
+          if (cmd.sessionMode === 'race') {
+            session.startRace({ targetLaps: 3, countdownSeconds: 3 });
+          } else if (cmd.sessionMode === 'time-trial') {
+            session.startTimeTrial({ ghostEnabled: cmd.ghostEnabled });
+          } else {
+            session.setSessionMode('free-drive');
+          }
+          session.setPaused(false);
+          canvas.focus({ preventScroll: true });
+        };
+
+        if (needsReload) {
+          // Pre-set mode before loading so loadSession spawns opponents cleanly for 'race' mode.
+          if (cmd.sessionMode === 'race') {
+            session.startRace({ targetLaps: 3, countdownSeconds: 3, autoStartCountdown: true });
+          } else if (cmd.sessionMode === 'time-trial') {
+            session.startTimeTrial({ ghostEnabled: cmd.ghostEnabled });
+          } else {
+            session.setSessionMode('free-drive');
+          }
+          void triggerSessionLoad().then((ok) => {
+            if (ok && !disposed) {
+              session.setPaused(false);
+              canvas.focus({ preventScroll: true });
+            }
+          });
+        } else {
+          session.setPaintSlot(cmd.paintIndex);
+          applyModeAndUnpause();
+        }
+        break;
+      }
+    }
+  };
+
+  const raceScreens = mountRaceScreens({
+    container: centerStage,
+    controller: raceFlow,
+    onCommand: handleRaceFlowCommand,
+  });
 
   const renderPaintSwatches = (snapshot: DriveSessionSnapshot): void => {
     const model = snapshot.activeCarModel;
@@ -746,8 +894,9 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     const chosen = bodies.find((b) => b.hasDay) ?? bodies[0];
     selectedBodyCode = chosen?.bodyCode ?? null;
     selectedColorSlot = 0;
+    raceFlow.syncExternalSelection({ carId: entry.carId, paintIndex: 0 });
     if (autoLoad) {
-      triggerSessionLoad();
+      void triggerSessionLoad();
     }
   };
 
@@ -777,15 +926,26 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       }
       viewableCars = filterViewerCars(result.entries, assetRepository.carAssetIndex, '');
       opponentCandidates = [];
+      const setupCarOptions: RaceSetupCarOption[] = [];
       for (const entry of viewableCars) {
         const bodies = buildCarBodyOptions(entry, assetRepository.carAssetIndex);
-        const dayBody = bodies.find((b) => b.hasDay);
+        const dayBody = bodies.find((b) => b.hasDay) ?? bodies[0];
         if (dayBody !== undefined) {
-          opponentCandidates.push({ carEntry: entry, bodyCode: dayBody.bodyCode });
+          if (dayBody.hasDay) {
+            opponentCandidates.push({ carEntry: entry, bodyCode: dayBody.bodyCode });
+          }
+          setupCarOptions.push({
+            carId: entry.carId,
+            bodyCode: dayBody.bodyCode,
+            displayName: entry.name.displayName,
+            stats: buildRaceSetupCarStats(entry),
+            paintCount: 1,
+          });
         }
       }
       session.setOpponentCandidates(opponentCandidates);
       const initial = findInitialViewableCar(viewableCars, assetRepository.carAssetIndex);
+      raceFlow.setCars(setupCarOptions, initial?.carId ?? null);
       if (initial !== null) {
         selectCarEntry(initial, false);
       } else {
@@ -793,9 +953,11 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
         selectedBodyCode = null;
       }
       populateCarSelect();
+      raceScreens.render();
+      void refreshGhostSummaries();
       statusBanner.hidden = true;
       if (visible && initialLoadTriggered) {
-        triggerSessionLoad();
+        void triggerSessionLoad();
       }
     } catch (error: unknown) {
       if (disposed || controller.signal.aborted) {
@@ -837,9 +999,27 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(carSelect);
   });
 
+  openSetupBtn.addEventListener('click', () => {
+    openSetupBtn.blur();
+    session.setPaused(true);
+    raceFlow.syncExternalSelection({
+      sessionMode: session.getSnapshot().sessionMode,
+      carId: selectedCar?.carId ?? null,
+      paintIndex: selectedColorSlot,
+      trackStem: selectedTrackStem,
+      ghostEnabled: session.getSnapshot().ghostEnabled,
+      transmissionMode: session.getSnapshot().transmissionMode,
+      muted: session.getSnapshot().muted,
+    });
+    raceFlow.openSetup({ canResume: session.getSnapshot().ready });
+    raceScreens.render();
+    void refreshGhostSummaries();
+  });
+
   trackSelect.addEventListener('change', () => {
     selectedTrackStem = trackSelect.value;
-    triggerSessionLoad();
+    raceFlow.syncExternalSelection({ trackStem: selectedTrackStem });
+    void triggerSessionLoad();
     refocusCanvas(trackSelect);
   });
 
@@ -848,9 +1028,24 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(freeDriveBtn);
   });
 
+  timeTrialBtn.addEventListener('click', () => {
+    session.startTimeTrial();
+    refocusCanvas(timeTrialBtn);
+  });
+
   raceModeBtn.addEventListener('click', () => {
     session.startRace({ targetLaps: 3, countdownSeconds: 3 });
     refocusCanvas(raceModeBtn);
+  });
+
+  ghostOnBtn.addEventListener('click', () => {
+    session.setGhostEnabled(true);
+    refocusCanvas(ghostOnBtn);
+  });
+
+  ghostOffBtn.addEventListener('click', () => {
+    session.setGhostEnabled(false);
+    refocusCanvas(ghostOffBtn);
   });
 
   autoTransBtn.addEventListener('click', () => {
@@ -906,19 +1101,6 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   pauseBtn.addEventListener('click', () => {
     session.togglePaused();
     refocusCanvas(pauseBtn);
-  });
-
-  resumeBtn.addEventListener('click', () => {
-    session.setPaused(false);
-    resumeBtn.blur();
-    canvas.focus({ preventScroll: true });
-  });
-
-  pauseResetBtn.addEventListener('click', () => {
-    session.resetCar();
-    session.setPaused(false);
-    pauseResetBtn.blur();
-    canvas.focus({ preventScroll: true });
   });
 
   wireCheck.addEventListener('change', () => {
@@ -978,12 +1160,89 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     }
     const wasPaused = currentPaused;
     currentPaused = snapshot.paused;
-    if (wasPaused && !currentPaused && visible) {
-      canvas.focus({ preventScroll: true });
+
+    if (snapshot.carId !== null && snapshot.activeCarModel !== null) {
+      raceFlow.updateCarPaintCount(
+        snapshot.carId,
+        snapshot.activeCarModel.texture?.source.colorCount ?? 1,
+      );
+    }
+    if (snapshot.trackStem !== null) {
+      const courseSummary = session.getTrackCourseSummary();
+      raceFlow.updateTrackMeta(snapshot.trackStem, {
+        ...(courseSummary !== null
+          ? {
+              topology: courseSummary.isClosedCircuit ? 'closed-circuit' : 'point-to-point',
+              lengthMeters: courseSummary.totalLengthMeters,
+            }
+          : {}),
+        hasGhost: snapshot.ghostAvailable,
+        ghostBestLapSec: snapshot.ghostBestLapTimeSec,
+      });
     }
 
+    raceFlow.syncExternalSelection({
+      sessionMode: snapshot.sessionMode,
+      carId: snapshot.carId,
+      paintIndex: snapshot.colorSlotIndex,
+      trackStem: snapshot.trackStem,
+      ghostEnabled: snapshot.ghostEnabled,
+      transmissionMode: snapshot.transmissionMode,
+      muted: snapshot.muted,
+      canResumeFromSetup: snapshot.ready,
+    });
+
+    if (snapshot.ghostSavedThisSession && !prevGhostSaved) {
+      void refreshGhostSummaries();
+    }
+    prevGhostSaved = snapshot.ghostSavedThisSession;
+
+    // Transition InputManager cleanly between `race` <-> `menu` on Pause and Race Finish (`M10.7`)
+    if (visible && snapshot.ready) {
+      if (snapshot.paused && !wasPaused && raceFlow.getScreen() === 'none') {
+        raceFlow.openPause();
+      } else if (!snapshot.paused && wasPaused && raceFlow.getScreen() === 'pause') {
+        raceFlow.closeToRace();
+        canvas.focus({ preventScroll: true });
+      }
+      if (
+        snapshot.sessionMode === 'race' &&
+        snapshot.racePhase === 'finished' &&
+        prevRacePhase !== 'finished'
+      ) {
+        const telemetryRace = session.getTelemetry().race;
+        const standings = session.getRaceStandingsSnapshot();
+        const resultsData: RaceResultsData = {
+          sessionMode: snapshot.sessionMode,
+          trackStem: snapshot.trackStem ?? 'track',
+          carName: selectedCar?.name.displayName ?? snapshot.bodyCode ?? 'Vehicle',
+          standings,
+          playerPosition: telemetryRace.position,
+          totalRacers: telemetryRace.totalRacers,
+          totalTimeSec: telemetryRace.finishTimeSec ?? telemetryRace.raceElapsedSec,
+          bestLapTimeSec: telemetryRace.bestLapTimeSec,
+          lapTimesSec: telemetryRace.lapTimesSec,
+          isNewBestLap: false,
+          isNewBestRace: false,
+          ghostSaved: snapshot.ghostSavedThisSession,
+          savedTrackBestLapSec: telemetryRace.bestLapTimeSec,
+          savedTrackBestRaceSec: telemetryRace.finishTimeSec,
+        };
+        raceFlow.openResults(resultsData);
+      }
+    }
+    prevRacePhase = snapshot.racePhase;
+
     freeDriveBtn.classList.toggle('is-active', snapshot.sessionMode === 'free-drive');
+    timeTrialBtn.classList.toggle('is-active', snapshot.sessionMode === 'time-trial');
     raceModeBtn.classList.toggle('is-active', snapshot.sessionMode === 'race');
+    ghostOnBtn.classList.toggle('is-active', snapshot.ghostEnabled);
+    ghostOffBtn.classList.toggle('is-active', !snapshot.ghostEnabled);
+    ghostMetaText.textContent = snapshot.ghostAvailable
+      ? snapshot.ghostBestLapTimeSec !== null
+        ? `Track ghost · Best ${formatNullableLapTime(snapshot.ghostBestLapTimeSec)}`
+        : 'Track ghost ready'
+      : 'No ghost saved for this track';
     autoTransBtn.classList.toggle('is-active', snapshot.transmissionMode === 'auto');
     manualTransBtn.classList.toggle('is-active', snapshot.transmissionMode === 'manual');
     absOnBtn.classList.toggle('is-active', snapshot.absEnabled);
@@ -995,7 +1254,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     wireCheck.checked = snapshot.wireframe;
     freeCamCheck.checked = snapshot.debugFreeCamActive;
     pauseBtn.textContent = snapshot.paused ? 'Resume (P)' : 'Pause (P)';
-    pauseOverlay.hidden = !snapshot.paused || !snapshot.ready;
+    raceScreens.render();
 
     camBadgeEl.textContent = snapshot.debugFreeCamActive
       ? 'Debug Free Cam'
@@ -1084,6 +1343,10 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       : CHASE_CAMERA_PRESETS[telemetry.cameraPreset].label;
     transBadgeEl.textContent = telemetry.transmissionMode === 'auto' ? 'AUTO' : 'MANUAL';
     absBadgeEl.textContent = telemetry.absEnabled ? 'ABS' : 'ABS OFF';
+    ghostBadgeEl.hidden = !race.ghostActive && !race.ghostSavedThisSession;
+    ghostBadgeEl.textContent = race.ghostSavedThisSession
+      ? 'GHOST SAVED'
+      : 'GHOST';
 
     if (dynoOpen && activeDynoCurve !== null) {
       renderDynoChart(dynoCanvas, activeDynoCurve, lastEngineRpm);
@@ -1121,7 +1384,13 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       }
       visible = nextVisible;
       hud.hidden = !nextVisible;
-      if (nextVisible && !currentPaused) {
+      if (!nextVisible) {
+        raceFlow.closeSilent();
+        raceScreens.setActive(false);
+        return;
+      }
+      raceScreens.setActive(true);
+      if (!currentPaused && raceFlow.getScreen() === 'none') {
         canvas.focus({ preventScroll: true });
       }
     },
@@ -1131,7 +1400,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       }
       initialLoadTriggered = true;
       if (selectedCar !== null && selectedBodyCode !== null && selectedTrackStem !== null) {
-        triggerSessionLoad();
+        void triggerSessionLoad();
       }
     },
     updateState,
@@ -1142,6 +1411,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
         return;
       }
       disposed = true;
+      raceScreens.dispose();
       unsubscribeAudioMixer?.();
       catalogAbort?.abort();
       carsTabBtn.removeEventListener('click', onSwitchToCarViewer);

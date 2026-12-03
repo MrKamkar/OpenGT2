@@ -524,6 +524,8 @@ export function initApp(): void {
             loadCarCatalog: (params, signal) =>
               client.loadCarCatalog(params, signal !== undefined ? { signal } : undefined),
             assetRepository: repo,
+            inputManager,
+            ghostStore,
             session: dSession,
             audioMixer,
             debugMode,
