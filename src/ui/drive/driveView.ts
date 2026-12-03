@@ -26,6 +26,10 @@ import {
   computeRpmFillFraction,
   formatElapsedTime,
   formatGearLabel,
+  formatLapCounter,
+  formatNullableLapTime,
+  formatPositionLabel,
+  formatRaceCueLabel,
   formatRpm,
   formatSpeedKph,
   isRedlineRpm,
@@ -256,6 +260,19 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   }
   trackRow.append(trackLabel, trackSelect);
 
+  // Session Mode toggle (Free Drive / Race)
+  const sessionModeField = el('div', 'ogt2-viewer-field');
+  sessionModeField.append(el('span', 'ogt2-viewer-label', 'Session Mode'));
+  const sessionModeSeg = el('div', 'ogt2-viewer-seg');
+  const freeDriveBtn = el('button', 'ogt2-button ogt2-button-subtle is-active', 'Free Drive');
+  freeDriveBtn.type = 'button';
+  freeDriveBtn.dataset['testid'] = 'drive-session-free';
+  const raceModeBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Race (3 Laps)');
+  raceModeBtn.type = 'button';
+  raceModeBtn.dataset['testid'] = 'drive-session-race';
+  sessionModeSeg.append(freeDriveBtn, raceModeBtn);
+  sessionModeField.append(sessionModeSeg);
+
   // Transmission toggle (Auto / Manual)
   const transField = el('div', 'ogt2-viewer-field');
   transField.append(el('span', 'ogt2-viewer-label', 'Transmission'));
@@ -449,6 +466,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     carRow,
     paintField,
     trackRow,
+    sessionModeField,
     transField,
     absField,
     modeField,
@@ -499,15 +517,57 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   pauseCard.append(pauseTitle, pauseSub, pauseActions);
   pauseOverlay.append(pauseCard);
 
+  // Race Cue & Warnings overlay (Countdown 3-2-1-GO, FINISH, WRONG WAY, SHORTCUT)
+  const raceCueOverlay = el('div', 'ogt2-drive-race-cue-wrap');
+  raceCueOverlay.dataset['testid'] = 'drive-race-cue-wrap';
+  const raceCueBanner = el('div', 'ogt2-drive-race-cue');
+  raceCueBanner.dataset['testid'] = 'drive-hud-countdown';
+  raceCueBanner.hidden = true;
+  const wrongWayBanner = el('div', 'ogt2-drive-race-warn is-wrong-way', 'WRONG WAY');
+  wrongWayBanner.dataset['testid'] = 'drive-hud-wrong-way';
+  wrongWayBanner.hidden = true;
+  const invalidLapBanner = el('div', 'ogt2-drive-race-warn is-invalid-lap', 'SHORTCUT — LAP INVALID');
+  invalidLapBanner.dataset['testid'] = 'drive-hud-invalid-lap';
+  invalidLapBanner.hidden = true;
+  raceCueOverlay.append(raceCueBanner, wrongWayBanner, invalidLapBanner);
+
   // Driving HUD (Standard browser UI fonts per M9.9)
   const hudCluster = el('div', 'ogt2-drive-hud');
   hudCluster.dataset['testid'] = 'drive-hud';
 
   const timerPill = el('div', 'ogt2-drive-hud-card ogt2-drive-hud-timer');
-  timerPill.append(el('span', 'ogt2-drive-hud-label', 'TIME'));
+  const posGroup = el('div', 'ogt2-drive-hud-metric');
+  posGroup.append(el('span', 'ogt2-drive-hud-label', 'POS'));
+  const posValueEl = el('span', 'ogt2-drive-hud-time-val', '1/1');
+  posValueEl.dataset['testid'] = 'drive-hud-position';
+  posGroup.append(posValueEl);
+  posGroup.hidden = true;
+
+  const lapGroup = el('div', 'ogt2-drive-hud-metric');
+  lapGroup.append(el('span', 'ogt2-drive-hud-label', 'LAP'));
+  const lapValueEl = el('span', 'ogt2-drive-hud-time-val', '1');
+  lapValueEl.dataset['testid'] = 'drive-hud-lap';
+  lapGroup.append(lapValueEl);
+
+  const curTimeGroup = el('div', 'ogt2-drive-hud-metric');
+  curTimeGroup.append(el('span', 'ogt2-drive-hud-label', 'TIME'));
   const timerValueEl = el('span', 'ogt2-drive-hud-time-val', '00:00.00');
   timerValueEl.dataset['testid'] = 'drive-hud-timer';
-  timerPill.append(timerValueEl);
+  curTimeGroup.append(timerValueEl);
+
+  const lastTimeGroup = el('div', 'ogt2-drive-hud-metric');
+  lastTimeGroup.append(el('span', 'ogt2-drive-hud-label', 'LAST'));
+  const lastLapValueEl = el('span', 'ogt2-drive-hud-time-val is-sub', '--:--.--');
+  lastLapValueEl.dataset['testid'] = 'drive-hud-last-lap';
+  lastTimeGroup.append(lastLapValueEl);
+
+  const bestTimeGroup = el('div', 'ogt2-drive-hud-metric');
+  bestTimeGroup.append(el('span', 'ogt2-drive-hud-label', 'BEST'));
+  const bestLapValueEl = el('span', 'ogt2-drive-hud-time-val is-best', '--:--.--');
+  bestLapValueEl.dataset['testid'] = 'drive-hud-best-lap';
+  bestTimeGroup.append(bestLapValueEl);
+
+  timerPill.append(posGroup, lapGroup, curTimeGroup, lastTimeGroup, bestTimeGroup);
 
   const badgePill = el('div', 'ogt2-drive-hud-card ogt2-drive-hud-meta');
   const camBadgeEl = el('span', 'ogt2-drive-hud-badge', 'Chase Standard');
@@ -549,7 +609,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   gaugeCard.append(speedWrap, gearWrap, rpmWrap);
   hudCluster.append(timerPill, badgePill, gaugeCard);
 
-  centerStage.append(statusBanner, progressBanner, pauseOverlay, hudCluster);
+  centerStage.append(statusBanner, progressBanner, raceCueOverlay, pauseOverlay, hudCluster);
 
   // Right ?debug=1 telemetry panel
   const debugPanel = el('aside', 'ogt2-viewer-panel ogt2-viewer-debug ogt2-drive-debug');
@@ -771,6 +831,16 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(trackSelect);
   });
 
+  freeDriveBtn.addEventListener('click', () => {
+    session.setSessionMode('free-drive');
+    refocusCanvas(freeDriveBtn);
+  });
+
+  raceModeBtn.addEventListener('click', () => {
+    session.startRace({ targetLaps: 3, countdownSeconds: 3 });
+    refocusCanvas(raceModeBtn);
+  });
+
   autoTransBtn.addEventListener('click', () => {
     session.setTransmissionMode('auto');
     refocusCanvas(autoTransBtn);
@@ -900,6 +970,8 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       canvas.focus({ preventScroll: true });
     }
 
+    freeDriveBtn.classList.toggle('is-active', snapshot.sessionMode === 'free-drive');
+    raceModeBtn.classList.toggle('is-active', snapshot.sessionMode === 'race');
     autoTransBtn.classList.toggle('is-active', snapshot.transmissionMode === 'auto');
     manualTransBtn.classList.toggle('is-active', snapshot.transmissionMode === 'manual');
     absOnBtn.classList.toggle('is-active', snapshot.absEnabled);
@@ -958,7 +1030,36 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     lastEngineRpm = telemetry.engineRpm;
     speedValueEl.textContent = formatSpeedKph(telemetry.speedKph);
     gearValueEl.textContent = formatGearLabel(telemetry.gear);
-    timerValueEl.textContent = formatElapsedTime(telemetry.elapsedSeconds);
+
+    const race = telemetry.race;
+    const isRaceMode = race.sessionMode === 'race';
+    posGroup.hidden = !isRaceMode;
+    posValueEl.textContent = formatPositionLabel(race.position, race.totalRacers);
+    lapValueEl.textContent = formatLapCounter(race.currentLap, race.targetLaps, isRaceMode);
+    timerValueEl.textContent = formatElapsedTime(
+      isRaceMode && race.phase === 'finished' && race.finishTimeSec !== null
+        ? race.finishTimeSec
+        : race.currentLapTimeSec,
+    );
+    lastLapValueEl.textContent = formatNullableLapTime(race.lastLapTimeSec);
+    bestLapValueEl.textContent = formatNullableLapTime(race.bestLapTimeSec);
+
+    const cueLabel = isRaceMode ? formatRaceCueLabel(race.phase, race.countdownCue) : null;
+    if (cueLabel !== null) {
+      raceCueBanner.hidden = false;
+      raceCueBanner.textContent =
+        race.phase === 'finished' && race.finishTimeSec !== null
+          ? `${cueLabel} · ${formatElapsedTime(race.finishTimeSec)}`
+          : cueLabel;
+      raceCueBanner.classList.toggle('is-go', race.countdownCue === 'GO');
+      raceCueBanner.classList.toggle('is-finish', race.phase === 'finished');
+    } else {
+      raceCueBanner.hidden = true;
+    }
+
+    wrongWayBanner.hidden = !race.wrongWay;
+    invalidLapBanner.hidden = !race.currentLapInvalid;
+
     rpmValueEl.textContent = formatRpm(telemetry.engineRpm);
 
     const fill = computeRpmFillFraction(telemetry.engineRpm, telemetry.redlineRpm);

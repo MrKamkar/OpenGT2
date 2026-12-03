@@ -630,7 +630,7 @@ encodeCarId(code):
 | --- | --- | --- | --- | --- |
 | `+0x00` | 2 B | `uint16` | `prevSeg` index | **E3** |
 | `+0x02` | 2 B | `uint16` | `nextSeg` index | **E3** |
-| `+0x18..+0x23` | 12 B | `int32[3]` | Start centerline `(X, Z_up, Y_lat)` (`1024 × vertexUnit`) | **E1** |
+| `+0x18..+0x23` | 12 B | `int32[3]` | Start centerline `(X, Z_up, Y_lat)` (`1024 × vertexUnit`; `nextSegment` cycle 3D arc length matches `trackLengthRaw / 65536` within `< 0.0001 m` across `126/126` tracks, `tests/unit/raceCourseRealArchive.test.ts`) | **E3** |
 | `+0x30..+0x3B` | 12 B | `int32[3]` | Segment center `(X, Z_up, Y_lat)` used for cell origin extraction | **E3** cell / **E1** center |
 | `+0x44..+0x93` | 80 B | `int32[20]` | Two `10 × int32` world bounding prisms | **E1** |
 | `+0x94` | 4 B | `uint32` | `subMesh1Off` (`LOD1` / far low-detail `0x44` B sub-mesh header) | **E3** |

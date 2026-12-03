@@ -2204,8 +2204,90 @@ body {
 
 .ogt2-drive-hud-timer {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
+  gap: 8px 14px;
+}
+
+.ogt2-drive-hud-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ogt2-drive-hud-metric[hidden] {
+  display: none;
+}
+
+.ogt2-drive-hud-time-val.is-sub {
+  font-size: 0.88rem;
+  color: var(--ogt2-muted);
+}
+
+.ogt2-drive-hud-time-val.is-best {
+  font-size: 0.88rem;
+  color: #4ade80;
+}
+
+.ogt2-drive-race-cue-wrap {
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   gap: 8px;
+  pointer-events: none;
+}
+
+.ogt2-drive-race-cue {
+  padding: 10px 26px;
+  border-radius: 12px;
+  background: rgba(10, 14, 24, 0.84);
+  border: 2px solid rgba(56, 189, 248, 0.65);
+  color: #f8fafc;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 2.2rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(8px);
+}
+
+.ogt2-drive-race-cue.is-go {
+  border-color: rgba(74, 222, 128, 0.85);
+  color: #4ade80;
+}
+
+.ogt2-drive-race-cue.is-finish {
+  font-size: 1.5rem;
+  border-color: rgba(250, 204, 21, 0.85);
+  color: #fde047;
+}
+
+.ogt2-drive-race-warn {
+  padding: 5px 14px;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  backdrop-filter: blur(6px);
+}
+
+.ogt2-drive-race-warn.is-wrong-way {
+  background: rgba(220, 38, 38, 0.88);
+  border: 1px solid rgba(254, 202, 202, 0.85);
+  color: #ffffff;
+}
+
+.ogt2-drive-race-warn.is-invalid-lap {
+  background: rgba(180, 83, 9, 0.86);
+  border: 1px solid rgba(253, 230, 138, 0.75);
+  color: #fef3c7;
+}
+
+.ogt2-drive-race-cue[hidden],
+.ogt2-drive-race-warn[hidden] {
+  display: none;
 }
 
 .ogt2-drive-hud-label {

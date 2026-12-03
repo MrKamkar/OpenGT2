@@ -27,6 +27,12 @@ import {
   hasCdpWheelPalette,
 } from '../../src/renderer';
 import { buildSyntheticCdo } from '../fixtures/buildCdo';
+import {
+  formatLapCounter,
+  formatNullableLapTime,
+  formatPositionLabel,
+  formatRaceCueLabel,
+} from '../../src/ui/drive/driveModel';
 import { buildSyntheticCdp } from '../fixtures/buildCdp';
 import { buildTim } from '../fixtures/buildTim';
 import { buildSyntheticTro, type SyntheticSegmentSpec } from '../fixtures/buildTro';
@@ -1255,6 +1261,126 @@ describe('DriveRenderer, AssetRepository collision upgrade, and DriveSession (M9
     const afterReset = session.getTelemetry();
     expect(afterReset.speedKph).toBeLessThan(0.5);
     expect(Number.isFinite(afterReset.pose.position.y)).toBe(true);
+
+    session.dispose();
+    glContext.dispose();
+    expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+  });
+
+  it('integrates RaceStateMachine, LapTracker, and RaceStandings in DriveSession with grid launch lock and clean KeyR restart (M10.3)', async () => {
+    expect(formatLapCounter(1, 3, true)).toBe('1/3');
+    expect(formatLapCounter(4, 3, true)).toBe('3/3');
+    expect(formatLapCounter(2, 3, false)).toBe('2');
+    expect(formatPositionLabel(1, 1)).toBe('1/1');
+    expect(formatNullableLapTime(null)).toBe('--:--.--');
+    expect(formatNullableLapTime(65.43)).toBe('01:05.43');
+    expect(formatRaceCueLabel('countdown', 2)).toBe('2');
+    expect(formatRaceCueLabel('racing', 'GO')).toBe('GO!');
+    expect(formatRaceCueLabel('finished', null)).toBe('FINISH');
+    expect(formatRaceCueLabel('racing', null)).toBeNull();
+
+    const harness = createDriveGlHarness();
+    const glContext = new GlContext(harness.canvas, {
+      getDevicePixelRatio: () => 1,
+      createResizeObserver: () => ({ observe: () => {}, disconnect: () => {} }),
+    });
+    const carModel = makeTestCarModel();
+    const trackModel = makeTestTrackModel(true);
+    const entries: VolEntry[] = [
+      { path: 'carobj/a1000.cdo.gz', kind: 'file', address: 2048, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/syn_trk.tro.gz', kind: 'file', address: 4096, size: 100, unixTime: 0, isGzip: true },
+    ];
+    const repo = new AssetRepository({
+      volInfo: {
+        fingerprint: 'fp_race_wiring',
+        fileCount: 2,
+        entryCount: 3,
+        warnings: [],
+        variant: 'unknown',
+      },
+      entries,
+      backend: {
+        list: async () => entries,
+        read: async () => new Uint8Array(0),
+        readDecompressed: async () => new Uint8Array(0),
+        loadCarResources: vi.fn(async () => ({ carModel })),
+        loadTrackResources: vi.fn(async () => ({ trackModel })),
+      },
+    });
+
+    const input = new InputManager({ initialContext: 'race' });
+    const session = new DriveSession({
+      glContext,
+      gl: harness.gl,
+      inputManager: input,
+      assetRepository: repo,
+      gamepadProvider: () => [],
+      raf: { request: () => 1, cancel: () => {} },
+    });
+
+    session.start();
+    const loaded = await session.loadSession({
+      carEntry: createTestCatalogEntry(91),
+      bodyCode: 'a1000',
+      trackStem: 'syn_trk',
+    });
+    expect(loaded).toBe(true);
+    expect(session.getSessionMode()).toBe('free-drive');
+    expect(session.getTelemetry().race.sessionMode).toBe('free-drive');
+    expect(session.getTelemetry().race.launchLocked).toBe(false);
+
+    // Switch to Race mode (3 laps, 3 s countdown)
+    session.startRace({ targetLaps: 3, countdownSeconds: 3 });
+    expect(session.getSnapshot().sessionMode).toBe('race');
+    expect(session.getSnapshot().racePhase).toBe('countdown');
+    const gridStartZ = session.getTelemetry().pose.position.z;
+
+    // Hold full throttle during 2.5 s of Countdown -> car MUST stay pinned on grid!
+    input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+    for (let i = 0; i < 50; i += 1) {
+      session.stepFrame(0.05);
+    }
+    const midCountdown = session.getTelemetry();
+    expect(midCountdown.race.phase).toBe('countdown');
+    expect(midCountdown.race.launchLocked).toBe(true);
+    expect(midCountdown.race.countdownStep).toBe(1);
+    expect(midCountdown.speedKph).toBeLessThan(1.5);
+    expect(Math.abs(midCountdown.pose.position.z - gridStartZ)).toBeLessThan(0.5);
+
+    // Advance remaining 0.6 s to cross into Racing (GO!) + 1.5 s driving
+    for (let i = 0; i < 42; i += 1) {
+      session.stepFrame(0.05);
+    }
+    input.handleKeyEvent({ type: 'keyup', code: 'KeyW', repeat: false });
+
+    const racingTelem = session.getTelemetry();
+    expect(racingTelem.race.phase).toBe('racing');
+    expect(racingTelem.race.launchLocked).toBe(false);
+    expect(racingTelem.race.position).toBe(1);
+    expect(racingTelem.race.totalRacers).toBe(1);
+    expect(racingTelem.race.currentLap).toBe(1);
+    expect(racingTelem.race.targetLaps).toBe(3);
+    expect(racingTelem.race.raceElapsedSec).toBeGreaterThan(1.0);
+    expect(racingTelem.speedKph).toBeGreaterThan(20);
+    expect(racingTelem.pose.position.z).toBeLessThan(gridStartZ - 5);
+
+    // Pressing KeyR in Race mode resets cleanly to start grid and restarts Countdown
+    input.handleKeyEvent({ type: 'keydown', code: 'KeyR', repeat: false });
+    session.stepFrame(0.016);
+    input.handleKeyEvent({ type: 'keyup', code: 'KeyR', repeat: false });
+
+    const restarted = session.getTelemetry();
+    expect(restarted.race.phase).toBe('countdown');
+    expect(restarted.race.launchLocked).toBe(true);
+    expect(restarted.race.countdownStep).toBe(3);
+    expect(restarted.race.raceElapsedSec).toBe(0);
+    expect(restarted.speedKph).toBeLessThan(1);
+    expect(restarted.pose.position.z).toBeCloseTo(gridStartZ, 2);
+
+    // Switching back to Free Drive restores immediate unlocked driving
+    session.setSessionMode('free-drive');
+    expect(session.getSnapshot().sessionMode).toBe('free-drive');
+    expect(session.getTelemetry().race.launchLocked).toBe(false);
 
     session.dispose();
     glContext.dispose();

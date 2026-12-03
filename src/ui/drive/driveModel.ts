@@ -54,3 +54,45 @@ export function isRedlineRpm(rpm: number, redlineRpm: number): boolean {
   }
   return rpm >= redlineRpm * 0.92;
 }
+
+export function formatNullableLapTime(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) {
+    return '--:--.--';
+  }
+  return formatElapsedTime(seconds);
+}
+
+export function formatLapCounter(
+  currentLap: number,
+  targetLaps: number,
+  isRaceMode: boolean,
+): string {
+  const safeLap = Number.isFinite(currentLap) && currentLap >= 1 ? Math.floor(currentLap) : 1;
+  if (!isRaceMode) {
+    return String(safeLap);
+  }
+  const safeTarget = Number.isFinite(targetLaps) && targetLaps >= 1 ? Math.floor(targetLaps) : 1;
+  return `${String(Math.min(safeLap, safeTarget))}/${String(safeTarget)}`;
+}
+
+export function formatPositionLabel(position: number, totalRacers: number): string {
+  const safePos = Number.isFinite(position) && position >= 1 ? Math.floor(position) : 1;
+  const safeTotal = Number.isFinite(totalRacers) && totalRacers >= 1 ? Math.floor(totalRacers) : 1;
+  return `${String(Math.min(safePos, safeTotal))}/${String(safeTotal)}`;
+}
+
+export function formatRaceCueLabel(
+  phase: 'grid' | 'countdown' | 'racing' | 'finished',
+  countdownCue: number | 'GO' | null,
+): string | null {
+  if (phase === 'finished') {
+    return 'FINISH';
+  }
+  if (countdownCue === 'GO') {
+    return 'GO!';
+  }
+  if (typeof countdownCue === 'number' && Number.isFinite(countdownCue) && countdownCue > 0) {
+    return String(Math.ceil(countdownCue));
+  }
+  return null;
+}

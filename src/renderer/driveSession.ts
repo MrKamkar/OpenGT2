@@ -15,16 +15,30 @@ import {
   type TrackModel,
   type TrackSegmentInfo,
 } from '../formats/track';
+import {
+  DEFAULT_RACE_COUNTDOWN_SECONDS,
+  DEFAULT_RACE_TARGET_LAPS,
+  LapTracker,
+  type RaceCountdownCue,
+  type RacePhase,
+  RaceStandings,
+  RaceStateMachine,
+  resolveTrackCourse,
+} from '../game';
 import type { VolReaderEngineAudioResult } from '../workers/volReaderProtocol';
 import {
   type CarPhysicsSpec,
   CollisionIndex,
   DriveControlAdapter,
+  FIXED_DT,
   type PhysicsVec3,
   type TransmissionMode,
+  VEC3_FORWARD,
+  type VehicleControls,
   type VehiclePose,
   VehicleSimulation,
   buildCarPhysicsSpec,
+  quatRotateVec3,
 } from '../physics';
 import type { RenderMode } from './carRenderer';
 import type {
@@ -53,6 +67,37 @@ import {
 } from './types';
 import { type DriveWheelRenderTuple, hasCdpWheelPalette } from './wheelMesh';
 
+export type DriveSessionMode = 'free-drive' | 'race';
+
+export interface DriveRaceTelemetry {
+  readonly sessionMode: DriveSessionMode;
+  readonly phase: RacePhase;
+  readonly targetLaps: number;
+  readonly countdownStep: number | null;
+  readonly countdownCue: RaceCountdownCue;
+  readonly countdownRemainingSec: number;
+  readonly controlsLocked: boolean;
+  readonly launchLocked: boolean;
+  readonly raceElapsedSec: number;
+  readonly finishTimeSec: number | null;
+  readonly currentLap: number;
+  readonly completedLaps: number;
+  readonly currentLapTimeSec: number;
+  readonly lastLapTimeSec: number | null;
+  readonly bestLapTimeSec: number | null;
+  readonly lapTimesSec: readonly number[];
+  readonly clearedCheckpoints: number;
+  readonly requiredCheckpoints: number;
+  readonly currentLapInvalid: boolean;
+  readonly shortcutCount: number;
+  readonly wrongWay: boolean;
+  readonly position: number;
+  readonly totalRacers: number;
+  readonly lapProgressMeters: number;
+  readonly totalProgressMeters: number;
+  readonly trackLengthMeters: number;
+}
+
 export interface DriveSpawnPose {
   readonly position: PhysicsVec3;
   readonly yawRad: number;
@@ -79,6 +124,7 @@ export interface DriveTelemetrySnapshot {
   readonly muted: boolean;
   readonly gamepadConnected: boolean;
   readonly pose: VehiclePose;
+  readonly race: DriveRaceTelemetry;
 }
 
 export interface DriveDebugStats {
@@ -106,6 +152,9 @@ export interface DriveSessionSnapshot {
   readonly wireframe: boolean;
   readonly transmissionMode: TransmissionMode;
   readonly absEnabled: boolean;
+  readonly sessionMode: DriveSessionMode;
+  readonly racePhase: RacePhase;
+  readonly targetLaps: number;
   readonly cameraPreset: ChaseCameraPresetId;
   readonly debugFreeCamActive: boolean;
   readonly paused: boolean;
@@ -139,6 +188,9 @@ export interface DriveSessionOptions {
   readonly externalMuteControl?: boolean;
   readonly gamepadProvider?: GamepadProvider;
   readonly initialMode?: RenderMode;
+  readonly initialSessionMode?: DriveSessionMode;
+  readonly targetLaps?: number;
+  readonly countdownSeconds?: number;
   readonly rendererFactory?: (
     gl: WebGL2DriveRendererContext,
     options: DriveRendererOptions,
@@ -379,6 +431,12 @@ export class DriveSession {
   private wireframe = false;
   private transmissionMode: TransmissionMode = 'auto';
   private absEnabled = true;
+  private sessionMode: DriveSessionMode;
+  private targetLaps: number;
+  private countdownSeconds: number;
+  private readonly raceStateMachine: RaceStateMachine;
+  private lapTracker: LapTracker | null = null;
+  private raceStandings: RaceStandings | null = null;
   private paused = false;
   private muted = false;
   private gamepadConnected = false;
@@ -468,6 +526,13 @@ export class DriveSession {
       ...(options.gamepadProvider !== undefined ? { gamepadProvider: options.gamepadProvider } : {}),
     });
     this.renderMode = options.initialMode ?? 'hd';
+    this.sessionMode = options.initialSessionMode ?? 'free-drive';
+    this.targetLaps = options.targetLaps ?? DEFAULT_RACE_TARGET_LAPS;
+    this.countdownSeconds = options.countdownSeconds ?? DEFAULT_RACE_COUNTDOWN_SECONDS;
+    this.raceStateMachine = new RaceStateMachine({
+      targetLaps: this.targetLaps,
+      countdownSeconds: this.countdownSeconds,
+    });
     this.rendererFactory =
       options.rendererFactory ?? ((gl, rendererOpts) => new DriveRenderer(gl, rendererOpts));
     this.raf = options.raf ?? defaultRafScheduler();
@@ -670,10 +735,103 @@ export class DriveSession {
     this.prevWallCollisionCount = 0;
     this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
     this.prevAudioGear = this.simulation.getSnapshot().gear;
+    this.resetRaceTrackers(this.spawnPose.position, this.sessionMode === 'race');
     this.inputManager.releaseAll();
     this.camera.snapToPose(this.simulation.getPose());
     this.renderCurrentFrame();
+    this.emitStateChange();
     this.emitTelemetry();
+  }
+
+  public getSessionMode(): DriveSessionMode {
+    return this.sessionMode;
+  }
+
+  /**
+   * Switches between `'free-drive'` (immediate driving with live lap/best timing) and
+   * `'race'` (timed multi-lap race with `Grid -> Countdown -> Racing -> Finished`).
+   */
+  public setSessionMode(mode: DriveSessionMode): void {
+    if (this.disposed || this.sessionMode === mode) {
+      return;
+    }
+    this.sessionMode = mode;
+    if (this.simulation !== null) {
+      this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+      this.elapsedSeconds = 0;
+      this.prevWallCollisionCount = 0;
+      this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+      this.prevAudioGear = this.simulation.getSnapshot().gear;
+      this.inputManager.releaseAll();
+      this.camera.snapToPose(this.simulation.getPose());
+      this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, mode === 'race');
+      this.renderCurrentFrame();
+    } else {
+      this.raceStateMachine.reset({
+        targetLaps: this.targetLaps,
+        countdownSeconds: this.countdownSeconds,
+      });
+    }
+    this.emitStateChange();
+    this.emitTelemetry();
+  }
+
+  /**
+   * Enters `'race'` mode, resets the vehicle to the start grid, and starts (or holds in `grid`
+   * when `autoStartCountdown === false`) a timed race with the specified lap/countdown config.
+   */
+  public startRace(options?: {
+    readonly targetLaps?: number;
+    readonly countdownSeconds?: number;
+    readonly autoStartCountdown?: boolean;
+  }): void {
+    if (this.disposed) {
+      return;
+    }
+    if (options?.targetLaps !== undefined) {
+      this.targetLaps = options.targetLaps;
+    }
+    if (options?.countdownSeconds !== undefined) {
+      this.countdownSeconds = options.countdownSeconds;
+    }
+    this.sessionMode = 'race';
+    const autoStart = options?.autoStartCountdown !== false;
+
+    if (this.simulation !== null) {
+      this.simulation.reset(this.spawnPose.position, this.spawnPose.yawRad);
+      this.elapsedSeconds = 0;
+      this.prevWallCollisionCount = 0;
+      this.prevLinearVelocity = { x: 0, y: 0, z: 0 };
+      this.prevAudioGear = this.simulation.getSnapshot().gear;
+      this.inputManager.releaseAll();
+      this.camera.snapToPose(this.simulation.getPose());
+      this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, autoStart);
+      this.renderCurrentFrame();
+    } else {
+      this.raceStateMachine.reset({
+        targetLaps: this.targetLaps,
+        countdownSeconds: this.countdownSeconds,
+      });
+      if (autoStart) {
+        this.raceStateMachine.startCountdown();
+      }
+    }
+    this.emitStateChange();
+    this.emitTelemetry();
+  }
+
+  /**
+   * Triggers `Grid -> Countdown` transition when in `'race'` mode and currently waiting on the grid.
+   */
+  public beginRaceCountdown(): void {
+    if (this.disposed || this.sessionMode !== 'race') {
+      return;
+    }
+    const events = this.raceStateMachine.startCountdown();
+    if (events.length > 0) {
+      this.emitStateChange();
+      this.emitTelemetry();
+    }
   }
 
   public setRenderMode(mode: RenderMode): void {
@@ -873,6 +1031,7 @@ export class DriveSession {
       this.ensureAudioAttached();
       this.colorSlotIndex = clampedSlot;
       this.elapsedSeconds = 0;
+      this.initRaceTrackersForTrack(trackModel, spawn.position, this.sessionMode === 'race');
       this.paused = false;
       this.loading = false;
       this.loadProgress = 1;
@@ -963,15 +1122,18 @@ export class DriveSession {
 
     let renderPose: VehiclePose | null = null;
     let renderWheels: DriveWheelRenderTuple | null = null;
+    let phaseChanged = false;
     if (this.simulation !== null && !this.loading) {
       if (!this.paused) {
-        const updateOut = this.simulation.update(safeDt, frameInput.controls);
+        const effectiveControls = this.resolveControlsForRacePhase(frameInput.controls);
+        const updateOut = this.simulation.update(safeDt, effectiveControls);
         this.elapsedSeconds += safeDt;
         renderPose = updateOut.interpolatedPose;
         renderWheels = updateOut.interpolatedWheels;
         const simSnap = this.simulation.getSnapshot();
+        phaseChanged = this.stepRaceTracking(simSnap.pose, updateOut.stepsExecuted);
         this.camera.update(renderPose, safeDt, simSnap.linearVelocity);
-        this.updateAudioFromSimulation(simSnap, frameInput.controls.throttle);
+        this.updateAudioFromSimulation(simSnap, effectiveControls.throttle);
       } else {
         this.silenceAudio();
         renderPose = this.simulation.getPose();
@@ -982,6 +1144,9 @@ export class DriveSession {
     }
 
     this.renderCurrentFrame(renderPose ?? undefined, renderWheels ?? undefined);
+    if (phaseChanged) {
+      this.emitStateChange();
+    }
     this.emitTelemetry();
   }
 
@@ -1106,6 +1271,7 @@ export class DriveSession {
           position: { ...this.spawnPose.position },
           orientation: { x: 0, y: 0, z: 0, w: 1 },
         },
+        race: this.buildRaceTelemetry(),
       };
     }
 
@@ -1142,6 +1308,7 @@ export class DriveSession {
       muted: this.muted,
       gamepadConnected: this.gamepadConnected,
       pose: snap.pose,
+      race: this.buildRaceTelemetry(),
     };
   }
 
@@ -1160,6 +1327,9 @@ export class DriveSession {
       wireframe: this.wireframe,
       transmissionMode: this.transmissionMode,
       absEnabled: this.absEnabled,
+      sessionMode: this.sessionMode,
+      racePhase: this.sessionMode === 'race' ? this.raceStateMachine.getPhase() : 'racing',
+      targetLaps: this.targetLaps,
       cameraPreset: this.camera.getPresetId(),
       debugFreeCamActive: this.debugFreeCamActive,
       paused: this.paused,
@@ -1337,6 +1507,8 @@ export class DriveSession {
     this.activePhysicsSpec = null;
     this.collisionIndex = null;
     this.simulation = null;
+    this.lapTracker = null;
+    this.raceStandings = null;
   }
 
   private handleContextLost(): void {
@@ -1540,5 +1712,191 @@ export class DriveSession {
   private disposeVehicleSfx(): void {
     this.vehicleSfx?.dispose();
     this.vehicleSfx = null;
+  }
+
+  private resolveControlsForRacePhase(inputControls: VehicleControls): VehicleControls {
+    if (this.sessionMode !== 'race') {
+      return inputControls;
+    }
+    const state = this.raceStateMachine.getState();
+    if (state.launchLocked) {
+      // Hold vehicle pinned on the start grid during Grid / Countdown without creeping forward.
+      return {
+        throttle: 0,
+        brake: 1,
+        handbrake: 1,
+        steer: state.controlsLocked ? 0 : inputControls.steer,
+      };
+    }
+    if (state.controlsLocked) {
+      // Race finished: smoothly decelerate to a stop.
+      return {
+        throttle: 0,
+        brake: 0.45,
+        handbrake: 0,
+        steer: 0,
+      };
+    }
+    return inputControls;
+  }
+
+  private initRaceTrackersForTrack(
+    track: TrackModel | null,
+    spawnPosition: PhysicsVec3,
+    autoStartCountdown: boolean,
+  ): void {
+    this.raceStateMachine.reset({
+      targetLaps: this.targetLaps,
+      countdownSeconds: this.countdownSeconds,
+    });
+    if (this.sessionMode === 'race' && autoStartCountdown) {
+      this.raceStateMachine.startCountdown();
+    }
+
+    this.lapTracker = null;
+    this.raceStandings = null;
+    if (track === null) {
+      return;
+    }
+
+    const course = resolveTrackCourse(track);
+    if (course.checkpoints.length >= 2 && course.centerline.length >= 2 && course.totalLengthMeters > 1e-4) {
+      const tracker = new LapTracker({
+        checkpoints: course.checkpoints,
+        targetLaps: this.sessionMode === 'race' ? this.targetLaps : null,
+      });
+      const initialLapSnap = tracker.registerRacer('player', spawnPosition);
+      const standings = new RaceStandings({ centerline: course.centerline });
+      standings.registerRacer('player', spawnPosition, {
+        gridOrder: 0,
+        lapStarted: initialLapSnap.lapStarted,
+      });
+      this.lapTracker = tracker;
+      this.raceStandings = standings;
+    }
+  }
+
+  private resetRaceTrackers(spawnPosition: PhysicsVec3, autoStartCountdown: boolean): void {
+    this.raceStateMachine.reset({
+      targetLaps: this.targetLaps,
+      countdownSeconds: this.countdownSeconds,
+    });
+    if (this.sessionMode === 'race' && autoStartCountdown) {
+      this.raceStateMachine.startCountdown();
+    }
+    if (this.lapTracker !== null && this.raceStandings !== null) {
+      const lapSnap = this.lapTracker.resetRacer('player', spawnPosition);
+      this.raceStandings.resetRacer('player', spawnPosition, lapSnap.lapStarted);
+    } else if (this.activeTrackModel !== null) {
+      this.initRaceTrackersForTrack(this.activeTrackModel, spawnPosition, autoStartCountdown);
+    }
+  }
+
+  private stepRaceTracking(pose: VehiclePose, stepsExecuted: number): boolean {
+    if (stepsExecuted <= 0) {
+      return false;
+    }
+
+    const prevPhase = this.raceStateMachine.getPhase();
+    let racingDt = 0;
+
+    if (this.sessionMode === 'race') {
+      for (let i = 0; i < stepsExecuted; i += 1) {
+        const beforeStepPhase = this.raceStateMachine.getPhase();
+        this.raceStateMachine.step(FIXED_DT);
+        if (beforeStepPhase === 'racing') {
+          racingDt += FIXED_DT;
+        }
+      }
+    } else {
+      racingDt = stepsExecuted * FIXED_DT;
+    }
+
+    if (this.lapTracker !== null && this.raceStandings !== null) {
+      if (racingDt > 0) {
+        const prevProj = this.raceStandings.getRacerProjection('player');
+        const forwardDir = quatRotateVec3(pose.orientation, VEC3_FORWARD);
+        this.lapTracker.updateRacer(
+          'player',
+          {
+            position: pose.position,
+            forwardDir,
+            trackForwardDir: prevProj.tangent,
+          },
+          racingDt,
+        );
+        const lapSnap = this.lapTracker.getRacerSnapshot('player');
+        this.raceStandings.updateRacer('player', {
+          position: pose.position,
+          completedLaps: lapSnap.completedLaps,
+          lapStarted: lapSnap.lapStarted,
+          finished: lapSnap.finished,
+          finishTimeSec: lapSnap.finishTimeSec,
+        });
+
+        if (
+          this.sessionMode === 'race' &&
+          lapSnap.finished &&
+          this.raceStateMachine.getPhase() === 'racing'
+        ) {
+          this.raceStateMachine.finishRace(lapSnap.finishTimeSec ?? undefined);
+        }
+      } else {
+        const lapSnap = this.lapTracker.getRacerSnapshot('player');
+        this.raceStandings.updateRacer('player', {
+          position: pose.position,
+          completedLaps: lapSnap.completedLaps,
+          lapStarted: lapSnap.lapStarted,
+          finished: lapSnap.finished,
+          finishTimeSec: lapSnap.finishTimeSec,
+        });
+      }
+    }
+
+    return this.sessionMode === 'race' && this.raceStateMachine.getPhase() !== prevPhase;
+  }
+
+  private buildRaceTelemetry(): DriveRaceTelemetry {
+    const isRace = this.sessionMode === 'race';
+    const fsm = isRace ? this.raceStateMachine.getState() : null;
+    const lapSnap =
+      this.lapTracker !== null && this.lapTracker.hasRacer('player')
+        ? this.lapTracker.getRacerSnapshot('player')
+        : null;
+    const standing =
+      this.raceStandings !== null && lapSnap !== null
+        ? this.raceStandings.getRacerStanding('player')
+        : null;
+    const trackLen =
+      this.raceStandings?.getTrackLengthMeters() ?? this.activeTrackModel?.trackLengthMeters ?? 0;
+
+    return {
+      sessionMode: this.sessionMode,
+      phase: fsm !== null ? fsm.phase : 'racing',
+      targetLaps: this.targetLaps,
+      countdownStep: fsm !== null ? fsm.countdownStep : null,
+      countdownCue: fsm !== null ? fsm.countdownCue : null,
+      countdownRemainingSec: fsm !== null ? fsm.countdownRemainingSec : 0,
+      controlsLocked: fsm !== null ? fsm.controlsLocked : false,
+      launchLocked: fsm !== null ? fsm.launchLocked : false,
+      raceElapsedSec: fsm !== null ? fsm.raceElapsedSec : this.elapsedSeconds,
+      finishTimeSec: fsm !== null ? fsm.finishTimeSec : null,
+      currentLap: lapSnap?.currentLap ?? 1,
+      completedLaps: lapSnap?.completedLaps ?? 0,
+      currentLapTimeSec: lapSnap?.currentLapTimeSec ?? this.elapsedSeconds,
+      lastLapTimeSec: lapSnap?.lastLapTimeSec ?? null,
+      bestLapTimeSec: lapSnap?.bestLapTimeSec ?? null,
+      lapTimesSec: lapSnap?.lapTimesSec ?? [],
+      clearedCheckpoints: lapSnap?.clearedCheckpoints ?? 0,
+      requiredCheckpoints: lapSnap?.requiredCheckpoints ?? 0,
+      currentLapInvalid: lapSnap?.currentLapInvalid ?? false,
+      shortcutCount: lapSnap?.shortcutCount ?? 0,
+      wrongWay: lapSnap?.wrongWay ?? false,
+      position: standing?.position ?? 1,
+      totalRacers: standing?.totalRacers ?? 1,
+      lapProgressMeters: standing?.lapProgressMeters ?? 0,
+      totalProgressMeters: standing?.totalProgressMeters ?? 0,
+      trackLengthMeters: trackLen,
+    };
   }
 }
