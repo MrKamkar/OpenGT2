@@ -36,11 +36,11 @@ export const TYRE_LATERAL_PACEJKA_B_SCALE = 1.28;
 /** Scale factor applied to rear lateral tyre grip while the handbrake is pulled for clean drift initiation. */
 export const TYRE_HANDBRAKE_LATERAL_GRIP_SCALE = 0.055;
 
-/** Front lateral peak scale accounting for steering-scrub and camber compliance under load. */
-export const TYRE_FRONT_LATERAL_PEAK_SCALE = 1.0;
+/** Front lateral peak scale delivering authentic GT2 asphalt cornering bite without altering longitudinal acceleration. */
+export const TYRE_FRONT_LATERAL_PEAK_SCALE = 1.12;
 
 /** Rear lateral peak scale providing authentic rear-axle cornering stability margin without changing drive traction. */
-export const TYRE_REAR_LATERAL_PEAK_SCALE = 1.055;
+export const TYRE_REAR_LATERAL_PEAK_SCALE = 1.19;
 
 /** Number of micro-substeps used to integrate grounded wheel spin without Nyquist slip chatter or launch lag. */
 export const TYRE_GROUNDED_SPIN_SUBSTEPS = 8;
@@ -75,6 +75,12 @@ export interface GroundedWheelSpinAbsConfig {
   readonly minSpeedMps: number;
 }
 
+export interface GroundedWheelSpinRevLimiterConfig {
+  readonly softStartOmegaRadS: number;
+  readonly hardCutOmegaRadS: number;
+  readonly unscaledDriveTorqueNm: number;
+}
+
 export interface GroundedWheelSpinInput {
   readonly wheelOmegaRadS: number;
   readonly driveTorqueNm: number;
@@ -88,6 +94,7 @@ export interface GroundedWheelSpinInput {
   readonly surfaceType: PhysicsSurfaceType;
   readonly dt: number;
   readonly absConfig?: GroundedWheelSpinAbsConfig;
+  readonly revLimiterConfig?: GroundedWheelSpinRevLimiterConfig;
 }
 
 function pacejkaMagicFormula(x: number, b: number, c: number, e: number): number {
@@ -365,8 +372,30 @@ export function stepWheelSpinGrounded(input: GroundedWheelSpinInput): number {
       stepBrakeTorqueNm = Math.max(footBrakeTorque, absConfig.handbrakeTorqueNm);
     }
 
-    const netTorqueNoBrake = input.driveTorqueNm - fx * radius;
-    let nextOmega = omega + (netTorqueNoBrake / inertia) * subDt;
+    const revLim = input.revLimiterConfig;
+    let nextOmega: number;
+    if (revLim !== undefined && revLim.unscaledDriveTorqueNm > 0) {
+      const fullDrive = revLim.unscaledDriveTorqueNm;
+      const omegaFree = omega + ((fullDrive - fx * radius) / inertia) * subDt;
+      if (omega <= revLim.softStartOmegaRadS && omegaFree <= revLim.softStartOmegaRadS) {
+        nextOmega = omegaFree;
+      } else if (omega >= revLim.hardCutOmegaRadS) {
+        nextOmega = omega + ((-fx * radius) / inertia) * subDt;
+      } else {
+        const band = Math.max(1e-4, revLim.hardCutOmegaRadS - revLim.softStartOmegaRadS);
+        const cLim = fullDrive / band;
+        const nextImplicit =
+          (inertia * omega + cLim * subDt * revLim.hardCutOmegaRadS - fx * radius * subDt) /
+          (inertia + cLim * subDt);
+        nextOmega = Math.min(omegaFree, nextImplicit);
+        if (nextOmega > revLim.hardCutOmegaRadS) {
+          nextOmega = Math.min(nextOmega, omega + ((-fx * radius) / inertia) * subDt);
+        }
+      }
+    } else {
+      const netTorqueNoBrake = input.driveTorqueNm - fx * radius;
+      nextOmega = omega + (netTorqueNoBrake / inertia) * subDt;
+    }
 
     if (canClampOvershoot && localStiffnessK * subDt > inertia && (omega - wEq) * (nextOmega - wEq) < 0) {
       nextOmega = wEq;

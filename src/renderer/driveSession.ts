@@ -962,27 +962,33 @@ export class DriveSession {
     }
 
     let renderPose: VehiclePose | null = null;
+    let renderWheels: DriveWheelRenderTuple | null = null;
     if (this.simulation !== null && !this.loading) {
       if (!this.paused) {
         const updateOut = this.simulation.update(safeDt, frameInput.controls);
         this.elapsedSeconds += safeDt;
         renderPose = updateOut.interpolatedPose;
+        renderWheels = updateOut.interpolatedWheels;
         const simSnap = this.simulation.getSnapshot();
         this.camera.update(renderPose, safeDt, simSnap.linearVelocity);
         this.updateAudioFromSimulation(simSnap, frameInput.controls.throttle);
       } else {
         this.silenceAudio();
         renderPose = this.simulation.getPose();
+        renderWheels = this.simulation.getInterpolatedWheelStates(1);
       }
     } else {
       this.silenceAudio();
     }
 
-    this.renderCurrentFrame(renderPose ?? undefined);
+    this.renderCurrentFrame(renderPose ?? undefined, renderWheels ?? undefined);
     this.emitTelemetry();
   }
 
-  public renderCurrentFrame(poseOverride?: VehiclePose): void {
+  public renderCurrentFrame(
+    poseOverride?: VehiclePose,
+    wheelStatesOverride?: DriveWheelRenderTuple,
+  ): void {
     if (this.disposed || this.contextLost || this.glContext.isContextLost()) {
       return;
     }
@@ -1016,7 +1022,7 @@ export class DriveSession {
     this.freeCamera.setAspect(aspect);
 
     const simSnapshot = this.simulation.getSnapshot();
-    const wheelStates: DriveWheelRenderTuple = [
+    const wheelStates: DriveWheelRenderTuple = wheelStatesOverride ?? [
       {
         suspensionDeltaMeters: simSnapshot.wheels[0].suspensionDeltaMeters,
         steerAngleRad: simSnapshot.wheels[0].steerAngleRad,

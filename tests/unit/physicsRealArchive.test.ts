@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { TrackAssetIndex } from '../../src/assets/trackAssetIndex';
 import { WheelAssetIndex } from '../../src/assets/wheelAssetIndex';
 import { computeVehicleSfxChannelTargets } from '../../src/audio';
+import { ChaseCamera } from '../../src/renderer/chaseCamera';
 import {
   buildCarModel,
   cdpToIndexedImage,
@@ -549,7 +550,9 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
     let checkedHookedRpm = 0;
     const drivenRadius = getDrivenWheelRadiusMeters(spec);
 
-    for (let step = 0; step < 1200; step += 1) {
+    // Run up to 190 km/h so the ~550 PS / 1050 kg RWD car reaches authentic 5th/6th-gear traction
+    // hookup (< 12% slip) cleanly without relying on any artificial 1st-gear rev-limiter crash dip.
+    for (let step = 0; step < 1320; step += 1) {
       sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
       const snap = sim.getSnapshot();
       if (snap.speedKph >= 40 && snap.speedKph <= 80) {
@@ -568,7 +571,7 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
           checkedHookedRpm += 1;
         }
       }
-      if (snap.speedKph >= 150) {
+      if (snap.speedKph >= 190) {
         break;
       }
     }
@@ -2827,5 +2830,299 @@ describe.skipIf(!HAS_REAL_VOL)('Real GT2.VOL vehicle physics integration (M9.6)'
     }
     expect(squealAfter45Ticks * FIXED_DT).toBeLessThan(0.8);
     expect(maxLrSlipDeltaAfter45).toBeLessThan(0.4);
+  }, 60_000);
+
+  it('verifies M11.10 jitter-free camera/wheels/rev-limiter, monotonic steering authority, and non-handbrake Track #0 corner clearing across anonymized stock cars', async () => {
+    const allEntries = reader.getAllEntries();
+    const preferred = selectDefaultGtdbVariant(pairGtdbRegionVariants(findGtdbEntries(allEntries)));
+    expect(preferred).toBeDefined();
+
+    const rawGtdb = await gunzip(
+      await cachedSource.read(
+        preferred!.gtmodeData.address,
+        preferred!.gtmodeData.address + preferred!.gtmodeData.size,
+      ),
+    );
+    const catalog = buildCarCatalogFromBuffers(rawGtdb, null, preferred!.id);
+    const cars = catalog.listCars();
+    const assetIndex = buildCarAssetIndex(allEntries);
+
+    const compactEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 60 &&
+        c.engine.ps <= 85 &&
+        c.dimensions.weightKg <= 850 &&
+        assetIndex.resolve(c.carId).dayModel !== null,
+    );
+    const sportsEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 220 &&
+        c.engine.ps <= 310 &&
+        c.dimensions.weightKg >= 1150 &&
+        c.dimensions.weightKg <= 1350 &&
+        assetIndex.resolve(c.carId).dayModel !== null,
+    );
+    const heavyEntry = cars.find(
+      (c) =>
+        c.carData.specialCar === 0 &&
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.dimensions.weightKg >= 1550 &&
+        c.dimensions.weightKg <= 1850 &&
+        c.engine.ps >= 220 &&
+        c.engine.ps <= 350 &&
+        assetIndex.resolve(c.carId).dayModel !== null,
+    );
+    const highPowerEntry = cars.find(
+      (c) =>
+        c.engine !== null &&
+        c.dimensions !== null &&
+        c.engine.ps >= 480 &&
+        c.engine.ps <= 780 &&
+        assetIndex.resolve(c.carId).dayModel !== null,
+    );
+    expect(compactEntry).toBeDefined();
+    expect(sportsEntry).toBeDefined();
+    expect(heavyEntry).toBeDefined();
+    expect(highPowerEntry).toBeDefined();
+
+    const loadSpec = async (
+      entry: NonNullable<typeof compactEntry>,
+      driveLayout: 'FF' | 'FR' | '4WD',
+    ) => {
+      const assets = assetIndex.resolve(entry.carId);
+      const cdoBytes = await gunzip(
+        await cachedSource.read(
+          assets.dayModel!.address,
+          assets.dayModel!.address + assets.dayModel!.size,
+        ),
+      );
+      return buildCarPhysicsSpec(entry, {
+        carModel: buildCarModel(parseCdo(cdoBytes)),
+        driveLayout,
+      });
+    };
+
+    const compactSpec = await loadSpec(compactEntry!, 'FF');
+    const sportsSpec = await loadSpec(sportsEntry!, 'FR');
+    const heavySpec = await loadSpec(heavyEntry!, '4WD');
+    const highPowerSpec = await loadSpec(highPowerEntry!, 'FR');
+    const flatIndex = createFlatAsphaltCollisionIndex(20_000, 20_000);
+    const radToDeg = 180 / Math.PI;
+
+    const launchToKph = (spec: ReturnType<typeof buildCarPhysicsSpec>, targetKph: number) => {
+      const sim = new VehicleSimulation(spec, flatIndex, {
+        initialPosition: { x: 0, y: spec.comHeightMeters + 0.02, z: 0 },
+        initialYawRad: 0,
+        transmissionMode: 'auto',
+      });
+      for (let i = 0; i < 40; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      for (let i = 0; i < 2400 && sim.getSnapshot().speedKph < targetKph; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      return sim;
+    };
+
+    // 1. ChaseCamera + interpolatedWheels stability across variable 60 Hz (14-19 ms) & 144 Hz (6-8 ms) frames + 33 ms hiccup
+    {
+      const sim = launchToKph(sportsSpec, 120);
+      const cam = new ChaseCamera();
+      cam.snapToPose(sim.getPose());
+      const pattern60 = [0.0166, 0.0142, 0.0191, 0.0165, 0.0151, 0.0184, 0.0167, 0.0148, 0.0188, 0.0166];
+      let prevDist = 0;
+      let prevDiff = 0;
+      let maxJumpMm = 0;
+      let flips = 0;
+      let prevSpin = 0;
+      let minAngVel = Infinity;
+      let maxAngVel = -Infinity;
+      for (let f = 0; f < 220; f += 1) {
+        const fdt = pattern60[f % pattern60.length]!;
+        const out = sim.update(fdt, { throttle: 0.25, brake: 0, handbrake: 0, steer: 0 });
+        cam.update(out.interpolatedPose, fdt, sim.getSnapshot().linearVelocity);
+        const cp = cam.getPosition();
+        const dist = Math.hypot(
+          cp[0]! - out.interpolatedPose.position.x,
+          cp[2]! - out.interpolatedPose.position.z,
+        );
+        const spin = out.interpolatedWheels[0].spinAngleRad;
+        if (f >= 90) {
+          const diff = dist - prevDist;
+          maxJumpMm = Math.max(maxJumpMm, Math.abs(diff) * 1000);
+          if (f > 90 && prevDiff * diff < 0 && Math.abs(diff) > 1e-4) {
+            flips += 1;
+          }
+          prevDiff = diff;
+          let dSpin = spin - prevSpin;
+          while (dSpin < -Math.PI) dSpin += Math.PI * 2;
+          while (dSpin > Math.PI) dSpin -= Math.PI * 2;
+          const angVel = (dSpin / fdt) * radToDeg;
+          minAngVel = Math.min(minAngVel, angVel);
+          maxAngVel = Math.max(maxAngVel, angVel);
+        }
+        prevDist = dist;
+        prevSpin = spin;
+      }
+      expect(maxJumpMm).toBeLessThan(1.0);
+      expect(flips).toBe(0);
+      expect(minAngVel).toBeGreaterThan(4500);
+      expect(maxAngVel / minAngVel).toBeLessThan(1.12);
+
+      // Single 33 ms hiccup stays under 1 mm distance jump
+      const hiccupOut = sim.update(0.0333, { throttle: 0.25, brake: 0, handbrake: 0, steer: 0 });
+      cam.update(hiccupOut.interpolatedPose, 0.0333, sim.getSnapshot().linearVelocity);
+      const hp = cam.getPosition();
+      const hiccupDist = Math.hypot(
+        hp[0]! - hiccupOut.interpolatedPose.position.x,
+        hp[2]! - hiccupOut.interpolatedPose.position.z,
+      );
+      expect(Math.abs(hiccupDist - prevDist) * 1000).toBeLessThan(1.0);
+    }
+
+    // 2. Oscillation-free 1st-gear WOT cornering rev-limiter on anonymized Sports FR (open diff) and HighPower FR (LSD)
+    for (const spec of [sportsSpec, highPowerSpec]) {
+      const sim = launchToKph(spec, 30);
+      let prevRpm = 0;
+      let prevDiff = 0;
+      let rpmFlips = 0;
+      let maxRpmStep = 0;
+      for (let s = 0; s < 140; s += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 1 }, FIXED_DT);
+        const snap = sim.getSnapshot();
+        if (s >= 70) {
+          const diff = snap.engineRpm - prevRpm;
+          maxRpmStep = Math.max(maxRpmStep, Math.abs(diff));
+          if (s > 70 && prevDiff * diff < 0 && Math.abs(diff) > 25) {
+            rpmFlips += 1;
+          }
+          prevDiff = diff;
+        }
+        prevRpm = snap.engineRpm;
+      }
+      expect(rpmFlips).toBeLessThanOrEqual(2);
+      expect(maxRpmStep).toBeLessThan(65);
+    }
+
+    // 3. Strictly monotonic 25% < 50% < 75% < 100% steering authority at 100 and 140 km/h
+    for (const targetKph of [100, 140]) {
+      const angles: number[] = [];
+      for (const rawSteer of [0.25, 0.5, 0.75, 1.0]) {
+        const sim = launchToKph(sportsSpec, targetKph);
+        for (let s = 0; s < 120; s += 1) {
+          sim.stepFixed({ throttle: 0.2, brake: 0, handbrake: 0, steer: rawSteer }, FIXED_DT);
+        }
+        angles.push(Math.abs(sim.getSnapshot().wheels[0].steerAngleRad) * radToDeg);
+      }
+      expect(angles[1]!).toBeGreaterThan(angles[0]! * 1.4);
+      expect(angles[2]!).toBeGreaterThan(angles[1]! * 1.05);
+      expect(angles[3]!).toBeGreaterThan(angles[2]! * 1.04);
+    }
+
+    // 4. Clean non-handbrake corner clearing on real Catalog Track #0 bends (R27 @ 60 km/h, R39 @ 85 km/h, R42 @ 85 km/h)
+    const track0 = new TrackAssetIndex(allEntries).listTracks()[0]!;
+    const tro = parseTro(
+      await gunzip(
+        await cachedSource.read(
+          track0.troEntry.address,
+          track0.troEntry.address + track0.troEntry.size,
+        ),
+      ),
+    );
+    const trackCol = new CollisionIndex(buildCollisionMesh(tro));
+    const segs = tro.segments.map((s) =>
+      troRawToEngineVec3(s.centerlineCenterRaw.x, s.centerlineCenterRaw.y, s.centerlineCenterRaw.z),
+    );
+
+    const bends = [
+      { startSeg: 12, endSeg: 23, entryKph: 60 },
+      { startSeg: 46, endSeg: 56, entryKph: 85 },
+      { startSeg: 95, endSeg: 112, entryKph: 85 },
+    ] as const;
+
+    for (const spec of [compactSpec, sportsSpec, heavySpec]) {
+      for (const bend of bends) {
+        const p0 = segs[bend.startSeg]!;
+        const p1 = segs[(bend.startSeg + 1) % segs.length]!;
+        const yaw = Math.atan2(-(p1.x - p0.x), -(p1.z - p0.z));
+        const hit = trackCol.raycastWheelDown(
+          { x: p0.x, y: p0.y + 8, z: p0.z },
+          { x: 0, y: -1, z: 0 },
+          30,
+        );
+        expect(hit).not.toBeNull();
+        const sim = new VehicleSimulation(spec, trackCol, {
+          initialPosition: { x: p0.x, y: hit!.point.y + spec.comHeightMeters + 0.02, z: p0.z },
+          initialYawRad: yaw,
+          transmissionMode: 'auto',
+        });
+        for (let i = 0; i < 20; i += 1) {
+          sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+        }
+        const targetMps = bend.entryKph / 3.6;
+        // Bring smoothly up to entry speed along straight lead-in, then corner strictly without handbrake
+        const fwd = quatRotateVec3(sim.getPose().orientation, VEC3_FORWARD);
+        const body = (
+          sim as unknown as { body: { linearVelocity: { x: number; y: number; z: number } } }
+        ).body;
+        body.linearVelocity = { x: fwd.x * targetMps, y: 0, z: fwd.z * targetMps };
+        const omegas = (sim as unknown as { wheelAngularSpeeds: number[] }).wheelAngularSpeeds;
+        for (let i = 0; i < 4; i += 1) {
+          omegas[i] = targetMps / spec.wheels[i]!.radiusMeters;
+        }
+
+        const baseWalls = sim.getSnapshot().wallCollisionCount;
+        let curSeg: number = bend.startSeg;
+        let cleared = false;
+        let hitWall = false;
+        for (let s = 0; s < 120 * 14; s += 1) {
+          const snap = sim.getSnapshot();
+          const pos = snap.pose.position;
+          let bestSeg = curSeg;
+          let bestD = Infinity;
+          for (let k = -1; k <= 6; k += 1) {
+            const idx = (curSeg + k + segs.length) % segs.length;
+            const sp = segs[idx]!;
+            const d = Math.hypot(sp.x - pos.x, sp.z - pos.z);
+            if (d < bestD) {
+              bestD = d;
+              bestSeg = idx;
+            }
+          }
+          curSeg = bestSeg;
+          if (curSeg >= bend.endSeg) {
+            cleared = true;
+            break;
+          }
+          if (snap.wallCollisionCount > baseWalls) {
+            hitWall = true;
+            break;
+          }
+          const look = segs[(curSeg + 2) % segs.length]!;
+          const lx = look.x - pos.x;
+          const lz = look.z - pos.z;
+          const f = quatRotateVec3(snap.pose.orientation, VEC3_FORWARD);
+          const rx = -f.z;
+          const rz = f.x;
+          const cross = lx * rx + lz * rz;
+          const dot = lx * f.x + lz * f.z;
+          const errAngle = Math.atan2(-cross, Math.max(0.5, dot));
+          const steer = Math.max(-1, Math.min(1, errAngle * 4.5));
+          const vErr = targetMps - snap.speedMps;
+          const throttle = vErr > 0.2 ? Math.min(1, vErr * 0.4) : 0;
+          const brake = vErr < -1.0 ? Math.min(0.6, -vErr * 0.2) : 0;
+          sim.stepFixed({ throttle, brake, handbrake: 0, steer }, FIXED_DT);
+        }
+        expect(hitWall).toBe(false);
+        expect(cleared).toBe(true);
+      }
+    }
   }, 60_000);
 });

@@ -162,4 +162,73 @@ describe('ChaseCamera (M9.8)', () => {
     expect(DEFAULT_CHASE_CAMERA_FAR / DEFAULT_CHASE_CAMERA_NEAR).toBeLessThanOrEqual(6000);
     expect(DEFAULT_FREECAM_FAR / DEFAULT_FREECAM_NEAR).toBeLessThanOrEqual(6000);
   });
+
+  it('eliminates variable-frame surging and 33 ms hiccup lurches via horizontal feedforward while damping vertical bumps and guarding teleports (M11.10)', () => {
+    const speedMps = 120 / 3.6;
+    const cam = new ChaseCamera();
+    let z = 0;
+    cam.snapToPose(makePose(0, 0.5, z, 0));
+
+    // 1. Variable 60 Hz frame times (14-19 ms) at 120 km/h: < 1 mm distance jump and zero sign flips
+    const jitterPattern = [0.0166, 0.0142, 0.0191, 0.0165, 0.0151, 0.0184, 0.0167, 0.0148, 0.0188, 0.0166];
+    let prevDist = 0;
+    let prevDiff = 0;
+    let maxDistJumpMm = 0;
+    let flips = 0;
+    for (let f = 0; f < 220; f += 1) {
+      const dt = jitterPattern[f % jitterPattern.length]!;
+      z -= speedMps * dt;
+      cam.update(makePose(0, 0.5, z, 0), dt, { x: 0, y: 0, z: -speedMps });
+      const pos = cam.getPosition();
+      const dist = Math.hypot(pos[0]!, pos[2]! - z);
+      if (f >= 90) {
+        const diff = dist - prevDist;
+        maxDistJumpMm = Math.max(maxDistJumpMm, Math.abs(diff) * 1000);
+        if (f > 90 && prevDiff * diff < 0 && Math.abs(diff) > 1e-4) {
+          flips += 1;
+        }
+        prevDiff = diff;
+      }
+      prevDist = dist;
+    }
+    expect(maxDistJumpMm).toBeLessThan(1.0);
+    expect(flips).toBe(0);
+
+    // 2. Single 33 ms frame hiccup at 120 km/h causes < 1 mm distance jump (no ~70-100 mm camera lurch)
+    z -= speedMps * 0.0333;
+    cam.update(makePose(0, 0.5, z, 0), 0.0333, { x: 0, y: 0, z: -speedMps });
+    const postHiccupDist = Math.hypot(cam.getPosition()[0]!, cam.getPosition()[2]! - z);
+    expect(Math.abs(postHiccupDist - prevDist) * 1000).toBeLessThan(1.0);
+
+    // 3. Vertical road-bump exclusion: sudden vertical velocity spike stays smoothly damped (no 1:1 vertical feedforward)
+    const bumpCam = new ChaseCamera();
+    bumpCam.snapToPose(makePose(0, 0.5, 0, 0));
+    const yBeforeBump = bumpCam.getPosition()[1]!;
+    bumpCam.update(makePose(0, 0.65, -speedMps / 60, 0), 1 / 60, { x: 0, y: 9.0, z: -speedMps });
+    const yDeltaBump = bumpCam.getPosition()[1]! - yBeforeBump;
+    expect(yDeltaBump).toBeGreaterThan(0);
+    expect(yDeltaBump).toBeLessThan(0.05);
+
+    // 4. Teleport / wall-reversal guard: 80 m instant jump does not overshoot beyond clamped displacement
+    const guardCam = new ChaseCamera();
+    guardCam.snapToPose(makePose(0, 0.5, 0, 0));
+    guardCam.update(makePose(0, 0.5, -0.5, 0), 1 / 60, { x: 0, y: 0, z: -30 });
+    const preTeleportZ = guardCam.getPosition()[2]!;
+    guardCam.update(makePose(0, 0.5, -80.5, 0), 1 / 60, { x: 0, y: 0, z: -30 });
+    const postTeleportZ = guardCam.getPosition()[2]!;
+    expect(Number.isFinite(postTeleportZ)).toBe(true);
+    // Camera moves smoothly toward new pose without teleport-amplified feedforward snapping past it
+    expect(postTeleportZ).toBeGreaterThan(-80.5);
+    expect(postTeleportZ).toBeLessThan(preTeleportZ);
+
+    // 5. Wall bounce velocity reversal stays finite and smooth without jumping past the car
+    const bounceCam = new ChaseCamera();
+    bounceCam.snapToPose(makePose(0, 0.5, 0, 0));
+    bounceCam.update(makePose(0, 0.5, -0.6, 0), 1 / 60, { x: 0, y: 0, z: -36 });
+    bounceCam.update(makePose(0, 0.5, -0.4, 0), 1 / 60, { x: 0, y: 0, z: 12 });
+    const bounceDist = Math.hypot(bounceCam.getPosition()[0]!, bounceCam.getPosition()[2]! - -0.4);
+    expect(Number.isFinite(bounceDist)).toBe(true);
+    expect(bounceDist).toBeGreaterThan(2.5);
+    expect(bounceDist).toBeLessThan(7.5);
+  });
 });

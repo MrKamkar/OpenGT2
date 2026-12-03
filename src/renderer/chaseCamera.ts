@@ -86,6 +86,9 @@ const MAX_CHASE_DT_SECONDS = 0.25;
 const MIN_CAMERA_GROUND_CLEARANCE_METERS = 0.65;
 const SPEED_EFFECT_REFERENCE_MPS = 65;
 const SPEED_EFFECT_STIFFNESS = 4.5;
+const MAX_FEEDFORWARD_SPEED_MPS = 160;
+const FEEDFORWARD_VELOCITY_MARGIN = 2.2;
+const FEEDFORWARD_MIN_SLACK_METERS = 0.5;
 
 function clampUnit(value: number): number {
   return value < 0 ? 0 : value > 1 ? 1 : value;
@@ -141,6 +144,8 @@ export class ChaseCamera {
 
   private position: Vec3 = [0, 1.55, 4.6];
   private target: Vec3 = [0, 0.78, -3.1];
+  private lastPosePosition: Vec3 = [0, 0, 0];
+  private lastHorizSpeedMps = 0;
   private lastHorizontalForward: Vec3 = [0, 0, -1];
   private smoothedForward: Vec3 = [0, 0, -1];
   private smoothedSpeedFactor = 0;
@@ -233,6 +238,8 @@ export class ChaseCamera {
     const ideal = this.computeIdealVectors(pose, fwd, 0);
     this.position = ideal.eye;
     this.target = ideal.target;
+    this.lastPosePosition = [pose.position.x, pose.position.y, pose.position.z];
+    this.lastHorizSpeedMps = 0;
     this.initialized = true;
   }
 
@@ -267,27 +274,56 @@ export class ChaseCamera {
         : rawFwd;
 
     let targetSpeedFactor = 0;
+    let horizSpeedMps = 0;
+    let hasValidVelocity = false;
     if (velocity !== undefined) {
       const speed = Math.hypot(velocity.x, velocity.y, velocity.z);
-      if (Number.isFinite(speed)) {
+      const horizSpeed = Math.hypot(velocity.x, velocity.z);
+      if (Number.isFinite(speed) && Number.isFinite(horizSpeed)) {
         targetSpeedFactor = clampUnit(speed / SPEED_EFFECT_REFERENCE_MPS);
+        horizSpeedMps = horizSpeed;
+        hasValidVelocity = true;
       }
     }
     const speedAlpha = 1 - Math.exp(-SPEED_EFFECT_STIFFNESS * safeDt);
     this.smoothedSpeedFactor += (targetSpeedFactor - this.smoothedSpeedFactor) * speedAlpha;
+
+    // Co-move camera XZ with the car's actual horizontal displacement during live motion so
+    // variable frame intervals (rAF jitter / frame drops) never induce world-space velocity lag
+    // surging, while keeping vertical bump damping isolated and guarding against teleports/resets.
+    let basePosition = this.position;
+    let baseTarget = this.target;
+    if (hasValidVelocity) {
+      const dispX = pose.position.x - this.lastPosePosition[0];
+      const dispZ = pose.position.z - this.lastPosePosition[2];
+      const dispDist = Math.hypot(dispX, dispZ);
+      const refSpeed = Math.max(horizSpeedMps, this.lastHorizSpeedMps);
+      const maxAllowedDisp = Math.min(
+        MAX_FEEDFORWARD_SPEED_MPS * safeDt,
+        refSpeed * safeDt * FEEDFORWARD_VELOCITY_MARGIN + FEEDFORWARD_MIN_SLACK_METERS,
+      );
+      if (Number.isFinite(dispDist) && dispDist <= maxAllowedDisp) {
+        basePosition = [basePosition[0] + dispX, basePosition[1], basePosition[2] + dispZ];
+        baseTarget = [baseTarget[0] + dispX, baseTarget[1], baseTarget[2] + dispZ];
+      }
+      this.lastHorizSpeedMps = horizSpeedMps;
+    } else {
+      this.lastHorizSpeedMps = 0;
+    }
+    this.lastPosePosition = [pose.position.x, pose.position.y, pose.position.z];
 
     const ideal = this.computeIdealVectors(pose, this.smoothedForward, this.smoothedSpeedFactor);
 
     const posAlpha = 1 - Math.exp(-preset.positionStiffness * safeDt);
     const targetAlpha = 1 - Math.exp(-preset.targetStiffness * safeDt);
 
-    const nextPos = lerpVec3(this.position, ideal.eye, posAlpha);
+    const nextPos = lerpVec3(basePosition, ideal.eye, posAlpha);
     this.position = [
       nextPos[0],
       Math.max(nextPos[1], pose.position.y + MIN_CAMERA_GROUND_CLEARANCE_METERS),
       nextPos[2],
     ];
-    this.target = lerpVec3(this.target, ideal.target, targetAlpha);
+    this.target = lerpVec3(baseTarget, ideal.target, targetAlpha);
   }
 
   public getPosition(): Vec3 {

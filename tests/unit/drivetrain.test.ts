@@ -790,4 +790,48 @@ describe('Drivetrain model (M9.5)', () => {
     expect(openCorner.wheelDriveTorquesNm[3]).toBeCloseTo(openCorner.wheelDriveTorquesNm[2], 6);
     expect(lsdCorner.wheelDriveTorquesNm[3] - lsdCorner.wheelDriveTorquesNm[2]).toBeGreaterThan(200);
   });
+
+  it('prevents negative WOT rev-limiter clutch reversals, suppresses post-upshift flywheel slam, and exposes unscaled wheel drive torques (M11.10)', () => {
+    const spec = createTestSpec({ driveLayout: 'FR' });
+    const g1TotalRatio = getGearRatio(spec, 1) * spec.drivetrain.finalDriveRatio;
+    const redlineWheelOmega = ((spec.engine.redlineRpm + 100) * Math.PI) / 30 / g1TotalRatio;
+
+    // 1. In-gear WOT over-redline wheelspin must never apply a negative braking clutch impulse
+    const limState = createDrivetrainState(spec, 'manual');
+    limState.gear = 1;
+    limState.engineRpm = spec.engine.redlineRpm - 60;
+    stepDrivetrain(
+      limState,
+      spec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0 },
+      [15, 15, redlineWheelOmega, redlineWheelOmega],
+      8,
+      FIXED_DT,
+      1.2,
+    );
+    expect(limState.revLimiterActive).toBe(true);
+    expect(limState.clutchTorqueNm).toBeGreaterThanOrEqual(0);
+    expect(limState.wheelDriveTorquesNm[2]).toBeGreaterThanOrEqual(0);
+    expect(limState.unscaledWheelDriveTorquesNm[2]).toBeGreaterThan(200);
+
+    // 2. Post-upshift shiftCooldown suppresses positive flywheel-drop clutch kick while keeping WOT torque
+    const shiftState = createDrivetrainState(spec, 'manual');
+    shiftState.gear = 2;
+    shiftState.engineRpm = spec.engine.redlineRpm * 0.94;
+    shiftState.shiftCooldown = AUTO_SHIFT_COOLDOWN_SECONDS;
+    const g2TotalRatio = getGearRatio(spec, 2) * spec.drivetrain.finalDriveRatio;
+    const postShiftWheelOmega = ((spec.engine.redlineRpm * 0.65 * Math.PI) / 30) / g2TotalRatio;
+    const roadSpeed = postShiftWheelOmega * spec.wheels[2].radiusMeters;
+    stepDrivetrain(
+      shiftState,
+      spec,
+      { throttle: 1, brake: 0, handbrake: 0, steer: 0 },
+      [postShiftWheelOmega, postShiftWheelOmega, postShiftWheelOmega, postShiftWheelOmega],
+      roadSpeed,
+      FIXED_DT,
+      0.05,
+    );
+    expect(shiftState.clutchTorqueNm).toBeLessThanOrEqual(shiftState.engineTorqueNm + 1e-6);
+    expect(shiftState.clutchTorqueNm).toBeGreaterThan(0);
+  });
 });

@@ -1194,4 +1194,70 @@ describe('DriveRenderer, AssetRepository collision upgrade, and DriveSession (M9
     glContext.dispose();
     expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
   });
+
+  it('renders interpolated wheel states across variable frame times and resets camera and wheel state cleanly on resetVehicle (M11.10)', async () => {
+    const harness = createDriveGlHarness();
+    const glContext = new GlContext(harness.canvas, {
+      getDevicePixelRatio: () => 1,
+      createResizeObserver: () => ({ observe: () => {}, disconnect: () => {} }),
+    });
+    const carModel = makeTestCarModel();
+    const trackModel = makeTestTrackModel(true);
+    const entries: VolEntry[] = [
+      { path: 'carobj/a1000.cdo.gz', kind: 'file', address: 2048, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/syn_trk.tro.gz', kind: 'file', address: 4096, size: 100, unixTime: 0, isGzip: true },
+    ];
+    const repo = new AssetRepository({
+      volInfo: {
+        fingerprint: 'fp_interp_test',
+        fileCount: 2,
+        entryCount: 3,
+        warnings: [],
+        variant: 'unknown',
+      },
+      entries,
+      backend: {
+        list: async () => entries,
+        read: async () => new Uint8Array(0),
+        readDecompressed: async () => new Uint8Array(0),
+        loadCarResources: vi.fn(async () => ({ carModel })),
+        loadTrackResources: vi.fn(async () => ({ trackModel })),
+      },
+    });
+    const input = new InputManager({ initialContext: 'race' });
+    const session = new DriveSession({
+      glContext,
+      gl: harness.gl,
+      inputManager: input,
+      assetRepository: repo,
+      gamepadProvider: () => [],
+      raf: { request: () => 1, cancel: () => {} },
+    });
+
+    session.start();
+    await session.loadSession({
+      carEntry: createTestCatalogEntry(88),
+      bodyCode: 'a1000',
+      trackStem: 'syn_trk',
+    });
+
+    input.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+    const frameDts = [0.0166, 0.0142, 0.0191, 0.0072, 0.0068, 0.0167, 0.0333, 0.0155];
+    for (let i = 0; i < 40; i += 1) {
+      session.stepFrame(frameDts[i % frameDts.length]!);
+      const t = session.getTelemetry();
+      expect(Number.isFinite(t.pose.position.z)).toBe(true);
+      expect(Number.isFinite(t.speedKph)).toBe(true);
+    }
+    expect(session.getTelemetry().speedKph).toBeGreaterThan(5);
+
+    session.resetCar();
+    const afterReset = session.getTelemetry();
+    expect(afterReset.speedKph).toBeLessThan(0.5);
+    expect(Number.isFinite(afterReset.pose.position.y)).toBe(true);
+
+    session.dispose();
+    glContext.dispose();
+    expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+  });
 });

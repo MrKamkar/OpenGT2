@@ -1791,4 +1791,118 @@ describe('Full VehicleSimulation integration (M9.6)', () => {
       expect(Math.abs(minOppositeOvershootDeg)).toBeLessThan(1.0);
     }
   });
+
+  it('eliminates wheel interpolation stutter and WOT rev-limiter oscillation while providing monotonic steering and 40 km/h trail-braking grip (M11.10)', () => {
+    const index = createFlatAsphaltCollisionIndex(12000, 12000);
+    const frSpec = buildCarPhysicsSpec(createTestEntry(), { driveLayout: 'FR' });
+    const lsdSpec = buildCarPhysicsSpec(createTestEntry(), {
+      driveLayout: 'FR',
+      differentialKind: 'lsd',
+      lsdLockingFactor: 0.55,
+    });
+    const radToDeg = 180 / Math.PI;
+
+    // 1. Interpolated wheel spin stays continuous across variable 60 Hz (14-19 ms) and 144 Hz (6-8 ms) frames
+    //    with unwrapped 2*PI wrap continuity and atomic reset on reset()
+    const interpSim = new VehicleSimulation(frSpec, index, {
+      initialPosition: { x: 0, y: frSpec.comHeightMeters + 0.02, z: 0 },
+      transmissionMode: 'auto',
+    });
+    for (let i = 0; i < 40; i += 1) {
+      interpSim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+    }
+    for (let i = 0; i < 1200 && interpSim.getSnapshot().speedKph < 100; i += 1) {
+      interpSim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+    }
+    for (const pattern of [
+      [0.0166, 0.0142, 0.0191, 0.0165, 0.0151, 0.0184],
+      [0.0069, 0.0062, 0.0078, 0.0068, 0.0064, 0.0076],
+    ]) {
+      let prevSpin = interpSim.getInterpolatedWheelStates(1)[0].spinAngleRad;
+      let minAngVelDegS = Infinity;
+      let maxAngVelDegS = -Infinity;
+      for (let f = 0; f < 90; f += 1) {
+        const fdt = pattern[f % pattern.length]!;
+        const out = interpSim.update(fdt, { throttle: 0.2, brake: 0, handbrake: 0, steer: 0.25 });
+        const spin = out.interpolatedWheels[0].spinAngleRad;
+        if (f >= 15) {
+          let dSpin = spin - prevSpin;
+          while (dSpin < -Math.PI) dSpin += Math.PI * 2;
+          while (dSpin > Math.PI) dSpin -= Math.PI * 2;
+          expect(dSpin).toBeGreaterThan(0);
+          const angVel = (dSpin / fdt) * radToDeg;
+          minAngVelDegS = Math.min(minAngVelDegS, angVel);
+          maxAngVelDegS = Math.max(maxAngVelDegS, angVel);
+        }
+        prevSpin = spin;
+      }
+      expect(minAngVelDegS).toBeGreaterThan(3000);
+      expect(maxAngVelDegS / minAngVelDegS).toBeLessThan(1.15);
+    }
+
+    // Atomic reset clears wheel spin and steer angle immediately
+    interpSim.reset({ x: 0, y: frSpec.comHeightMeters + 0.02, z: 0 }, 0);
+    const resetWheels = interpSim.getInterpolatedWheelStates(0.5);
+    for (let i = 0; i < 4; i += 1) {
+      expect(resetWheels[i]!.spinAngleRad).toBe(0);
+      expect(resetWheels[i]!.steerAngleRad).toBe(0);
+    }
+
+    // 2. Oscillation-free 1st-gear WOT cornering rev-limiter on both open-diff and LSD setups
+    for (const spec of [frSpec, lsdSpec]) {
+      const sim = new VehicleSimulation(spec, index, {
+        initialPosition: { x: 0, y: spec.comHeightMeters + 0.02, z: 0 },
+        transmissionMode: 'manual',
+      });
+      for (let i = 0; i < 30; i += 1) {
+        sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      for (let i = 0; i < 360 && sim.getSnapshot().speedKph < 30; i += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+      }
+      let prevRpm = 0;
+      let prevDiff = 0;
+      let rpmFlips = 0;
+      let maxRpmStep = 0;
+      for (let s = 0; s < 200; s += 1) {
+        sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 1 }, FIXED_DT);
+        const snap = sim.getSnapshot();
+        if (s >= 120) {
+          const diff = snap.engineRpm - prevRpm;
+          maxRpmStep = Math.max(maxRpmStep, Math.abs(diff));
+          if (s > 120 && prevDiff * diff < 0 && Math.abs(diff) > 20) {
+            rpmFlips += 1;
+          }
+          prevDiff = diff;
+        }
+        prevRpm = snap.engineRpm;
+      }
+      expect(rpmFlips).toBeLessThanOrEqual(2);
+      expect(maxRpmStep).toBeLessThan(60);
+    }
+
+    // 3. Strictly monotonic 25% < 50% < 75% < 100% steering authority at 100 & 140 km/h (no 75..100% flat clamp)
+    for (const targetKph of [100, 140]) {
+      const angles: number[] = [];
+      for (const rawSteer of [0.25, 0.5, 0.75, 1.0]) {
+        const sim = new VehicleSimulation(frSpec, index, {
+          initialPosition: { x: 0, y: frSpec.comHeightMeters + 0.02, z: 0 },
+          transmissionMode: 'auto',
+        });
+        for (let i = 0; i < 40; i += 1) {
+          sim.stepFixed({ throttle: 0, brake: 1, handbrake: 0, steer: 0 }, FIXED_DT);
+        }
+        for (let i = 0; i < 2400 && sim.getSnapshot().speedKph < targetKph; i += 1) {
+          sim.stepFixed({ throttle: 1, brake: 0, handbrake: 0, steer: 0 }, FIXED_DT);
+        }
+        for (let i = 0; i < 120; i += 1) {
+          sim.stepFixed({ throttle: 0.25, brake: 0, handbrake: 0, steer: rawSteer }, FIXED_DT);
+        }
+        angles.push(Math.abs(sim.getSnapshot().wheels[0].steerAngleRad) * radToDeg);
+      }
+      expect(angles[1]!).toBeGreaterThan(angles[0]! * 1.3);
+      expect(angles[2]!).toBeGreaterThan(angles[1]! * 1.05);
+      expect(angles[3]!).toBeGreaterThan(angles[2]! * 1.03);
+    }
+  });
 });

@@ -48,7 +48,7 @@ export const AUTO_UPSHIFT_HANG_TIME_SECONDS = 0.35;
 export const AUTO_UPSHIFT_LIMITER_HANG_TIME_SECONDS = 0.22;
 
 /** Minimum chassis road RPM fraction of `upshiftRpm` required for sustained-hang or limiter-approach upshift (still blocks low-speed burnouts). */
-export const AUTO_UPSHIFT_HANG_ROAD_RPM_FRACTION = 0.62;
+export const AUTO_UPSHIFT_HANG_ROAD_RPM_FRACTION = 0.50;
 
 /** Minimum chassis road RPM fraction of `upshiftRpm` for faster limiter-approach escape. */
 export const AUTO_UPSHIFT_LIMITER_ROAD_RPM_FRACTION = 0.75;
@@ -136,6 +136,8 @@ export interface DrivetrainState {
   effectiveBrake: number;
   transmissionMode: TransmissionMode;
   wheelDriveTorquesNm: WheelSlotTuple<number>;
+  /** Pre-rev-limiter wheel drive torques (N·m) used by sub-stepped wheel-spin rev-limiting. */
+  unscaledWheelDriveTorquesNm: WheelSlotTuple<number>;
 }
 
 /**
@@ -171,6 +173,7 @@ export function createDrivetrainState(
     effectiveBrake: 0,
     transmissionMode,
     wheelDriveTorquesNm: [0, 0, 0, 0],
+    unscaledWheelDriveTorquesNm: [0, 0, 0, 0],
   };
 }
 
@@ -616,10 +619,43 @@ export function stepDrivetrain(
   );
   state.effectiveBrake = serviceBrake;
 
+  // Precompute shaft speed and lockup threshold so the in-gear rev limiter eliminates 1-tick phase lag.
+  const gearRatio = getGearRatio(spec, state.gear);
+  const totalRatio = gearRatio * spec.drivetrain.finalDriveRatio;
+  const shaftOmega = computeDrivenShaftOmega(spec, wheelAngularSpeeds, totalRatio);
+  const shaftRpm = shaftOmega * RAD_S_TO_RPM;
+  const engineOmega = state.engineRpm * RPM_TO_RAD_S;
+  const lockThresholdRpm =
+    spec.engine.idleRpm * 0.95 + (engineThrottle > 0.2 ? 550 * engineThrottle : 0);
+
+  let clutchEngagement = 0;
+  const holdingStillWithBrake =
+    engineThrottle < 0.05 &&
+    (Math.abs(forwardSpeedMps) < REVERSE_ENGAGE_MAX_SPEED_MPS ||
+      (serviceBrake > 0.05 && (state.gear < 0 || shaftRpm < lockThresholdRpm)));
+
+  if (state.gear !== 0 && !holdingStillWithBrake) {
+    if (shaftRpm >= lockThresholdRpm) {
+      clutchEngagement = 1.0;
+    } else {
+      const rpmLift = clamp(
+        (state.engineRpm - spec.engine.idleRpm * 0.9) / CLUTCH_ENGAGE_RPM_BAND,
+        0,
+        1,
+      );
+      clutchEngagement = clamp(engineThrottle * 0.7 + rpmLift * 0.5, 0, 1);
+    }
+  }
+  state.clutchEngagement = clutchEngagement;
+
   // 2. Rev limiter with hysteresis
-  if (state.engineRpm >= spec.engine.redlineRpm) {
+  const limiterRefRpm =
+    state.gear >= 1 && clutchEngagement >= 0.95
+      ? Math.max(state.engineRpm, shaftRpm)
+      : state.engineRpm;
+  if (limiterRefRpm >= spec.engine.redlineRpm) {
     state.revLimiterActive = true;
-  } else if (state.engineRpm <= spec.engine.redlineRpm - REV_LIMITER_HYSTERESIS_RPM) {
+  } else if (limiterRefRpm <= spec.engine.redlineRpm - REV_LIMITER_HYSTERESIS_RPM) {
     state.revLimiterActive = false;
   }
 
@@ -662,14 +698,11 @@ export function stepDrivetrain(
 
   const softStartRpm = spec.engine.redlineRpm - REV_LIMITER_SOFT_START_OFFSET_RPM;
   const hardCutRpm = spec.engine.redlineRpm + REV_LIMITER_HARD_CUT_OFFSET_RPM;
+  const limiterBandRpm = Math.max(1, hardCutRpm - softStartRpm);
   const revLimiterThrottleScale =
-    state.engineRpm <= softStartRpm
+    limiterRefRpm <= softStartRpm
       ? 1
-      : clamp(
-          1 - (state.engineRpm - softStartRpm) / Math.max(1, hardCutRpm - softStartRpm),
-          0,
-          1,
-        );
+      : clamp((hardCutRpm - limiterRefRpm) / limiterBandRpm, 0, 1);
   const combustionTorqueNm = wotTorqueNm * effectiveThrottle * revLimiterThrottleScale;
   const offThrottleFactor = clamp(1 - engineThrottle / 0.08, 0, 1);
   const rpmAboveIdleFrac = clamp(
@@ -687,34 +720,6 @@ export function stepDrivetrain(
   state.engineTorqueNm = netEngineInternalTorqueNm;
 
   // 4. Clutch coupling
-  const gearRatio = getGearRatio(spec, state.gear);
-  const totalRatio = gearRatio * spec.drivetrain.finalDriveRatio;
-  const shaftOmega = computeDrivenShaftOmega(spec, wheelAngularSpeeds, totalRatio);
-  const shaftRpm = shaftOmega * RAD_S_TO_RPM;
-  const engineOmega = state.engineRpm * RPM_TO_RAD_S;
-  const lockThresholdRpm =
-    spec.engine.idleRpm * 0.95 + (engineThrottle > 0.2 ? 550 * engineThrottle : 0);
-
-  let clutchEngagement = 0;
-  const holdingStillWithBrake =
-    engineThrottle < 0.05 &&
-    (Math.abs(forwardSpeedMps) < REVERSE_ENGAGE_MAX_SPEED_MPS ||
-      (serviceBrake > 0.05 && (state.gear < 0 || shaftRpm < lockThresholdRpm)));
-
-  if (state.gear !== 0 && !holdingStillWithBrake) {
-    if (shaftRpm >= lockThresholdRpm) {
-      clutchEngagement = 1.0;
-    } else {
-      const rpmLift = clamp(
-        (state.engineRpm - spec.engine.idleRpm * 0.9) / CLUTCH_ENGAGE_RPM_BAND,
-        0,
-        1,
-      );
-      clutchEngagement = clamp(engineThrottle * 0.7 + rpmLift * 0.5, 0, 1);
-    }
-  }
-  state.clutchEngagement = clutchEngagement;
-
   let clutchTorqueNm = 0;
   if (clutchEngagement > 0) {
     const slipOmega = engineOmega - shaftOmega;
@@ -729,13 +734,24 @@ export function stepDrivetrain(
     if (clutchEngagement >= 0.95) {
       const rawClutchTorque = slipOmega * effectiveClutchGain;
       // Transmit full net engine torque once locked; under off-throttle braking bound negative
-      // downshift slip impulses so automatic downshifts rev-match smoothly without rear shift-lock.
+      // downshift slip impulses so automatic downshifts rev-match smoothly without rear shift-lock,
+      // and suppress positive post-upshift flywheel slam impulses during shiftCooldown.
       const boundedSlipTorque =
-        engineThrottle < 0.05 && serviceBrake > 0.05 ? Math.max(0, rawClutchTorque) : rawClutchTorque;
+        engineThrottle < 0.05 && serviceBrake > 0.05
+          ? Math.max(0, rawClutchTorque)
+          : state.shiftCooldown > 0 && rawClutchTorque > 0
+            ? 0
+            : rawClutchTorque;
       const blendedTorque = netEngineInternalTorqueNm + boundedSlipTorque;
+      const minAllowedClutchTorque =
+        engineThrottle > 0.25 &&
+        state.gear >= 1 &&
+        (revLimiterThrottleScale < 1 || state.revLimiterActive)
+          ? 0
+          : -spec.drivetrain.clutchMaxTorqueNm;
       clutchTorqueNm = clamp(
         blendedTorque,
-        -spec.drivetrain.clutchMaxTorqueNm,
+        minAllowedClutchTorque,
         spec.drivetrain.clutchMaxTorqueNm,
       );
     } else {
@@ -757,7 +773,8 @@ export function stepDrivetrain(
 
   // Keep locked clutch tightly coupled to wheel speed across the full lockup band
   if (clutchEngagement >= 0.95 && shaftRpm >= lockThresholdRpm) {
-    nextEngineOmega = lerp(nextEngineOmega, shaftOmega, 0.94);
+    const shaftLockBlend = revLimiterThrottleScale < 1 ? 0.72 : 0.94;
+    nextEngineOmega = lerp(nextEngineOmega, shaftOmega, shaftLockBlend);
   }
 
   const minEngineOmega = spec.engine.idleRpm * 0.7 * RPM_TO_RAD_S;
@@ -771,6 +788,7 @@ export function stepDrivetrain(
   // 6. Axle split & open/LSD differential
   if (state.gear === 0 || clutchEngagement <= 0) {
     state.wheelDriveTorquesNm = [0, 0, 0, 0];
+    state.unscaledWheelDriveTorquesNm = [0, 0, 0, 0];
     return;
   }
 
@@ -810,4 +828,43 @@ export function stepDrivetrain(
   }
 
   state.wheelDriveTorquesNm = [fl, fr, rl, rr];
+
+  if (state.gear >= 1 && clutchEngagement >= 0.95 && engineThrottle > 0.25) {
+    const unscaledClutchTorqueNm = clamp(
+      wotTorqueNm * effectiveThrottle,
+      0,
+      spec.drivetrain.clutchMaxTorqueNm,
+    );
+    const unscaledAxleTorqueNm =
+      unscaledClutchTorqueNm * totalRatio * spec.drivetrain.drivetrainEfficiency;
+    let ufl = 0;
+    let ufr = 0;
+    let url = 0;
+    let urr = 0;
+    if (frontSplit > 0) {
+      const [leftT, rightT] = distributeAxleTorque(
+        unscaledAxleTorqueNm * frontSplit,
+        wheelAngularSpeeds[0],
+        wheelAngularSpeeds[1],
+        spec,
+        steerAbs,
+      );
+      ufl = leftT;
+      ufr = rightT;
+    }
+    if (rearSplit > 0) {
+      const [leftT, rightT] = distributeAxleTorque(
+        unscaledAxleTorqueNm * rearSplit,
+        wheelAngularSpeeds[2],
+        wheelAngularSpeeds[3],
+        spec,
+        steerAbs,
+      );
+      url = leftT;
+      urr = rightT;
+    }
+    state.unscaledWheelDriveTorquesNm = [ufl, ufr, url, urr];
+  } else {
+    state.unscaledWheelDriveTorquesNm = [0, 0, 0, 0];
+  }
 }

@@ -386,21 +386,21 @@ export function computeAxleAntiRollScales(spec: CarPhysicsSpec): {
   let rearBias: number;
   switch (spec.drivetrain.driveLayout) {
     case 'FF':
-      frontBias = 1.14;
-      rearBias = 0.86;
+      frontBias = 1.12;
+      rearBias = 0.88;
       break;
     case '4WD':
-      frontBias = 1.08;
-      rearBias = 0.92;
+      frontBias = 1.06;
+      rearBias = 0.94;
       break;
     case 'MR':
-      frontBias = 1.02;
-      rearBias = 0.98;
+      frontBias = 1.01;
+      rearBias = 0.99;
       break;
     case 'FR':
     default:
-      frontBias = 1.04;
-      rearBias = 0.96;
+      frontBias = 1.07;
+      rearBias = 0.93;
       break;
   }
 
@@ -409,7 +409,7 @@ export function computeAxleAntiRollScales(spec: CarPhysicsSpec): {
   const avgTrack = Math.max(0.8, 0.5 * (frontTrack + rearTrack));
   const heightToTrack = spec.heightMeters / avgTrack;
   // Scale down ARB load-transfer sensitivity on tall narrow bodies so inside wheels remain planted during roll.
-  const tallScale = 1 - 0.58 * clamp((heightToTrack - 1.05) / 0.45, 0, 1);
+  const tallScale = 1 - 0.64 * clamp((heightToTrack - 1.05) / 0.45, 0, 1);
 
   return {
     front: frontBias * tallScale,
