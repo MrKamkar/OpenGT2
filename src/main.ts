@@ -24,9 +24,11 @@ import {
 import {
   BlobByteSource,
   DEFAULT_IDB_CACHE_VERSION,
+  DEFAULT_USER_PREFERENCES,
   FileHandleStore,
   GhostStore,
   IdbCache,
+  LocalStore,
   fingerprint,
   pickVolFileWithHandle,
 } from './io';
@@ -101,7 +103,22 @@ export function initApp(): void {
   root.append(canvas);
 
   const inputManager = new InputManager({ initialContext: 'menu' });
-  const audioMixer = new AudioMixer();
+  const localStore = new LocalStore();
+  const bootPrefs = localStore.loadPreferences();
+  const audioMixer = new AudioMixer({
+    initialMasterVolume: bootPrefs.audioMasterVolume,
+    initialSfxVolume: bootPrefs.audioSfxVolume,
+    initialMusicVolume: bootPrefs.audioMusicVolume,
+    initialMuted: bootPrefs.audioMuted,
+  });
+  audioMixer.subscribe((mixSnap) => {
+    localStore.savePreferences({
+      audioMasterVolume: mixSnap.masterVolume,
+      audioSfxVolume: mixSnap.sfxVolume,
+      audioMusicVolume: mixSnap.musicVolume,
+      audioMuted: mixSnap.muted,
+    });
+  });
   audioMixer.attachUserGestureUnlock(window);
   audioMixer.attachVisibilityHandler(document);
   const debugMode = isDebugMode(window.location.search);
@@ -397,6 +414,8 @@ export function initApp(): void {
         const canViewTracks = glContext !== null && repo.trackAssetIndex.trackCount > 0;
         const canDrive = canViewCars && canViewTracks;
 
+        const currentPrefs = localStore.loadPreferences();
+
         if (canViewCars && glContext !== null) {
           let viewerHandleRef: CarViewerHandle | null = null;
           const viewerSession = new CarViewerSession({
@@ -404,7 +423,7 @@ export function initApp(): void {
             canvas,
             inputManager,
             assetRepository: repo,
-            initialMode: 'hd',
+            initialMode: currentPrefs.renderMode,
             onStateChange(snapshot): void {
               viewerHandleRef?.updateState(snapshot);
             },
@@ -454,7 +473,7 @@ export function initApp(): void {
             canvas,
             inputManager,
             assetRepository: repo,
-            initialMode: 'hd',
+            initialMode: currentPrefs.renderMode,
             onStateChange(snapshot): void {
               trackHandleRef?.updateState(snapshot);
             },
@@ -503,9 +522,10 @@ export function initApp(): void {
             inputManager,
             assetRepository: repo,
             ghostStore,
+            initialGhostEnabled: currentPrefs.ghostEnabled,
             audioMixer,
             externalMuteControl: true,
-            initialMode: 'hd',
+            initialMode: currentPrefs.renderMode,
             onStateChange(snapshot): void {
               driveHandleRef?.updateState(snapshot);
             },
@@ -514,6 +534,17 @@ export function initApp(): void {
             },
             onStatsUpdate(stats): void {
               driveHandleRef?.updateDebugStats(stats);
+            },
+            onLapCompleted(ev): void {
+              localStore.recordLap({
+                volFingerprint: repo.volInfo.fingerprint,
+                trackId: ev.trackStem,
+                carId: ev.carId,
+                carName: ev.carName,
+                mode: ev.sessionMode,
+                lapTimeSec: ev.lapTimeSec,
+              });
+              driveHandleRef?.refreshTrackRecords();
             },
           });
           driveHandleRef = mountDriveView({
@@ -526,6 +557,7 @@ export function initApp(): void {
             assetRepository: repo,
             inputManager,
             ghostStore,
+            localStore,
             session: dSession,
             audioMixer,
             debugMode,
@@ -649,6 +681,13 @@ export function initApp(): void {
     },
     async onClearData(): Promise<void> {
       await Promise.all([idbCache.clear(), fileHandleStore.clearHandle(), ghostStore.clear()]);
+      localStore.clearAll();
+      audioMixer.setMasterVolume(DEFAULT_USER_PREFERENCES.audioMasterVolume);
+      audioMixer.setSfxVolume(DEFAULT_USER_PREFERENCES.audioSfxVolume);
+      audioMixer.setMusicVolume(DEFAULT_USER_PREFERENCES.audioMusicVolume);
+      audioMixer.setMuted(DEFAULT_USER_PREFERENCES.audioMuted);
+      localStore.clearAll();
+      driveHandle?.refreshTrackRecords();
       screen.setRememberedFile(null);
     },
     async onPickFileWithHandle(): Promise<boolean> {

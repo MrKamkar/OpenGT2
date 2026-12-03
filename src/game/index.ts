@@ -5,3 +5,4 @@ export * from './raceStandings';
 export * from './aiController';
 export * from './startGrid';
 export * from './ghost';
+export * from './raceHistory';
