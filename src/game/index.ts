@@ -2,3 +2,4 @@ export * from './raceStateMachine';
 export * from './trackCourse';
 export * from './lapTracker';
 export * from './raceStandings';
+export * from './aiController';

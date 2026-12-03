@@ -279,8 +279,8 @@ Slots `0..30` are packed contiguously (`gap = 0` between adjacent tables, `final
 ### 4. Other `GTDT` Families (`gtmode_race`, `license_data`, `arcade_data`, `*_dev`)
 
 - **`(<region>_)?gtmode_race.dat.gz` (`pairCount = 6`, **E3**):**
-  - `[0]` `RaceInfo` (`0x9C` / 156 B, `248` races across `7/7` variants).
-  - `[1]` `OpponentInfo` (`0x60` / 96 B, `1,228` PAL / `1,220` USA / `1,210` JP).
+  - `[0]` `RaceInfo` (`0x9C` / 156 B, `248` races across `7/7` variants; opponent index references and track linkage remain **E1**/**E0**).
+  - `[1]` `OpponentInfo` (`0x60` / 96 B, `1,228` PAL / `1,220` USA / `1,210` JP): `+0x00` stores `uint32 LE carId` matching `CarData.carId` on `1,228 / 1,228` (`100%`, **E3**); trailing `24` bytes `+0x48..+0x5F` beyond the `0x48` car-part prefix (including candidate power multiplier at `+0x5C` `[100..652]` and paired `uint8` fields at `+0x4E..+0x57`, plus 1-based row index `1..1228` at `+0x5E`) remain **E1**/**E0** and are not read in production.
   - `[2]` `RestrictedCars` (`0x80` / 128 B fixed blocks of `int32[32]`, `94` blocks across `7/7` variants).
   - `[3]` `RaceStrings` (`2,670 B` across `7/7` variants, `offset + size === unpackedSize`; variable-length length-prefixed ASCII strings).
   - `[4..5]` empty `(0, 0)`.
@@ -609,8 +609,10 @@ encodeCarId(code):
 | `0x18` | 4 B | `uint32` | `off2`: Section 2 offset (`off1 <= off2`, `5,709` items total; candidate trackside/static objects) | **E3** bounds / **E1** role |
 | `0x1C` | 4 B | `uint32` | `off3`: Section 3 offset (`off2 <= off3`, `5,924` items total) | **E3** bounds / **E1** role |
 | `0x20` | 4 B | `uint32` | `off4`: trailing section offset (`off3 <= off4 < EOF`; `u32[off4] === fileLength - off4` on `126/126`) | **E3** bounds / **E1** role |
-| `0x24..0x47` | 36 B | `uint32[]` | `checkpointCount` (`0..3`) + distance table | **E1** |
-| `0x48..off0` | `472..2,344` B | variable | Variable pre-geometry table (candidate start grid / racing line) | **E0/E1** |
+| `0x24..0x47` | 36 B | `uint32[9]` | `checkpointCount` (`0..3`: `0`:6, `1`:27, `2`:11, `3`:82) followed by `uint32[8]` where the first `checkpointCount` words are strictly ascending `16.16` fixed-point arc-length distances `< trackLengthRaw` and remaining words are `0` on `126/126` tracks (exact runtime trigger semantics unconfirmed) | **E1** |
+| `0x48..0x57` | 16 B | `int32[4]` | Candidate start pose: `int32[3]` `(X, Z_up, Y_lat)` (`16.16` m, non-zero `124/126`, within `15 m` of E3 centerline `126/126`) + `int32` PS1 4096-unit heading angle (`(sin(a), cos(a))` aligns `dot > 0.9` with nearest E3 tangent on `126/126`) | **E1** |
+| `0x58..0x117` | 192 B | `16 × int32[3]` | Candidate 16-slot standing grid (`16.16` m `(X, Z_up, Y_lat)`; `6` non-zero slots on `102/126`, `8` on `16`, `10` on `4`, `15` on `1`, `16` on `2`, `1` on `1`; `828/828` within `15 m` of E3 centerline, `3.75 m` median lateral offset; `119/126` have `>= 6` slots behind `0x48`) | **E1** |
+| `0x118..off0` | `264..4,968` B | `uint32[33]` + lists | `33` absolute `uint32` offsets (`ptr[0] === 0x19C`, `ptr[i] + 4 + count * 28 === ptr[i + 1]`, ending at exact `off0` on `126/126`; total prefix `0x48..off0` spans `472..5,176` B). Each `28 B` record holds elevated 3D points + `4096` zoom-like pairs (candidate replay/trackside camera lists, **not** an AI racing line). Binary AI racing line remains **E0**. | **E3** framing / **E1** role / **E0** AI line |
 
 - **Sample header (`Track #1 (smallest)` `.tro`, first 32 B):** `4028232947542d505300000000001f003803000040040100e4040100d02c0100`.
 
