@@ -3172,3 +3172,227 @@ body {
     padding: 10px;
   }
 }
+
+/* ----- M12.9 Key Rebinding Screen Modal ------------------------------------------------------- */
+
+.ogt2-viewer-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ogt2-kb-backdrop[hidden],
+.ogt2-kb-notice[hidden] {
+  display: none;
+}
+
+.ogt2-kb-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.78);
+  backdrop-filter: blur(8px);
+}
+
+.ogt2-kb-dialog {
+  width: 100%;
+  max-width: 680px;
+  max-height: min(88vh, 760px);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: rgba(10, 14, 24, 0.96);
+  border: 1px solid var(--ogt2-border-active);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.65);
+  color: var(--ogt2-text);
+}
+
+.ogt2-kb-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ogt2-kb-header-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ogt2-kb-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+}
+
+.ogt2-kb-subtitle {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ogt2-muted);
+  line-height: 1.4;
+}
+
+.ogt2-kb-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ogt2-kb-context-desc {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ogt2-muted);
+}
+
+.ogt2-kb-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  font-size: 0.8rem;
+  border: 1px solid var(--ogt2-border);
+  background: rgba(15, 23, 42, 0.85);
+}
+
+.ogt2-kb-notice.is-info {
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #bae6fd;
+}
+
+.ogt2-kb-notice.is-ok {
+  border-color: rgba(74, 222, 128, 0.55);
+  color: #bbf7d0;
+}
+
+.ogt2-kb-notice.is-warn {
+  border-color: rgba(250, 204, 21, 0.65);
+  background: rgba(113, 63, 18, 0.35);
+  color: #fef08a;
+}
+
+.ogt2-kb-notice.is-error {
+  border-color: rgba(248, 113, 113, 0.7);
+  background: rgba(127, 29, 29, 0.35);
+  color: #fecaca;
+}
+
+.ogt2-kb-notice-text {
+  flex: 1 1 220px;
+}
+
+.ogt2-kb-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ogt2-kb-mini-btn {
+  margin-top: 0;
+  padding: 5px 10px;
+  font-size: 0.76rem;
+}
+
+.ogt2-kb-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 4px;
+}
+
+.ogt2-kb-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.ogt2-kb-action-label {
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.ogt2-kb-slots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.ogt2-kb-slot-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ogt2-kb-slot-btn {
+  min-width: 78px;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.ogt2-kb-slot-btn.is-empty {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.ogt2-kb-slot-btn.is-capturing {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.24);
+  color: #e0f2fe;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
+}
+
+.ogt2-kb-remove-btn {
+  padding: 4px 7px;
+  font-size: 0.8rem;
+  line-height: 1;
+}
+
+.ogt2-kb-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ogt2-border);
+}
+
+.ogt2-kb-footer .ogt2-button {
+  margin-top: 0;
+}
+
+@media (max-width: 640px) {
+  .ogt2-kb-dialog {
+    padding: 14px;
+    max-height: 92vh;
+  }
+
+  .ogt2-kb-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .ogt2-kb-slots {
+    justify-content: flex-start;
+  }
+}

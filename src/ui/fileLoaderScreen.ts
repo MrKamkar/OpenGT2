@@ -71,6 +71,10 @@ export interface FileLoaderScreenOptions {
    * preferences without wiping race history or ghosts (`M12.3`).
    */
   readonly onResetSettings?: () => void;
+  /**
+   * Optional callback invoked when the user clicks "Key Bindings" (`M12.9`).
+   */
+  readonly onOpenKeyBindings?: () => void;
 }
 
 interface CapabilityRow {
@@ -269,6 +273,13 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   const storageActions = document.createElement('div');
   storageActions.className = 'ogt2-storage-actions';
 
+  const keyBindingsButton = document.createElement('button');
+  keyBindingsButton.type = 'button';
+  keyBindingsButton.className = 'ogt2-button ogt2-button-subtle';
+  keyBindingsButton.dataset['testid'] = 'open-keybindings-button';
+  keyBindingsButton.textContent = 'Key Bindings';
+  keyBindingsButton.hidden = options.onOpenKeyBindings === undefined;
+
   const resetSettingsButton = document.createElement('button');
   resetSettingsButton.type = 'button';
   resetSettingsButton.className = 'ogt2-button ogt2-button-subtle';
@@ -287,7 +298,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   clearDataStatus.setAttribute('aria-live', 'polite');
   clearDataStatus.hidden = true;
 
-  storageActions.append(resetSettingsButton, clearDataButton);
+  storageActions.append(keyBindingsButton, resetSettingsButton, clearDataButton);
   storageRow.append(storageHint, storageActions);
   storageSection.append(storageRow, clearDataStatus);
 
@@ -395,6 +406,10 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
     clearDataStatus.textContent = message;
   };
 
+  const onOpenKeyBindingsClick = (): void => {
+    options.onOpenKeyBindings?.();
+  };
+
   const onResetSettingsButtonClick = (): void => {
     options.onResetSettings?.();
     setClearDataStatus('Preferences reset to defaults (race history and ghosts preserved).');
@@ -475,6 +490,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   inspectorDriveBtn.addEventListener('click', onInspectorDriveClick);
   selectButton.addEventListener('click', onSelectButtonClick);
   reopenButton.addEventListener('click', onReopenButtonClick);
+  keyBindingsButton.addEventListener('click', onOpenKeyBindingsClick);
   resetSettingsButton.addEventListener('click', onResetSettingsButtonClick);
   clearDataButton.addEventListener('click', onClearDataButtonClick);
   fileInput.addEventListener('change', onFileInputChange);
@@ -652,6 +668,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
       inspectorDriveBtn.removeEventListener('click', onInspectorDriveClick);
       selectButton.removeEventListener('click', onSelectButtonClick);
       reopenButton.removeEventListener('click', onReopenButtonClick);
+      keyBindingsButton.removeEventListener('click', onOpenKeyBindingsClick);
       resetSettingsButton.removeEventListener('click', onResetSettingsButtonClick);
       clearDataButton.removeEventListener('click', onClearDataButtonClick);
       fileInput.removeEventListener('change', onFileInputChange);

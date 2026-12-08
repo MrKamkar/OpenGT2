@@ -30,6 +30,7 @@ export interface TrackViewerMountOptions {
   readonly onSwitchToCarViewer?: () => void;
   readonly onSwitchToDrive?: () => void;
   readonly onSwitchToInspector: () => void;
+  readonly onOpenKeyBindings?: () => void;
   readonly onResetFile: () => void;
 }
 
@@ -75,6 +76,7 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
     onSwitchToCarViewer,
     onSwitchToDrive,
     onSwitchToInspector,
+    onOpenKeyBindings,
     onResetFile,
   } = options;
 
@@ -147,11 +149,22 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
 
   navTabs.append(inspectorTabBtn);
 
+  const topbarActions = el('div', 'ogt2-viewer-topbar-actions');
+  const keysBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Keys');
+  keysBtn.type = 'button';
+  keysBtn.dataset['testid'] = 'track-open-keybindings';
+  keysBtn.hidden = onOpenKeyBindings === undefined;
+  keysBtn.addEventListener('click', () => {
+    keysBtn.blur();
+    onOpenKeyBindings?.();
+  });
+
   const resetBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Change File');
   resetBtn.type = 'button';
   resetBtn.dataset['testid'] = 'track-reset-file';
 
-  topbar.append(brandGroup, navTabs, resetBtn);
+  topbarActions.append(keysBtn, resetBtn);
+  topbar.append(brandGroup, navTabs, topbarActions);
 
   // ----- Main Workspace Grid -------------------------------------------------------------------
   const workspace = el('div', 'ogt2-viewer-workspace');

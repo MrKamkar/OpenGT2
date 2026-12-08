@@ -57,6 +57,18 @@ export class MenuInputController {
     this.inputManager = inputManager;
   }
 
+  private isRacePauseShortcutPressed(): boolean {
+    const bindings = this.inputManager.getBindings();
+    const racePauseCodes = bindings.race.pause ?? [];
+    const menuBackCodes = bindings.menu.menuBack ?? [];
+    for (const code of racePauseCodes) {
+      if (!menuBackCodes.includes(code) && this.inputManager.isCodePressed(code)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Clears latched rising-edge states (and syncs to currently held keys when `syncCurrent` is true
    * so already-held keys cannot immediately fire a fresh edge).
@@ -69,7 +81,7 @@ export class MenuInputController {
       this.prevRight = this.inputManager.isActionActive('menuRight');
       this.prevConfirm = this.inputManager.isActionActive('menuConfirm');
       this.prevBack = this.inputManager.isActionActive('menuBack');
-      this.prevPauseKey = this.inputManager.isCodePressed('KeyP');
+      this.prevPauseKey = this.isRacePauseShortcutPressed();
       return;
     }
     this.prevUp = false;
@@ -105,7 +117,7 @@ export class MenuInputController {
     const rawRight = this.inputManager.isActionActive('menuRight');
     const rawConfirm = this.inputManager.isActionActive('menuConfirm');
     const rawBack = this.inputManager.isActionActive('menuBack');
-    const rawPauseKey = this.inputManager.isCodePressed('KeyP');
+    const rawPauseKey = this.isRacePauseShortcutPressed();
 
     const edges: MenuActionEdges = {
       up: rawUp && !this.prevUp,

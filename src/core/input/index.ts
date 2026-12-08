@@ -42,6 +42,28 @@ export {
   type GamepadLike,
   type GamepadProvider,
 } from './gamepadBridge';
+export {
+  CONTEXT_ACTION_METADATA,
+  CONTEXT_TABS,
+  cloneInputBindings,
+  evaluateKeyCapture,
+  findIntraContextConflicts,
+  formatKeyCodeLabel,
+  getActionLabel,
+  rebindActionKey,
+  removeActionKeySlot,
+  resetAllBindings,
+  resetContextBindings,
+  type ActionBindingMeta,
+  type ContextTabMeta,
+  type IntraContextConflict,
+  type KeyCaptureEvent,
+  type KeyCaptureRejectionReason,
+  type KeyCaptureValidation,
+  type RebindActionRequest,
+  type RebindActionResult,
+  type RebindConflictStrategy,
+} from './keyBindings';
 export type {
   AnalogAxes,
   BindingConflict,

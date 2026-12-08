@@ -41,6 +41,7 @@ import {
 } from './ui/trackViewer';
 import { type DriveViewHandle, installDriveDebugHook, mountDriveView } from './ui/drive';
 import { extractFileMeta, mountFileLoaderScreen } from './ui/fileLoaderScreen';
+import { mountKeyBindingsModal } from './ui/settings';
 import { type ArchivePanelHandle, mountArchivePanel } from './ui/explorer/explorerView';
 import { describeVolOpenError, loadAllVolEntries } from './app/volArchiveSession';
 import { createHealthWorker } from './workers/createHealthWorker';
@@ -479,6 +480,9 @@ export function initApp(): void {
             onSwitchToInspector(): void {
               setActiveMode('inspector');
             },
+            onOpenKeyBindings(): void {
+              keyBindingsModal.open('viewer');
+            },
             onResetFile: resetLoadedArchive,
           });
           carViewerSession = viewerSession;
@@ -531,6 +535,9 @@ export function initApp(): void {
             },
             onSwitchToInspector(): void {
               setActiveMode('inspector');
+            },
+            onOpenKeyBindings(): void {
+              keyBindingsModal.open('freecam');
             },
             onResetFile: resetLoadedArchive,
           });
@@ -607,6 +614,9 @@ export function initApp(): void {
             },
             onSwitchToInspector(): void {
               setActiveMode('inspector');
+            },
+            onOpenKeyBindings(): void {
+              keyBindingsModal.open('race');
             },
             onResetFile: resetLoadedArchive,
             onResetSettings: resetPreferencesOnly,
@@ -722,6 +732,7 @@ export function initApp(): void {
       driveSession.setGhostEnabled(prefs.ghostEnabled);
     }
     driveHandle?.syncPreferences(prefs);
+    keyBindingsModal.syncBindings(prefs.keyBindings);
   };
 
   const resetPreferencesOnly = (): void => {
@@ -751,6 +762,9 @@ export function initApp(): void {
     },
     onSwitchToDrive(): void {
       setActiveMode('drive');
+    },
+    onOpenKeyBindings(): void {
+      keyBindingsModal.open('race');
     },
     onResetSettings: resetPreferencesOnly,
     async onClearData(): Promise<void> {
@@ -850,9 +864,24 @@ export function initApp(): void {
     }
   });
 
-  attachDomInputBridge({
+  const domInputBridge = attachDomInputBridge({
     inputManager,
     canvas,
+  });
+
+  const keyBindingsModal = mountKeyBindingsModal({
+    container: root,
+    inputManager,
+    localStore,
+    onOpenChange(isOpen: boolean): void {
+      domInputBridge.setSuspended(isOpen);
+      if (!isOpen && (hasActiveViewer || hasActiveTrackViewer || hasActiveDrive)) {
+        const viewMode = root.dataset['viewMode'];
+        if (viewMode === 'viewer' || viewMode === 'tracks' || viewMode === 'drive') {
+          canvas.focus({ preventScroll: true });
+        }
+      }
+    },
   });
   startInputUpdateLoop(
     inputManager,

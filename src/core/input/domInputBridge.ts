@@ -33,9 +33,12 @@ export interface DomInputBridgeOptions {
   readonly canvas: CanvasFocusTarget;
   readonly targetWindow?: WindowInputTarget;
   readonly targetDocument?: DocumentInputTarget;
+  /** Optional guard returning true when key events should be suspended (e.g. key rebind capture). */
+  readonly isSuspended?: () => boolean;
 }
 
 export interface DomInputBridgeHandle {
+  setSuspended(suspended: boolean): void;
   dispose(): void;
 }
 
@@ -93,12 +96,18 @@ export function attachDomInputBridge(options: DomInputBridgeOptions): DomInputBr
     options.targetWindow ?? (window as unknown as WindowInputTarget);
   const targetDocument: DocumentInputTarget =
     options.targetDocument ?? (document as unknown as DocumentInputTarget);
+  let suspended = false;
+
+  const isCurrentlySuspended = (): boolean => suspended || options.isSuspended?.() === true;
 
   const focusCanvas = (): void => {
     canvas.focus({ preventScroll: true });
   };
 
   const onKeyDown = (event: PreventableKeyEvent): void => {
+    if (isCurrentlySuspended()) {
+      return;
+    }
     // Typing in text fields (e.g. explorer search) must neither be blocked nor drive game actions.
     if (isEditableElement(targetDocument.activeElement)) {
       return;
@@ -143,6 +152,12 @@ export function attachDomInputBridge(options: DomInputBridgeOptions): DomInputBr
   focusCanvas();
 
   return {
+    setSuspended(nextSuspended: boolean): void {
+      suspended = nextSuspended;
+      if (nextSuspended) {
+        inputManager.releaseAll();
+      }
+    },
     dispose(): void {
       targetWindow.removeEventListener('keydown', onKeyDown);
       targetWindow.removeEventListener('keyup', onKeyUp);

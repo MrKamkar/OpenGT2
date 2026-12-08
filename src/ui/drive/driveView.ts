@@ -75,6 +75,7 @@ export interface DriveViewMountOptions {
   readonly onSwitchToCarViewer: () => void;
   readonly onSwitchToTrackViewer: () => void;
   readonly onSwitchToInspector: () => void;
+  readonly onOpenKeyBindings?: () => void;
   readonly onResetFile: () => void;
   readonly onResetSettings?: () => void;
 }
@@ -128,6 +129,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     onSwitchToCarViewer,
     onSwitchToTrackViewer,
     onSwitchToInspector,
+    onOpenKeyBindings,
     onResetFile,
     onResetSettings,
   } = options;
@@ -244,12 +246,24 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
 
   navTabs.append(carsTabBtn, tracksTabBtn, driveTabBtn, inspectorTabBtn);
 
+  const topbarActions = el('div', 'ogt2-viewer-topbar-actions');
+  const keysBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Keys');
+  keysBtn.type = 'button';
+  keysBtn.dataset['testid'] = 'drive-open-keybindings';
+  keysBtn.hidden = onOpenKeyBindings === undefined;
+  const onOpenKeysClick = (): void => {
+    keysBtn.blur();
+    onOpenKeyBindings?.();
+  };
+  keysBtn.addEventListener('click', onOpenKeysClick);
+
   const resetFileBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Change File');
   resetFileBtn.type = 'button';
   resetFileBtn.dataset['testid'] = 'drive-reset-file';
   resetFileBtn.addEventListener('click', onResetFile);
 
-  topbar.append(brandGroup, navTabs, resetFileBtn);
+  topbarActions.append(keysBtn, resetFileBtn);
+  topbar.append(brandGroup, navTabs, topbarActions);
 
   // ----- Main Workspace Grid (Left Controls | Center Stage & HUD | Right Telemetry) ------------
   const workspace = el('div', 'ogt2-drive-workspace');
@@ -612,6 +626,12 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     audioField.hidden = true;
   }
 
+  const keyBindingsBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Key Bindings…');
+  keyBindingsBtn.type = 'button';
+  keyBindingsBtn.dataset['testid'] = 'drive-drawer-keybindings-btn';
+  keyBindingsBtn.hidden = onOpenKeyBindings === undefined;
+  keyBindingsBtn.addEventListener('click', onOpenKeysClick);
+
   const resetSettingsBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Reset Settings to Defaults');
   resetSettingsBtn.type = 'button';
   resetSettingsBtn.dataset['testid'] = 'drive-reset-settings-btn';
@@ -634,6 +654,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     actionRow,
     audioField,
     dynoSlot,
+    keyBindingsBtn,
     resetSettingsBtn,
     controlsHint,
   );
@@ -1743,6 +1764,8 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       carsTabBtn.removeEventListener('click', onSwitchToCarViewer);
       tracksTabBtn.removeEventListener('click', onSwitchToTrackViewer);
       inspectorTabBtn.removeEventListener('click', onSwitchToInspector);
+      keysBtn.removeEventListener('click', onOpenKeysClick);
+      keyBindingsBtn.removeEventListener('click', onOpenKeysClick);
       resetFileBtn.removeEventListener('click', onResetFile);
       hud.remove();
     },
