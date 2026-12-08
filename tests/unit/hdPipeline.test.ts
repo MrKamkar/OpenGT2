@@ -461,10 +461,12 @@ describe('HdPipeline, HdCarTextureArray, and CarRenderer (M7.5)', () => {
     renderer.render(camera, 1280, 720);
     expect(mock.texSubImage3dCalls).toHaveLength(0);
 
-    // Switching back to HD syncs HD texture array via texSubImage3D without recreating textures
+    // Switching back to HD syncs HD RGBA8 albedo (+ RG8 mask when changed) via texSubImage3D without recreating textures
     renderer.setMode('hd');
     renderer.render(camera, 1280, 720);
-    expect(mock.texSubImage3dCalls).toHaveLength(1);
+    const rgbaByteLen = HD_TEXTURE_ARRAY_WIDTH * HD_TEXTURE_ARRAY_HEIGHT * HD_TEXTURE_ARRAY_LAYERS * 4;
+    expect(mock.texSubImage3dCalls.filter((c) => c.dataLength === rgbaByteLen)).toHaveLength(1);
+    expect(mock.texSubImage3dCalls.length).toBeLessThanOrEqual(2);
     expect(mock.createdTextures.length).toBe(texturesAfterFirstRender);
 
     // Full dispose cleans up all GPU objects to zero

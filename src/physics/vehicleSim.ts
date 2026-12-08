@@ -231,12 +231,15 @@ export interface InterpolatedWheelRenderState {
   readonly suspensionDeltaMeters: number;
   readonly steerAngleRad: number;
   readonly spinAngleRad: number;
+  /** Read-only physical wheel angular speed (`rad/s`) from `M9.5` for HD wheel spin blur (`M13.3`). */
+  readonly angularSpeedRadS?: number;
 }
 
 export interface MutableInterpolatedWheelRenderState {
   suspensionDeltaMeters: number;
   steerAngleRad: number;
   spinAngleRad: number;
+  angularSpeedRadS?: number;
 }
 
 export interface MutableVehicleAiState {
@@ -781,6 +784,7 @@ export class VehicleSimulation {
       dst.suspensionDeltaMeters = prevSusp + (currSusp - prevSusp) * t;
       dst.steerAngleRad = this.spec.wheels[idx].steerable ? interpSteer : 0;
       dst.spinAngleRad = this.prevWheelSpinAngles[idx] + this.lastWheelSpinDeltas[idx] * t;
+      dst.angularSpeedRadS = this.wheelAngularSpeeds[idx];
     }
   }
 
@@ -800,6 +804,7 @@ export class VehicleSimulation {
           ? this.prevSteerAngleRad + (this.currentSteerAngleRad - this.prevSteerAngleRad) * t
           : 0,
         spinAngleRad: this.prevWheelSpinAngles[idx] + this.lastWheelSpinDeltas[idx] * t,
+        angularSpeedRadS: this.wheelAngularSpeeds[idx],
       };
     };
     return [makeWheel(0), makeWheel(1), makeWheel(2), makeWheel(3)];

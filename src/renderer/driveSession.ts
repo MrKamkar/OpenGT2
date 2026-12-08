@@ -95,6 +95,7 @@ import {
   type HdHardwareCapabilities,
   type HdQualityPresetId,
   type HdQualitySettings,
+  type HdReflectionMode,
   type MutableResolvedHdQualityConfig,
   type ResolvedHdQualityConfig,
   cloneHdQualitySettings,
@@ -355,10 +356,10 @@ function createMutableWheelTupleScratch(): readonly [
   MutableInterpolatedWheelRenderState,
 ] {
   return [
-    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
-    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
-    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
-    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0, angularSpeedRadS: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0, angularSpeedRadS: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0, angularSpeedRadS: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0, angularSpeedRadS: 0 },
   ];
 }
 
@@ -668,6 +669,9 @@ export class DriveSession {
     hdAnisotropy: number;
     alphaToCoverage: boolean;
     trackMicroBump: boolean;
+    paintClearcoat: boolean;
+    reflectionMode: HdReflectionMode;
+    wheelSpinBlur: boolean;
     wheelStates: DriveWheelRenderTuple;
     opponents?: readonly DriveOpponentCarRenderInstance[];
     ghost?: DriveGhostCarRenderInstance;
@@ -684,6 +688,9 @@ export class DriveSession {
     hdAnisotropy: 8,
     alphaToCoverage: true,
     trackMicroBump: true,
+    paintClearcoat: true,
+    reflectionMode: 'gradient',
+    wheelSpinBlur: true,
     wheelStates: createMutableWheelTupleScratch(),
   };
   private readonly framingScratch = createPresentationFramingScratch();
@@ -2207,6 +2214,9 @@ export class DriveSession {
     this.renderOptionsScratch.hdAnisotropy = this.effectiveHdQualityScratch.anisotropy;
     this.renderOptionsScratch.alphaToCoverage = this.effectiveHdQualityScratch.alphaToCoverage;
     this.renderOptionsScratch.trackMicroBump = this.effectiveHdQualityScratch.trackMicroBump;
+    this.renderOptionsScratch.paintClearcoat = this.effectiveHdQualityScratch.paintClearcoat;
+    this.renderOptionsScratch.reflectionMode = this.effectiveHdQualityScratch.reflectionMode;
+    this.renderOptionsScratch.wheelSpinBlur = this.effectiveHdQualityScratch.wheelSpinBlur;
     this.renderOptionsScratch.wheelStates = wheelStates;
     if (opponents !== undefined) {
       this.renderOptionsScratch.opponents = opponents;

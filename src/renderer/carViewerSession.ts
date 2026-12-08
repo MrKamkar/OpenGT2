@@ -31,6 +31,10 @@ import {
   DEFAULT_PS1_WIDTH,
 } from './ps1Math';
 import {
+  STUDIO_DAY_ENVIRONMENT_PROFILE,
+  STUDIO_NIGHT_ENVIRONMENT_PROFILE,
+} from './trackEnvironment';
+import {
   EMPTY_GPU_RESOURCE_COUNTS,
   GL_NO_ERROR_CODE,
   type GlErrorStatus,
@@ -716,6 +720,15 @@ export class CarViewerSession {
         hdAspectMode: this.hdAspectMode,
         hdRenderScale: this.resolvedHdQuality.maxRenderScale,
         msaaSamples: this.resolvedHdQuality.msaaSamples,
+        paintClearcoat: this.resolvedHdQuality.paintClearcoat,
+        reflectionMode:
+          this.resolvedHdQuality.reflectionMode === 'cubemap'
+            ? 'gradient'
+            : this.resolvedHdQuality.reflectionMode,
+        environment:
+          this.timeOfDay === 'night'
+            ? STUDIO_NIGHT_ENVIRONMENT_PROFILE
+            : STUDIO_DAY_ENVIRONMENT_PROFILE,
       },
     });
 

@@ -2,6 +2,7 @@ import type { CarModel } from '../formats/car';
 import { type IndexedImage, decodeIndexedImageToRgba } from '../formats/ps1';
 import type { RenderMode } from './carRenderer';
 import { HD_DEFAULT_MAX_ANISOTROPY, HdCarTextureArray } from './hdPipeline';
+import { HdCarMaterialMaskArray } from './hdCarShader';
 import { applyTextureAnisotropy } from './hdQuality';
 import { type IndexedTextureHandle, uploadIndexedTexture } from './indexedTexture';
 import { PS1_FIXED_POINT_SCALE } from './math';
@@ -171,6 +172,8 @@ export class CarGpuSlot<
   private hdAnisotropy: number;
   private hdTex: HdCarTextureArray | null;
   private hdTexDirty: boolean;
+  private hdMaskTex: HdCarMaterialMaskArray | null;
+  private hdMaskTexDirty: boolean;
   private wheelFallbackImage: IndexedImage | null;
   private wheelFallbackPs1Tex: IndexedTextureHandle | null;
   private wheelFallbackHdTex: WebGLTexture | null;
@@ -200,6 +203,7 @@ export class CarGpuSlot<
     let rearWheelMesh: CarRenderMesh | null = null;
     let ps1Tex: IndexedTextureHandle | null = null;
     let hdTex: HdCarTextureArray | null = null;
+    let hdMaskTex: HdCarMaterialMaskArray | null = null;
     let wheelFallbackPs1Tex: IndexedTextureHandle | null = null;
     let wheelFallbackHdTex: WebGLTexture | null = null;
 
@@ -252,6 +256,12 @@ export class CarGpuSlot<
             carModel.texture.emptyEntryFallback,
             hdAnisotropy,
           );
+          hdMaskTex = new HdCarMaterialMaskArray(
+            gl,
+            carModel.texture.source,
+            colorSlotIndex,
+            hdAnisotropy,
+          );
         }
       }
 
@@ -272,6 +282,7 @@ export class CarGpuSlot<
       rearWheelMesh?.dispose();
       ps1Tex?.dispose();
       hdTex?.dispose();
+      hdMaskTex?.dispose();
       wheelFallbackPs1Tex?.dispose();
       if (wheelFallbackHdTex !== null) {
         gl.deleteTexture(wheelFallbackHdTex);
@@ -291,6 +302,8 @@ export class CarGpuSlot<
     this.ps1Tex = ps1Tex;
     this.hdTex = hdTex;
     this.hdTexDirty = currentMode !== 'hd' && carModel.texture !== null;
+    this.hdMaskTex = hdMaskTex;
+    this.hdMaskTexDirty = currentMode !== 'hd' && carModel.texture !== null;
     this.wheelFallbackImage = options.wheelFallbackTexture ?? null;
     this.wheelFallbackPs1Tex = wheelFallbackPs1Tex;
     this.wheelFallbackHdTex = wheelFallbackHdTex;
@@ -332,8 +345,10 @@ export class CarGpuSlot<
     getPaletteRowOffsetForSlot(colorSlotIndex, this.carModel.texture.source.colorCount);
     this.colorSlotIndex = colorSlotIndex;
     this.hdTexDirty = true;
+    this.hdMaskTexDirty = true;
     if (currentMode === 'hd') {
       this.ensureHdTexture();
+      this.ensureHdMaterialMaskTexture();
     }
   }
 
@@ -358,6 +373,28 @@ export class CarGpuSlot<
       this.hdTexDirty = false;
     }
     return this.hdTex;
+  }
+
+  public ensureHdMaterialMaskTexture(): HdCarMaterialMaskArray | null {
+    const binding = this.carModel.texture;
+    if (binding === null) {
+      return null;
+    }
+    if (this.hdMaskTex === null) {
+      this.hdMaskTex = new HdCarMaterialMaskArray(
+        this.gl,
+        binding.source,
+        this.colorSlotIndex,
+        this.hdAnisotropy,
+      );
+      this.hdMaskTexDirty = false;
+      return this.hdMaskTex;
+    }
+    if (this.hdMaskTexDirty) {
+      this.hdMaskTex.updatePaintSlot(binding.source, this.colorSlotIndex);
+      this.hdMaskTexDirty = false;
+    }
+    return this.hdMaskTex;
   }
 
   public setWheelFallbackTexture(image: IndexedImage | null, currentMode: RenderMode): void {
@@ -422,6 +459,7 @@ export class CarGpuSlot<
     }
     this.hdAnisotropy = requestedLevel;
     this.hdTex?.setAnisotropy(requestedLevel);
+    this.hdMaskTex?.setAnisotropy(requestedLevel);
     if (this.wheelFallbackHdTex !== null) {
       this.gl.bindTexture(this.gl.TEXTURE_2D_ARRAY, this.wheelFallbackHdTex);
       applyTextureAnisotropy(this.gl, this.gl.TEXTURE_2D_ARRAY, requestedLevel);
@@ -441,6 +479,7 @@ export class CarGpuSlot<
       this.rearWheelMesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.ps1Tex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.hdTex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
+      this.hdMaskTex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.wheelFallbackPs1Tex?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       {
         programs: 0,
@@ -457,6 +496,8 @@ export class CarGpuSlot<
     this.disposed = true;
     this.hdTex = null;
     this.hdTexDirty = false;
+    this.hdMaskTex = null;
+    this.hdMaskTexDirty = false;
     this.wheelFallbackPs1Tex = null;
     this.wheelFallbackHdTex = null;
     this.wheelFallbackHdTexDirty = false;
@@ -477,6 +518,9 @@ export class CarGpuSlot<
     this.hdTex?.dispose();
     this.hdTex = null;
     this.hdTexDirty = false;
+    this.hdMaskTex?.dispose();
+    this.hdMaskTex = null;
+    this.hdMaskTexDirty = false;
     this.releaseWheelFallback();
     this.wheelFallbackImage = null;
   }

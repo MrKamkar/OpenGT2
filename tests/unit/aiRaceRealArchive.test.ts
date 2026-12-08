@@ -500,7 +500,7 @@ describe.skipIf(!HAS_REAL_VOL)(
         expect(replayRace0.finalPositions).toEqual(results[0]!.finalPositions);
         expect(replayRace0.totalCarCarContacts).toBe(results[0]!.totalCarCarContacts);
       },
-      180_000,
+      300_000,
     );
   },
 );

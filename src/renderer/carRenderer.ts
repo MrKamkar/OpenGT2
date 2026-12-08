@@ -10,6 +10,7 @@ import {
   type HdRenderOptions,
   type WebGL2HdContext,
 } from './hdPipeline';
+import { HdCarMaterialMaskArray } from './hdCarShader';
 import { type IndexedTextureHandle, type WebGL2IndexedTextureContext, uploadIndexedTexture } from './indexedTexture';
 import { CarRenderMesh } from './mesh';
 import { buildStackedCarPaletteImage, getPaletteRowOffsetForSlot } from './ps1Math';
@@ -68,6 +69,8 @@ export class CarRenderer {
   private ps1Texture: IndexedTextureHandle | null = null;
   private hdTexture: HdCarTextureArray | null = null;
   private hdTextureDirty = false;
+  private hdMaterialMask: HdCarMaterialMaskArray | null = null;
+  private hdMaterialMaskDirty = false;
   private hdAnisotropy: number;
   private disposed = false;
 
@@ -153,6 +156,7 @@ export class CarRenderer {
     const nextMesh = CarRenderMesh.fromCarModel(this.gl, carModel, lodIndex);
     let nextPs1Tex: IndexedTextureHandle | null = null;
     let nextHdTex: HdCarTextureArray | null = null;
+    let nextHdMask: HdCarMaterialMaskArray | null = null;
 
     try {
       if (carModel.texture !== null) {
@@ -172,12 +176,19 @@ export class CarRenderer {
             carModel.texture.emptyEntryFallback,
             this.hdAnisotropy,
           );
+          nextHdMask = new HdCarMaterialMaskArray(
+            this.gl,
+            carModel.texture.source,
+            colorSlotIndex,
+            this.hdAnisotropy,
+          );
         }
       }
     } catch (error) {
       nextMesh.dispose();
       nextPs1Tex?.dispose();
       nextHdTex?.dispose();
+      nextHdMask?.dispose();
       throw error;
     }
 
@@ -189,6 +200,8 @@ export class CarRenderer {
     this.ps1Texture = nextPs1Tex;
     this.hdTexture = nextHdTex;
     this.hdTextureDirty = this.mode !== 'hd' && carModel.texture !== null;
+    this.hdMaterialMask = nextHdMask;
+    this.hdMaterialMaskDirty = this.mode !== 'hd' && carModel.texture !== null;
   }
 
   /**
@@ -229,6 +242,7 @@ export class CarRenderer {
       this.syncHdTextureSlot();
     } else {
       this.hdTextureDirty = true;
+      this.hdMaterialMaskDirty = true;
     }
   }
 
@@ -246,14 +260,27 @@ export class CarRenderer {
         this.hdAnisotropy,
       );
       this.hdTextureDirty = false;
-      return;
+    } else if (this.hdTextureDirty) {
+      this.hdTexture.updatePaintSlot(
+        binding.source,
+        this.colorSlotIndex,
+        binding.emptyEntryFallback,
+      );
+      this.hdTextureDirty = false;
     }
-    this.hdTexture.updatePaintSlot(
-      binding.source,
-      this.colorSlotIndex,
-      binding.emptyEntryFallback,
-    );
-    this.hdTextureDirty = false;
+
+    if (this.hdMaterialMask === null) {
+      this.hdMaterialMask = new HdCarMaterialMaskArray(
+        this.gl,
+        binding.source,
+        this.colorSlotIndex,
+        this.hdAnisotropy,
+      );
+      this.hdMaterialMaskDirty = false;
+    } else if (this.hdMaterialMaskDirty) {
+      this.hdMaterialMask.updatePaintSlot(binding.source, this.colorSlotIndex);
+      this.hdMaterialMaskDirty = false;
+    }
   }
 
   public setPs1InternalResolution(width: number, height: number): void {
@@ -266,10 +293,15 @@ export class CarRenderer {
     }
     this.hdAnisotropy = requestedLevel;
     this.hdTexture?.setAnisotropy(requestedLevel);
+    this.hdMaterialMask?.setAnisotropy(requestedLevel);
   }
 
   public getHdTextureArray(): HdCarTextureArray | null {
     return this.hdTexture;
+  }
+
+  public getHdMaterialMaskArray(): HdCarMaterialMaskArray | null {
+    return this.hdMaterialMask;
   }
 
   public render(
@@ -332,7 +364,12 @@ export class CarRenderer {
     }
 
     if (this.carModel?.texture !== null && this.carModel?.texture !== undefined) {
-      if (this.hdTexture === null || this.hdTextureDirty) {
+      if (
+        this.hdTexture === null ||
+        this.hdTextureDirty ||
+        this.hdMaterialMask === null ||
+        this.hdMaterialMaskDirty
+      ) {
         this.syncHdTextureSlot();
       }
     }
@@ -342,12 +379,19 @@ export class CarRenderer {
     const hdWireframe = options.hd?.wireframe ?? options.wireframe;
     const hdRenderScale = options.hd?.hdRenderScale;
     const hdMsaaSamples = options.hd?.msaaSamples;
+    const hdPaintClearcoat = options.hd?.paintClearcoat;
+    const hdReflectionMode = options.hd?.reflectionMode;
+    const hdEnvironment = options.hd?.environment;
     const hdRenderOptions: HdRenderOptions = {
       ...(hdCrtFilter !== undefined ? { crtFilter: hdCrtFilter } : {}),
       ...(hdAspectMode !== undefined ? { hdAspectMode } : {}),
       ...(hdRenderScale !== undefined ? { hdRenderScale } : {}),
       ...(hdMsaaSamples !== undefined ? { msaaSamples: hdMsaaSamples } : {}),
       ...(hdWireframe !== undefined ? { wireframe: hdWireframe } : {}),
+      ...(hdPaintClearcoat !== undefined ? { paintClearcoat: hdPaintClearcoat } : {}),
+      ...(hdReflectionMode !== undefined ? { reflectionMode: hdReflectionMode } : {}),
+      ...(hdEnvironment !== undefined ? { environment: hdEnvironment } : {}),
+      materialMaskArray: options.hd?.materialMaskArray ?? this.hdMaterialMask,
     };
 
     this.hdPipeline.render(
@@ -368,6 +412,9 @@ export class CarRenderer {
     this.hdTexture?.dispose();
     this.hdTexture = null;
     this.hdTextureDirty = false;
+    this.hdMaterialMask?.dispose();
+    this.hdMaterialMask = null;
+    this.hdMaterialMaskDirty = false;
   }
 
   public pollGlError(): GlErrorStatus {
@@ -384,6 +431,7 @@ export class CarRenderer {
       this.mesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.ps1Texture?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.hdTexture?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
+      this.hdMaterialMask?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
     );
   }
 
@@ -400,6 +448,8 @@ export class CarRenderer {
     this.ps1Texture = null;
     this.hdTexture = null;
     this.hdTextureDirty = false;
+    this.hdMaterialMask = null;
+    this.hdMaterialMaskDirty = false;
     this.carModel = null;
   }
 

@@ -9,14 +9,7 @@ import { decodeIndexedImageToRgba } from '../formats/ps1';
 import type { OrbitCamera } from './camera';
 import type { CarRenderMesh, WebGL2MeshContext } from './mesh';
 import {
-  CAR_FACE_MODE_TEXTURED_MODULATED,
-  CAR_FACE_MODE_TEXTURED_RAW,
-  CAR_FACE_MODE_UNTEXTURED,
-  CAR_MESH_ATTR_COLOR,
-  CAR_MESH_ATTR_MATERIAL,
-  CAR_MESH_ATTR_NORMAL,
   CAR_MESH_ATTR_POSITION,
-  CAR_MESH_ATTR_UV,
 } from './meshData';
 import {
   DEFAULT_HD_ASPECT_MODE,
@@ -27,9 +20,16 @@ import {
   computePresentationFramingInto,
   createPresentationFramingScratch,
 } from './graphicsOptions';
-import { applyTextureAnisotropy } from './hdQuality';
+import {
+  HD_CAR_FRAGMENT_SHADER,
+  HD_CAR_VERTEX_SHADER,
+  type HdCarMaterialMaskArray,
+  applyHdCarEnvironmentUniforms,
+} from './hdCarShader';
+import { type HdReflectionMode, applyTextureAnisotropy } from './hdQuality';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { ShaderProgram, type WebGL2ShaderContext } from './shaderProgram';
+import { STUDIO_DAY_ENVIRONMENT_PROFILE, type TrackEnvironmentProfile } from './trackEnvironment';
 import { type GpuResourceCounts, addResourceCounts } from './types';
 
 export const HD_TEXTURE_ARRAY_WIDTH = CDP_WIDTH;
@@ -43,12 +43,16 @@ export const HD_DEFAULT_MAX_ANISOTROPY = 8;
 export interface WebGL2HdContext extends WebGL2ShaderContext, WebGL2MeshContext {
   readonly TEXTURE_2D: number;
   readonly TEXTURE_2D_ARRAY: number;
+  readonly TEXTURE_CUBE_MAP?: number;
+  readonly TEXTURE_CUBE_MAP_POSITIVE_X?: number;
   readonly TEXTURE0: number;
+  readonly TEXTURE1?: number;
   readonly TEXTURE2?: number;
   readonly TEXTURE_MIN_FILTER: number;
   readonly TEXTURE_MAG_FILTER: number;
   readonly TEXTURE_WRAP_S: number;
   readonly TEXTURE_WRAP_T: number;
+  readonly TEXTURE_WRAP_R?: number;
   readonly LINEAR: number;
   readonly NEAREST: number;
   readonly LINEAR_MIPMAP_LINEAR: number;
@@ -56,6 +60,8 @@ export interface WebGL2HdContext extends WebGL2ShaderContext, WebGL2MeshContext 
   readonly UNPACK_ALIGNMENT: number;
   readonly RGBA8: number;
   readonly RGBA: number;
+  readonly RG8?: number;
+  readonly RG?: number;
   readonly DEPTH_COMPONENT24: number;
   readonly FRAMEBUFFER: number;
   readonly READ_FRAMEBUFFER: number;
@@ -373,85 +379,11 @@ export interface HdRenderOptions {
   readonly hdRenderScale?: number;
   readonly msaaSamples?: number;
   readonly wireframe?: boolean;
+  readonly paintClearcoat?: boolean;
+  readonly reflectionMode?: HdReflectionMode;
+  readonly environment?: TrackEnvironmentProfile;
+  readonly materialMaskArray?: HdCarMaterialMaskArray | null;
 }
-
-const HD_CAR_VERTEX_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-
-layout(location = ${String(CAR_MESH_ATTR_POSITION)}) in vec3 a_position;
-layout(location = ${String(CAR_MESH_ATTR_NORMAL)}) in vec3 a_normal;
-layout(location = ${String(CAR_MESH_ATTR_UV)}) in vec2 a_uv;
-layout(location = ${String(CAR_MESH_ATTR_COLOR)}) in vec3 a_color;
-layout(location = ${String(CAR_MESH_ATTR_MATERIAL)}) in uvec2 a_material;
-
-uniform mat4 u_mvp;
-uniform mat4 u_model;
-uniform vec2 u_texSize;
-uniform float u_vertexScale;
-
-out vec2 v_uv;
-out vec3 v_normal;
-out vec3 v_color;
-flat out uvec2 v_material;
-
-void main() {
-  vec3 posMeters = (a_position * u_vertexScale) / ${String(PS1_FIXED_POINT_SCALE)}.0;
-  gl_Position = u_mvp * vec4(posMeters, 1.0);
-  v_uv = (a_uv + vec2(0.5)) / u_texSize;
-  v_normal = mat3(u_model) * a_normal;
-  v_color = a_color;
-  v_material = a_material;
-}
-`;
-
-const HD_CAR_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2DArray;
-
-uniform sampler2DArray u_carTexArray;
-uniform int u_hasTexture;
-uniform vec3 u_lightDir;
-
-in vec2 v_uv;
-in vec3 v_normal;
-in vec3 v_color;
-flat in uvec2 v_material;
-
-out vec4 fragColor;
-
-void main() {
-  uint faceMode = v_material.y;
-  vec4 baseColor = vec4(v_color, 1.0);
-
-  if (faceMode != ${String(CAR_FACE_MODE_UNTEXTURED)}u && u_hasTexture != 0) {
-    vec4 texel = texture(u_carTexArray, vec3(v_uv, float(v_material.x)));
-    if (texel.a < 0.5) {
-      discard;
-    }
-
-    if (faceMode == ${String(CAR_FACE_MODE_TEXTURED_MODULATED)}u) {
-      baseColor = vec4(clamp(texel.rgb * (v_color * 2.0), 0.0, 1.0), texel.a);
-    } else if (faceMode == ${String(CAR_FACE_MODE_TEXTURED_RAW)}u) {
-      baseColor = texel;
-    }
-  }
-
-  float normalLen = length(v_normal);
-  vec3 n = normalLen > 1e-5 ? v_normal / normalLen : vec3(0.0, 1.0, 0.0);
-  if (!gl_FrontFacing) {
-    n = -n;
-  }
-  vec3 l = normalize(u_lightDir);
-  float ndl = max(dot(n, l), 0.0);
-  float fill = max(dot(n, -l), 0.0);
-  float hemi = 0.5 + 0.5 * n.y;
-  float lighting = mix(0.42, 0.62, hemi) + 0.52 * ndl + 0.14 * fill;
-
-  fragColor = vec4(clamp(baseColor.rgb * lighting, 0.0, 1.0), baseColor.a);
-}
-`;
 
 const HD_WIREFRAME_VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -814,11 +746,27 @@ export class HdPipeline {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const mvp = camera.getViewProjectionMatrix();
+    const eyePos = camera.getEyePosition();
+    const maskArray = options.materialMaskArray ?? null;
+    const clearcoatEnabled = options.paintClearcoat ?? true;
+    const reflectionMode = options.reflectionMode ?? 'gradient';
+
     this.carProgram.use();
+    this.carProgram.setInt('u_useInstancing', 0);
     this.carProgram.setMat4('u_mvp', mvp);
     this.carProgram.setMat4('u_model', IDENTITY_MAT4);
     this.carProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
-    this.carProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
+    this.carProgram.setInt('u_isWheelMesh', 0);
+    this.carProgram.setFloat('u_wheelSpinBlur', 0);
+    this.carProgram.setFloat('u_ghostTintMix', 0);
+    applyHdCarEnvironmentUniforms(this.carProgram, {
+      clearcoatEnabled,
+      reflectionMode: reflectionMode === 'cubemap' ? 'gradient' : reflectionMode,
+      wheelSpinBlurEnabled: false,
+      cameraPos: eyePos,
+      environment: options.environment ?? STUDIO_DAY_ENVIRONMENT_PROFILE,
+      hasCubemap: false,
+    });
 
     if (textureArray !== null) {
       this.carProgram.setInt('u_hasTexture', 1);
@@ -831,7 +779,22 @@ export class HdPipeline {
       this.carProgram.setVec2('u_texSize', HD_TEXTURE_ARRAY_WIDTH, HD_TEXTURE_ARRAY_HEIGHT);
     }
 
+    const texUnit1 = gl.TEXTURE1 ?? gl.TEXTURE0 + 1;
+    if (maskArray !== null && !maskArray.isDisposed()) {
+      this.carProgram.setInt('u_hasMaterialMask', 1);
+      gl.activeTexture(texUnit1);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, maskArray.texture);
+      this.carProgram.setInt('u_materialMaskArray', 1);
+    } else {
+      this.carProgram.setInt('u_hasMaterialMask', 0);
+    }
+
     mesh.drawBatches();
+
+    gl.activeTexture(texUnit1);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
 
     if (wireframe) {
       this.wireframeProgram.use();

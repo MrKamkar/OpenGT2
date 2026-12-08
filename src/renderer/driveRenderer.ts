@@ -8,6 +8,13 @@ import {
 } from './carGpuSlot';
 import type { RenderMode, SetCarOptions, WebGL2CarRendererContext } from './carRenderer';
 import {
+  DynamicEnvCubemap,
+  ENV_CUBEMAP_MAX_OPPONENT_DISTANCE_METERS,
+  ENV_CUBEMAP_MAX_TRACK_DISTANCE_METERS,
+  GL_TEXTURE_CUBE_MAP,
+  computeCubemapFaceViewProjectionInto,
+} from './envCubemap';
+import {
   type FrustumPlanes,
   type MutableFrustumPlanes,
   createFrustumPlanesScratch,
@@ -23,8 +30,14 @@ import {
   computePresentationFramingInto,
   createPresentationFramingScratch,
 } from './graphicsOptions';
+import {
+  HD_CAR_FRAGMENT_SHADER,
+  HD_CAR_VERTEX_SHADER,
+  applyHdCarEnvironmentUniforms,
+  computeWheelSpinBlurAmount,
+} from './hdCarShader';
 import { HD_DEFAULT_MAX_ANISOTROPY } from './hdPipeline';
-import { GL_SAMPLE_ALPHA_TO_COVERAGE } from './hdQuality';
+import { GL_SAMPLE_ALPHA_TO_COVERAGE, type HdReflectionMode } from './hdQuality';
 import {
   HD_TRACK_DEFAULT_LIGHT_DIR,
   HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH,
@@ -32,6 +45,11 @@ import {
   HD_TRACK_FRAGMENT_SHADER,
   HD_TRACK_VERTEX_SHADER,
 } from './hdTrackShader';
+import {
+  STUDIO_DAY_ENVIRONMENT_PROFILE,
+  type TrackEnvironmentProfile,
+  analyzeTrackEnvironment,
+} from './trackEnvironment';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { CarRenderMesh } from './mesh';
 import {
@@ -145,6 +163,9 @@ export interface DriveRenderOptions extends TrackRenderOptions {
   readonly wheelStates?: DriveWheelRenderTuple;
   readonly opponents?: readonly DriveOpponentCarRenderInstance[];
   readonly ghost?: DriveGhostCarRenderInstance;
+  readonly paintClearcoat?: boolean;
+  readonly reflectionMode?: HdReflectionMode;
+  readonly wheelSpinBlur?: boolean;
 }
 
 const PS1_TRACK_VERTEX_SHADER = `#version 300 es
@@ -247,94 +268,6 @@ void main() {
   }
 
   fragColor = vec4(finalRgb, 1.0);
-}
-`;
-
-const HD_CAR_VERTEX_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-
-layout(location = ${String(CAR_MESH_ATTR_POSITION)}) in vec3 a_position;
-layout(location = ${String(CAR_MESH_ATTR_NORMAL)}) in vec3 a_normal;
-layout(location = ${String(CAR_MESH_ATTR_UV)}) in vec2 a_uv;
-layout(location = ${String(CAR_MESH_ATTR_COLOR)}) in vec3 a_color;
-layout(location = ${String(CAR_MESH_ATTR_MATERIAL)}) in uvec2 a_material;
-
-uniform mat4 u_mvp;
-uniform mat4 u_model;
-uniform int u_useInstancing;
-uniform mat4 u_instanceMvp[2];
-uniform mat4 u_instanceModel[2];
-uniform vec2 u_texSize;
-uniform float u_vertexScale;
-
-out vec2 v_uv;
-out vec3 v_normal;
-out vec3 v_color;
-flat out uvec2 v_material;
-
-void main() {
-  mat4 activeMvp = u_useInstancing != 0 ? u_instanceMvp[gl_InstanceID & 1] : u_mvp;
-  mat4 activeModel = u_useInstancing != 0 ? u_instanceModel[gl_InstanceID & 1] : u_model;
-  vec3 posMeters = (a_position * u_vertexScale) / ${String(PS1_FIXED_POINT_SCALE)}.0;
-  gl_Position = activeMvp * vec4(posMeters, 1.0);
-  v_uv = (a_uv + vec2(0.5)) / u_texSize;
-  v_normal = mat3(activeModel) * a_normal;
-  v_color = a_color;
-  v_material = a_material;
-}
-`;
-
-const HD_CAR_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2DArray;
-
-uniform sampler2DArray u_carTexArray;
-uniform int u_hasTexture;
-uniform vec3 u_lightDir;
-uniform float u_ghostTintMix;
-
-in vec2 v_uv;
-in vec3 v_normal;
-in vec3 v_color;
-flat in uvec2 v_material;
-
-out vec4 fragColor;
-
-void main() {
-  uint faceMode = v_material.y;
-  vec4 baseColor = vec4(v_color, 1.0);
-
-  if (faceMode != ${String(CAR_FACE_MODE_UNTEXTURED)}u && u_hasTexture != 0) {
-    vec4 texel = texture(u_carTexArray, vec3(v_uv, float(v_material.x)));
-    if (texel.a < 0.5) {
-      discard;
-    }
-
-    if (faceMode == ${String(CAR_FACE_MODE_TEXTURED_MODULATED)}u) {
-      baseColor = vec4(clamp(texel.rgb * (v_color * 2.0), 0.0, 1.0), texel.a);
-    } else if (faceMode == ${String(CAR_FACE_MODE_TEXTURED_RAW)}u) {
-      baseColor = texel;
-    }
-  }
-
-  float normalLen = length(v_normal);
-  vec3 n = normalLen > 1e-5 ? v_normal / normalLen : vec3(0.0, 1.0, 0.0);
-  if (!gl_FrontFacing) {
-    n = -n;
-  }
-  vec3 l = normalize(u_lightDir);
-  float ndl = max(dot(n, l), 0.0);
-  float fill = max(dot(n, -l), 0.0);
-  float hemi = 0.5 + 0.5 * n.y;
-  float lighting = mix(0.42, 0.62, hemi) + 0.52 * ndl + 0.14 * fill;
-
-  vec3 outRgb = clamp(baseColor.rgb * lighting, 0.0, 1.0);
-  if (u_ghostTintMix > 0.0) {
-    outRgb = mix(outRgb, vec3(0.42, 0.85, 1.0), u_ghostTintMix);
-  }
-  fragColor = vec4(outRgb, baseColor.a);
 }
 `;
 
@@ -722,7 +655,13 @@ export class DriveRenderer {
   private trackModel: TrackModel | null = null;
   private trackMesh: TrackRenderMesh | null = null;
   private trackAtlas: TrackTextureGpuAtlas | null = null;
+  private trackEnvironment: TrackEnvironmentProfile = STUDIO_DAY_ENVIRONMENT_PROFILE;
   private visibleMask = new Uint8Array(0);
+  private readonly envCubemap: DynamicEnvCubemap;
+  private readonly cubemapViewProjScratch = new Float32Array(16);
+  private readonly cubemapFrustumScratch: MutableFrustumPlanes = createFrustumPlanesScratch();
+  private readonly cubemapOriginScratch: [number, number, number] = [0, 0, 0];
+  private cubemapVisibleMask = new Uint8Array(0);
 
   private carSlot: CarGpuSlot<WebGL2DriveRendererContext> | null = null;
   private carLodIndex = 0;
@@ -780,6 +719,7 @@ export class DriveRenderer {
     this.defaultCrtFilter = options.crtFilter ?? false;
     this.defaultHdAspectMode = options.hdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
     this.clearColor = options.clearColor ?? [12 / 255, 16 / 255, 24 / 255, 1];
+    this.envCubemap = new DynamicEnvCubemap(gl);
 
     const vao = gl.createVertexArray();
     if (vao === null) {
@@ -888,6 +828,14 @@ export class DriveRenderer {
     return this.trackAtlas;
   }
 
+  public getTrackEnvironment(): TrackEnvironmentProfile {
+    return this.trackEnvironment;
+  }
+
+  public getEnvCubemap(): DynamicEnvCubemap {
+    return this.envCubemap;
+  }
+
   public setHdAnisotropy(requestedLevel: number): void {
     if (this.disposed || this.hdAnisotropy === requestedLevel) {
       return;
@@ -923,7 +871,10 @@ export class DriveRenderer {
     this.trackModel = trackModel;
     this.trackMesh = nextMesh;
     this.trackAtlas = nextAtlas;
+    this.trackEnvironment = analyzeTrackEnvironment(trackModel);
     this.visibleMask = new Uint8Array(trackModel.segments.length);
+    this.cubemapVisibleMask = new Uint8Array(trackModel.segments.length);
+    this.envCubemap.scheduler.reset();
   }
 
   public setCar(carModel: CarModel, options: SetCarOptions = {}): void {
@@ -1153,6 +1104,7 @@ export class DriveRenderer {
     viewProj: Float32Array,
     wheelStates: DriveWheelRenderTuple | undefined,
     wireframe: boolean,
+    applySpinBlurUniforms = false,
   ): number {
     if (
       slot.frontWheelMesh === null ||
@@ -1170,6 +1122,8 @@ export class DriveRenderer {
       const idx0 = axle * 2;
       const idx1 = idx0 + 1;
       const wMesh = axle === 0 ? slot.frontWheelMesh : slot.rearWheelMesh;
+      let blur0 = 0;
+      let blur1 = 0;
 
       for (let pairSlot = 0; pairSlot < 2; pairSlot += 1) {
         const wi = pairSlot === 0 ? idx0 : idx1;
@@ -1195,6 +1149,15 @@ export class DriveRenderer {
         this.axleModelPairScratch.set(this.wheelModelMatScratch, offset);
         this.axleMvpPairScratch.set(this.wheelMvpScratch, offset);
 
+        if (applySpinBlurUniforms) {
+          const blurAmt = computeWheelSpinBlurAmount(wState?.angularSpeedRadS ?? 0);
+          if (pairSlot === 0) {
+            blur0 = blurAmt;
+          } else {
+            blur1 = blurAmt;
+          }
+        }
+
         if (wireframe) {
           this.wheelWireMvpScratch[wireCount]!.set(this.wheelMvpScratch);
           this.wheelWireMeshesScratch[wireCount] = wMesh;
@@ -1207,6 +1170,9 @@ export class DriveRenderer {
         program.setInt('u_useInstancing', 1);
         program.setMat4('u_instanceModel[0]', this.axleModelPairScratch);
         program.setMat4('u_instanceMvp[0]', this.axleMvpPairScratch);
+        if (applySpinBlurUniforms) {
+          program.setVec2('u_instanceWheelSpinBlur', blur0, blur1);
+        }
         if (wMesh.drawBatchesInstanced(2)) {
           const batches = wMesh.data.batches.length;
           this.frameDrawCalls += batches;
@@ -1225,6 +1191,9 @@ export class DriveRenderer {
         this.wheelMvpScratch.set(this.axleMvpPairScratch.subarray(start, end));
         program.setMat4('u_mvp', this.wheelMvpScratch);
         program.setMat4('u_model', this.wheelModelMatScratch);
+        if (applySpinBlurUniforms) {
+          program.setFloat('u_wheelSpinBlur', pairSlot === 0 ? blur0 : blur1);
+        }
         wMesh.drawBatches();
         this.frameDrawCalls += wMesh.data.batches.length;
         this.frameRenderedTriangles += wMesh.data.triangleCount;
@@ -1232,24 +1201,200 @@ export class DriveRenderer {
     }
 
     program.setInt('u_useInstancing', 0);
+    if (applySpinBlurUniforms) {
+      program.setFloat('u_wheelSpinBlur', 0);
+      program.setVec2('u_instanceWheelSpinBlur', 0, 0);
+    }
     return wireCount;
+  }
+
+  /**
+   * Amortized 1-face/frame `64×64` dynamic environment cubemap pass rendered from the player
+   * car's world pose (`M13.3`). Uses simplified track + nearby opponent draws (no MSAA/A2C/
+   * micro-bump/wheels/wireframe/ghost and never draws the player car or samples the cubemap).
+   */
+  private renderEnvCubemapFace(
+    carPose: VehiclePose,
+    opponents: readonly DriveOpponentCarRenderInstance[] | undefined,
+  ): boolean {
+    const faceIndex = this.envCubemap.scheduler.nextFaceIndex();
+    const bg = this.trackEnvironment.backdropRgb;
+    if (!this.envCubemap.beginFacePass(faceIndex, bg[0], bg[1], bg[2])) {
+      return false;
+    }
+
+    const originX = carPose.position.x;
+    const originY = carPose.position.y + 0.65;
+    const originZ = carPose.position.z;
+    this.cubemapOriginScratch[0] = originX;
+    this.cubemapOriginScratch[1] = originY;
+    this.cubemapOriginScratch[2] = originZ;
+
+    computeCubemapFaceViewProjectionInto(
+      faceIndex,
+      originX,
+      originY,
+      originZ,
+      this.cubemapViewProjScratch,
+    );
+    const facePlanes = extractFrustumPlanesInto(
+      this.cubemapViewProjScratch,
+      this.cubemapFrustumScratch,
+    );
+    const gl = this.gl;
+
+    try {
+      if (this.trackModel !== null && this.trackMesh !== null && this.trackAtlas !== null) {
+        const segments = this.trackModel.segments;
+        if (this.cubemapVisibleMask.length !== segments.length) {
+          this.cubemapVisibleMask = new Uint8Array(segments.length);
+        }
+        const maxDistSq =
+          ENV_CUBEMAP_MAX_TRACK_DISTANCE_METERS * ENV_CUBEMAP_MAX_TRACK_DISTANCE_METERS;
+        let faceSegCount = 0;
+        for (let i = 0; i < segments.length; i += 1) {
+          const seg = segments[i]!;
+          if (seg.primaryPartCount <= 0) {
+            this.cubemapVisibleMask[i] = 0;
+            continue;
+          }
+          const cx = (seg.bounds.min.x + seg.bounds.max.x) * 0.5 - originX;
+          const cz = (seg.bounds.min.z + seg.bounds.max.z) * 0.5 - originZ;
+          if (cx * cx + cz * cz <= maxDistSq && isTrackBoxInFrustum(facePlanes, seg.bounds)) {
+            this.cubemapVisibleMask[i] = 1;
+            faceSegCount += 1;
+          } else {
+            this.cubemapVisibleMask[i] = 0;
+          }
+        }
+
+        if (faceSegCount > 0) {
+          this.hdTrackProgram.use();
+          this.hdTrackProgram.setMat4('u_viewProj', this.cubemapViewProjScratch);
+          this.hdTrackProgram.setInt('u_alphaToCoverage', 0);
+          this.hdTrackProgram.setInt('u_microBumpEnabled', 0);
+          this.hdTrackProgram.setFloat('u_microBumpStrength', 0);
+          this.hdTrackProgram.setFloat('u_mipBias', 0);
+          this.hdTrackProgram.setVec3('u_cameraPos', originX, originY, originZ);
+          this.hdTrackProgram.setVec3(
+            'u_lightDir',
+            this.trackEnvironment.lightDir[0],
+            this.trackEnvironment.lightDir[1],
+            this.trackEnvironment.lightDir[2],
+          );
+          this.bindTrackAtlas(this.hdTrackProgram, true);
+          const res = this.trackMesh.drawVisibleSegments(this.cubemapVisibleMask);
+          this.frameDrawCalls += res.drawCalls;
+          this.frameRenderedTriangles += res.renderedTriangles;
+
+          const texUnit2 = gl.TEXTURE2 ?? gl.TEXTURE0 + 2;
+          gl.activeTexture(texUnit2);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+        }
+      }
+
+      // Draw nearby opponent cars (simplified: no wheels/reflections/wireframe) so overtaking cars glide across hood.
+      if (opponents !== undefined && this.opponentSlots.size > 0) {
+        const maxOppDistSq =
+          ENV_CUBEMAP_MAX_OPPONENT_DISTANCE_METERS * ENV_CUBEMAP_MAX_OPPONENT_DISTANCE_METERS;
+        this.hdCarProgram.use();
+        this.hdCarProgram.setInt('u_useInstancing', 0);
+        this.hdCarProgram.setInt('u_isWheelMesh', 0);
+        this.hdCarProgram.setInt('u_hasMaterialMask', 0);
+        this.hdCarProgram.setFloat('u_wheelSpinBlur', 0);
+        this.hdCarProgram.setVec2('u_instanceWheelSpinBlur', 0, 0);
+        this.hdCarProgram.setFloat('u_ghostTintMix', 0);
+        applyHdCarEnvironmentUniforms(this.hdCarProgram, {
+          clearcoatEnabled: false,
+          reflectionMode: 'off',
+          wheelSpinBlurEnabled: false,
+          cameraPos: this.cubemapOriginScratch,
+          environment: this.trackEnvironment,
+          hasCubemap: false,
+        });
+
+        for (let i = 0; i < opponents.length; i += 1) {
+          const opp = opponents[i]!;
+          const slot = this.opponentSlots.get(opp.id);
+          if (slot === undefined) {
+            continue;
+          }
+          const p = opp.pose.position;
+          const dx = p.x - originX;
+          const dy = p.y - originY;
+          const dz = p.z - originZ;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (
+            distSq > maxOppDistSq ||
+            !isSphereInFrustum(facePlanes, p.x, p.y, p.z, OPPONENT_CULL_RADIUS_METERS)
+          ) {
+            continue;
+          }
+          const mesh = slot.getMeshForDistance(Math.max(30, Math.sqrt(distSq)));
+          if (mesh === null) {
+            continue;
+          }
+          const hdTex = slot.ensureHdTexture();
+          buildCarWorldModelMatrixInto(
+            opp.pose,
+            opp.comHeightMeters,
+            slot.visualBottomY,
+            this.carModelMatScratch,
+          );
+          multiplyMat4Into(this.cubemapViewProjScratch, this.carModelMatScratch, this.carMvpScratch);
+          this.hdCarProgram.setMat4('u_mvp', this.carMvpScratch);
+          this.hdCarProgram.setMat4('u_model', this.carModelMatScratch);
+          this.hdCarProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
+          if (hdTex !== null) {
+            this.hdCarProgram.setInt('u_hasTexture', 1);
+            this.hdCarProgram.setVec2('u_texSize', hdTex.width, hdTex.height);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex.texture);
+            this.hdCarProgram.setInt('u_carTexArray', 0);
+          } else {
+            this.hdCarProgram.setInt('u_hasTexture', 0);
+            this.hdCarProgram.setVec2('u_texSize', 1, 1);
+          }
+          mesh.drawBatches();
+          this.frameDrawCalls += mesh.data.batches.length;
+          this.frameRenderedTriangles += Math.floor(mesh.data.indicesUint16.length / 3);
+        }
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+      }
+    } finally {
+      this.envCubemap.endFacePass();
+    }
+
+    return true;
   }
 
   private drawCarSlotHd(
     slot: CarGpuSlot<WebGL2DriveRendererContext>,
     mesh: CarRenderMesh,
     viewProj: Float32Array,
+    camPos: readonly [number, number, number],
     pose: VehiclePose,
     comHeightMeters: number,
     wheelStates: DriveWheelRenderTuple | undefined,
     safeW: number,
     safeH: number,
     wireframe: boolean,
+    paintClearcoat: boolean,
+    reflectionMode: HdReflectionMode,
+    wheelSpinBlur: boolean,
+    cubemapReady: boolean,
     isGhost = false,
   ): void {
     const gl = this.gl;
 
     const hdTex = slot.ensureHdTexture();
+    const hdMask = slot.ensureHdMaterialMaskTexture();
     buildCarWorldModelMatrixInto(pose, comHeightMeters, slot.visualBottomY, this.carModelMatScratch);
     multiplyMat4Into(viewProj, this.carModelMatScratch, this.carMvpScratch);
 
@@ -1268,11 +1413,24 @@ export class DriveRenderer {
 
     this.hdCarProgram.use();
     this.hdCarProgram.setInt('u_useInstancing', 0);
+    this.hdCarProgram.setInt('u_isWheelMesh', 0);
+    this.hdCarProgram.setFloat('u_wheelSpinBlur', 0);
+    this.hdCarProgram.setVec2('u_instanceWheelSpinBlur', 0, 0);
     this.hdCarProgram.setMat4('u_mvp', this.carMvpScratch);
     this.hdCarProgram.setMat4('u_model', this.carModelMatScratch);
     this.hdCarProgram.setFloat('u_vertexScale', mesh.data.vertexScale);
-    this.hdCarProgram.setVec3('u_lightDir', 0.45, 0.8, -0.55);
     this.hdCarProgram.setFloat('u_ghostTintMix', isGhost ? GHOST_TINT_MIX : 0);
+
+    const effectiveReflMode: HdReflectionMode = isGhost ? 'off' : reflectionMode;
+    const useCubemap = effectiveReflMode === 'cubemap' && cubemapReady && this.envCubemap.getTexture() !== null;
+    applyHdCarEnvironmentUniforms(this.hdCarProgram, {
+      clearcoatEnabled: paintClearcoat && !isGhost,
+      reflectionMode: effectiveReflMode,
+      wheelSpinBlurEnabled: wheelSpinBlur,
+      cameraPos: camPos,
+      environment: this.trackEnvironment,
+      hasCubemap: useCubemap,
+    });
 
     if (hdTex !== null) {
       this.hdCarProgram.setInt('u_hasTexture', 1);
@@ -1285,6 +1443,24 @@ export class DriveRenderer {
       this.hdCarProgram.setVec2('u_texSize', 1, 1);
     }
 
+    const texUnit1 = gl.TEXTURE1 ?? gl.TEXTURE0 + 1;
+    if (hdMask !== null && !hdMask.isDisposed()) {
+      this.hdCarProgram.setInt('u_hasMaterialMask', 1);
+      gl.activeTexture(texUnit1);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdMask.texture);
+      this.hdCarProgram.setInt('u_materialMaskArray', 1);
+    } else {
+      this.hdCarProgram.setInt('u_hasMaterialMask', 0);
+    }
+
+    const texUnit2 = gl.TEXTURE2 ?? gl.TEXTURE0 + 2;
+    const cubeTarget = gl.TEXTURE_CUBE_MAP ?? GL_TEXTURE_CUBE_MAP;
+    if (useCubemap) {
+      gl.activeTexture(texUnit2);
+      gl.bindTexture(cubeTarget, this.envCubemap.getTexture());
+      this.hdCarProgram.setInt('u_envCubemap', 2);
+    }
+
     mesh.drawBatches();
     this.frameDrawCalls += mesh.data.batches.length;
     this.frameRenderedTriangles += Math.floor(mesh.data.indicesUint16.length / 3);
@@ -1295,9 +1471,11 @@ export class DriveRenderer {
       slot.rearWheelMesh !== null &&
       slot.carModel.wheels.length >= 4
     ) {
+      this.hdCarProgram.setInt('u_isWheelMesh', 1);
       if (!slot.usesCdpWheelPalette) {
         const fallbackImg = slot.getWheelFallbackImage();
         const fallbackTex = slot.ensureWheelFallbackHdTex();
+        this.hdCarProgram.setInt('u_hasMaterialMask', 0);
         if (fallbackImg !== null && fallbackTex !== null) {
           this.hdCarProgram.setInt('u_hasTexture', 1);
           this.hdCarProgram.setVec2('u_texSize', fallbackImg.width, fallbackImg.height);
@@ -1308,9 +1486,23 @@ export class DriveRenderer {
           this.hdCarProgram.setInt('u_hasTexture', 0);
         }
       }
-      wireWheelCount = this.drawSlotWheels(this.hdCarProgram, slot, viewProj, wheelStates, wireframe);
+      wireWheelCount = this.drawSlotWheels(
+        this.hdCarProgram,
+        slot,
+        viewProj,
+        wheelStates,
+        wireframe,
+        wheelSpinBlur,
+      );
+      this.hdCarProgram.setInt('u_isWheelMesh', 0);
     }
 
+    if (useCubemap) {
+      gl.activeTexture(texUnit2);
+      gl.bindTexture(cubeTarget, null);
+    }
+    gl.activeTexture(texUnit1);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     if (isGhost) {
@@ -1502,6 +1694,22 @@ export class DriveRenderer {
     this.ensureHdFramebuffers(rtW, rtH, options.msaaSamples);
     const gl = this.gl;
 
+    this.frameDrawCalls = 0;
+    this.frameRenderedTriangles = 0;
+    this.frameInstancedDrawCalls = 0;
+    const wireframe = options.wireframe === true;
+    const paintClearcoat = options.paintClearcoat ?? true;
+    const reflectionMode = options.reflectionMode ?? 'gradient';
+    const wheelSpinBlur = options.wheelSpinBlur ?? true;
+
+    // Pass 0 (High/Ultra only): Amortized 1-face/frame 64×64 Env Cubemap from player pose.
+    let cubemapReady = false;
+    if (paintClearcoat && reflectionMode === 'cubemap' && this.carSlot !== null) {
+      cubemapReady = this.renderEnvCubemapFace(carPose, options.opponents);
+    } else if (reflectionMode !== 'cubemap' && this.envCubemap.isAllocated()) {
+      this.envCubemap.releaseResources();
+    }
+
     const renderTarget = this.hdMsaaFbo ?? this.hdResolveFbo;
     gl.bindFramebuffer(gl.FRAMEBUFFER, renderTarget);
     gl.viewport(0, 0, rtW, rtH);
@@ -1516,11 +1724,6 @@ export class DriveRenderer {
       this.clearColor[3],
     );
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
-    this.frameDrawCalls = 0;
-    this.frameRenderedTriangles = 0;
-    this.frameInstancedDrawCalls = 0;
-    const wireframe = options.wireframe === true;
 
     // Pass 1: Track into shared depth-tested FBO
     if (this.trackMesh !== null && this.trackAtlas !== null) {
@@ -1588,12 +1791,17 @@ export class DriveRenderer {
           this.carSlot,
           playerMesh,
           viewProj,
+          camPos,
           carPose,
           comHeightMeters,
           options.wheelStates,
           rtW,
           rtH,
           wireframe,
+          paintClearcoat,
+          reflectionMode,
+          wheelSpinBlur,
+          cubemapReady,
         );
       }
     }
@@ -1618,12 +1826,17 @@ export class DriveRenderer {
           slot,
           mesh,
           viewProj,
+          camPos,
           opp.pose,
           opp.comHeightMeters,
           opp.wheelStates,
           rtW,
           rtH,
           wireframe,
+          paintClearcoat,
+          reflectionMode === 'cubemap' ? 'gradient' : reflectionMode,
+          wheelSpinBlur,
+          false,
         );
       }
     }
@@ -1639,12 +1852,17 @@ export class DriveRenderer {
             this.ghostSlot,
             ghostMesh,
             viewProj,
+            camPos,
             options.ghost.pose,
             options.ghost.comHeightMeters,
             options.ghost.wheelStates,
             rtW,
             rtH,
             wireframe,
+            false,
+            'off',
+            false,
+            false,
             true,
           );
         }
@@ -2185,6 +2403,7 @@ export class DriveRenderer {
       this.trackMesh?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.trackAtlas?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
       this.carSlot?.getResourceCounts() ?? EMPTY_GPU_RESOURCE_COUNTS,
+      this.envCubemap.getResourceCounts(),
       {
         programs: 0,
         vaos: 1,
@@ -2233,6 +2452,7 @@ export class DriveRenderer {
     this.opponentSlots.clear();
     this.ghostSlot?.invalidateOnContextLost();
     this.ghostSlot = null;
+    this.envCubemap.invalidateOnContextLost();
   }
 
   public dispose(): void {
@@ -2244,6 +2464,7 @@ export class DriveRenderer {
     this.releaseCarResources();
     this.clearOpponentCars();
     this.clearGhostCar();
+    this.envCubemap.dispose();
     this.pendingWheelFallbackImage = null;
     this.releasePs1Framebuffer();
     this.releaseHdFramebuffers();

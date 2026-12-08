@@ -30,6 +30,8 @@ export interface DriveWheelRenderState {
   readonly suspensionDeltaMeters: number;
   readonly steerAngleRad: number;
   readonly spinAngleRad: number;
+  /** Read-only physical wheel angular velocity (`rad/s`) from `M9.5` for HD wheel spin blur (`M13.3`). */
+  readonly angularSpeedRadS?: number;
 }
 
 export type DriveWheelRenderTuple = readonly [
