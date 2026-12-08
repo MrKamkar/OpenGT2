@@ -7,7 +7,7 @@ import {
 } from '../audio';
 import type { GamepadProvider, InputManager } from '../core/input';
 import type { SerializedInstBank } from '../formats/audio';
-import type { CarModel } from '../formats/car';
+import type { CarModel, CarTextureVariant } from '../formats/car';
 import type { CarCatalogEntry } from '../formats/gtdb';
 import type { IndexedImage } from '../formats/ps1';
 import {
@@ -90,6 +90,7 @@ import {
   computePresentationFramingInto,
   createPresentationFramingScratch,
 } from './graphicsOptions';
+import { computeBrakeLightIntensity } from './hdCarShader';
 import {
   DEFAULT_HD_QUALITY_SETTINGS,
   type HdHardwareCapabilities,
@@ -115,6 +116,7 @@ import {
   type WebGL2DriveRendererContext,
 } from './driveRenderer';
 import { DEFAULT_PS1_HEIGHT, DEFAULT_PS1_WIDTH } from './ps1Math';
+import { analyzeTrackEnvironment } from './trackEnvironment';
 import {
   EMPTY_GPU_RESOURCE_COUNTS,
   GL_NO_ERROR_CODE,
@@ -235,6 +237,8 @@ export interface DriveSessionSnapshot {
   readonly carId: number | null;
   readonly bodyCode: string | null;
   readonly trackStem: string | null;
+  readonly isNightTrack: boolean;
+  readonly carVariant: CarTextureVariant;
   readonly colorSlotIndex: number;
   readonly renderMode: RenderMode;
   readonly ps1Width: number;
@@ -329,6 +333,7 @@ interface MutableOpponentRenderSlot {
     MutableInterpolatedWheelRenderState,
     MutableInterpolatedWheelRenderState,
   ];
+  brakeIntensity: number;
 }
 
 interface MutableGhostRenderSlot {
@@ -385,6 +390,7 @@ interface AiRacerRuntime {
   readonly controller: AiController;
   readonly gridPose: DriveSpawnPose;
   readonly collisionBody: CarCollisionBody;
+  lastBrakeIntensity: number;
 }
 
 interface GhostPlaybackRuntime {
@@ -596,6 +602,9 @@ export class DriveSession {
   private carEntry: CarCatalogEntry | null = null;
   private bodyCode: string | null = null;
   private trackStem: string | null = null;
+  private isNightTrack = false;
+  private carVariant: CarTextureVariant = 'day';
+  private playerBrakeIntensity = 0;
   private activeCarModel: CarModel | null = null;
   private activeWheelFallbackTexture: IndexedImage | null = null;
   private activeTrackModel: TrackModel | null = null;
@@ -672,6 +681,10 @@ export class DriveSession {
     paintClearcoat: boolean;
     reflectionMode: HdReflectionMode;
     wheelSpinBlur: boolean;
+    dynamicLights: boolean;
+    nightLightsEnabled: boolean;
+    brakeIntensity: number;
+    headlightProjection: boolean;
     wheelStates: DriveWheelRenderTuple;
     opponents?: readonly DriveOpponentCarRenderInstance[];
     ghost?: DriveGhostCarRenderInstance;
@@ -691,6 +704,10 @@ export class DriveSession {
     paintClearcoat: true,
     reflectionMode: 'gradient',
     wheelSpinBlur: true,
+    dynamicLights: true,
+    nightLightsEnabled: false,
+    brakeIntensity: 0,
+    headlightProjection: true,
     wheelStates: createMutableWheelTupleScratch(),
   };
   private readonly framingScratch = createPresentationFramingScratch();
@@ -1083,9 +1100,11 @@ export class DriveSession {
         ? this.playerGridPose
         : this.spawnPose;
     this.simulation.reset(targetPlayerPose.position, targetPlayerPose.yawRad);
+    this.playerBrakeIntensity = 0;
     for (const ai of this.aiRacers) {
       ai.simulation.reset(ai.gridPose.position, ai.gridPose.yawRad);
       ai.controller.reset(ai.gridPose.position);
+      ai.lastBrakeIntensity = 0;
     }
     this.simLoop.reset();
     this.elapsedSeconds = 0;
@@ -1217,9 +1236,12 @@ export class DriveSession {
           if (candidateEntry === null) {
             return;
           }
-          carModel = await this.assetRepository.getCarModel(recording.bodyCode, 'day', {
-            signal: controller.signal,
-          });
+          const ghostCarLoaded = await this.assetRepository.getCarModelWithFallback(
+            recording.bodyCode,
+            this.isNightTrack ? 'night' : 'day',
+            { signal: controller.signal },
+          );
+          carModel = ghostCarLoaded.carModel;
           if (
             this.disposed ||
             ghostGen !== this.ghostLoadGeneration ||
@@ -1753,9 +1775,6 @@ export class DriveSession {
       const soundId = params.carEntry.engine?.unk_0x0a ?? null;
       const isStockTurbo = params.carEntry.carData.turboPart > 0;
 
-      const carPromise = this.assetRepository.getCarModel(normalizedBody, 'day', {
-        signal: controller.signal,
-      });
       const trackPromise = this.assetRepository.getTrackModel(normalizedStem, {
         signal: controller.signal,
         includeCollision: true,
@@ -1781,8 +1800,7 @@ export class DriveSession {
               .catch(() => null)
           : Promise.resolve(this.pendingRaceSfxBank);
 
-      const [carModel, trackModel, engineAudioBundle, raceSfxBank] = await Promise.all([
-        carPromise,
+      const [trackModel, engineAudioBundle, raceSfxBank] = await Promise.all([
         trackPromise,
         engineAudioPromise,
         raceSfxPromise,
@@ -1792,6 +1810,17 @@ export class DriveSession {
       }
       if (trackModel.collision === undefined) {
         throw new Error(`Track "${normalizedStem}" does not contain collision geometry.`);
+      }
+
+      const trackEnv = analyzeTrackEnvironment(trackModel);
+      const preferredVariant: CarTextureVariant = trackEnv.isNight ? 'night' : 'day';
+      const { carModel, resolvedVariant } = await this.assetRepository.getCarModelWithFallback(
+        normalizedBody,
+        preferredVariant,
+        { signal: controller.signal },
+      );
+      if (this.disposed || generation !== this.loadGeneration) {
+        return false;
       }
 
       const maxSlots = carModel.texture?.source.colorCount ?? 1;
@@ -1826,6 +1855,9 @@ export class DriveSession {
       this.activeCarModel = carModel;
       this.activeWheelFallbackTexture = wheelFallbackTexture;
       this.activeTrackModel = trackModel;
+      this.isNightTrack = trackEnv.isNight;
+      this.carVariant = resolvedVariant;
+      this.playerBrakeIntensity = 0;
       this.cachedTrackCourse = null;
       this.cachedAiTrackProfile = null;
       this.activePhysicsSpec = spec;
@@ -2008,6 +2040,12 @@ export class DriveSession {
                 dt,
                 this.aiStepOptsScratch,
               );
+              ai.lastBrakeIntensity = computeBrakeLightIntensity(
+                aiControls.brake,
+                aiControls.handbrake,
+                this.aiStateScratch.gear,
+                launchLocked,
+              );
               ai.simulation.stepFixed(aiControls, dt);
             }
           }
@@ -2026,6 +2064,12 @@ export class DriveSession {
             }
           }
 
+          this.playerBrakeIntensity = computeBrakeLightIntensity(
+            effectiveControls.brake,
+            effectiveControls.handbrake,
+            sim.getLiveGear(),
+            launchLocked,
+          );
           sim.stepFixed(effectiveControls, dt);
 
           // 2. Horizontal OBB car-to-car collision resolution + immediate swept wall-sandwich clamping.
@@ -2217,6 +2261,11 @@ export class DriveSession {
     this.renderOptionsScratch.paintClearcoat = this.effectiveHdQualityScratch.paintClearcoat;
     this.renderOptionsScratch.reflectionMode = this.effectiveHdQualityScratch.reflectionMode;
     this.renderOptionsScratch.wheelSpinBlur = this.effectiveHdQualityScratch.wheelSpinBlur;
+    this.renderOptionsScratch.dynamicLights = this.effectiveHdQualityScratch.dynamicLights;
+    this.renderOptionsScratch.nightLightsEnabled = this.isNightTrack;
+    this.renderOptionsScratch.brakeIntensity = this.playerBrakeIntensity;
+    this.renderOptionsScratch.headlightProjection =
+      this.effectiveHdQualityScratch.headlightProjection;
     this.renderOptionsScratch.wheelStates = wheelStates;
     if (opponents !== undefined) {
       this.renderOptionsScratch.opponents = opponents;
@@ -2328,6 +2377,8 @@ export class DriveSession {
       carId: this.carEntry?.carId ?? null,
       bodyCode: this.bodyCode,
       trackStem: this.trackStem,
+      isNightTrack: this.isNightTrack,
+      carVariant: this.carVariant,
       colorSlotIndex: this.colorSlotIndex,
       renderMode: this.renderMode,
       ps1Width: this.ps1Width,
@@ -2580,7 +2631,8 @@ export class DriveSession {
 
     if (this.bodyCode !== null) {
       this.activeCarModel =
-        this.assetRepository.getCachedCarModel(this.bodyCode, 'day') ?? this.activeCarModel;
+        this.assetRepository.getCachedCarModel(this.bodyCode, this.carVariant) ??
+        this.activeCarModel;
     }
     if (this.trackStem !== null) {
       this.activeTrackModel =
@@ -2857,9 +2909,11 @@ export class DriveSession {
       return;
     }
     this.simulation.reset(this.playerGridPose.position, this.playerGridPose.yawRad);
+    this.playerBrakeIntensity = 0;
     for (const ai of this.aiRacers) {
       ai.simulation.reset(ai.gridPose.position, ai.gridPose.yawRad);
       ai.controller.reset(ai.gridPose.position);
+      ai.lastBrakeIntensity = 0;
     }
     this.simLoop.reset();
     this.elapsedSeconds = 0;
@@ -2946,9 +3000,12 @@ export class DriveSession {
           return;
         }
         try {
-          const carModel = await this.assetRepository.getCarModel(candidate.bodyCode, 'day', {
-            signal: controller.signal,
-          });
+          const oppLoaded = await this.assetRepository.getCarModelWithFallback(
+            candidate.bodyCode,
+            this.isNightTrack ? 'night' : 'day',
+            { signal: controller.signal },
+          );
+          const carModel = oppLoaded.carModel;
           if (
             this.disposed ||
             oppGen !== this.opponentLoadGeneration ||
@@ -3058,6 +3115,7 @@ export class DriveSession {
           controller: aiCtrl,
           gridPose,
           collisionBody: aiSim.createCarCollisionBody(id),
+          lastBrakeIntensity: 0,
         });
       }
 
@@ -3138,6 +3196,7 @@ export class DriveSession {
         pose: createMutablePoseScratch(),
         comHeightMeters: ai.spec.comHeightMeters,
         wheelStates: createMutableWheelTupleScratch(),
+        brakeIntensity: 0,
       });
     }
     this.renderOpponentsScratch = renderPool;
@@ -3179,6 +3238,7 @@ export class DriveSession {
           pose: createMutablePoseScratch(),
           comHeightMeters: ai.spec.comHeightMeters,
           wheelStates: createMutableWheelTupleScratch(),
+          brakeIntensity: ai.lastBrakeIntensity,
         });
       }
       this.renderOpponentsScratch = nextPool;
@@ -3188,6 +3248,7 @@ export class DriveSession {
       const slot = this.renderOpponentsScratch[i]!;
       slot.id = ai.id;
       slot.comHeightMeters = ai.spec.comHeightMeters;
+      slot.brakeIntensity = ai.lastBrakeIntensity;
       ai.simulation.fillInterpolatedPose(alpha, slot.pose);
       ai.simulation.fillInterpolatedWheelStates(alpha, slot.wheelStates);
     }

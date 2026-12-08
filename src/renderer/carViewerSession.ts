@@ -114,6 +114,7 @@ export interface CarViewerDebugStats {
 export interface CarViewerSessionSnapshot {
   readonly bodyCode: string | null;
   readonly timeOfDay: CarTextureVariant;
+  readonly brakeLightsPreview: boolean;
   readonly colorSlotIndex: number;
   readonly renderMode: RenderMode;
   readonly ps1Width: number;
@@ -264,6 +265,7 @@ export class CarViewerSession {
   private activeModel: CarModel | null = null;
   private bodyCode: string | null = null;
   private timeOfDay: CarTextureVariant = 'day';
+  private brakeLightsPreview = false;
   private colorSlotIndex = 0;
   private renderMode: RenderMode;
   private ps1Width: number;
@@ -469,9 +471,17 @@ export class CarViewerSession {
     this.emitStateChange();
 
     try {
-      const model = await this.assetRepository.getCarModel(normalizedCode, timeOfDay, {
-        signal: controller.signal,
-      });
+      const { carModel: model, resolvedVariant } =
+        typeof this.assetRepository.getCarModelWithFallback === 'function'
+          ? await this.assetRepository.getCarModelWithFallback(normalizedCode, timeOfDay, {
+              signal: controller.signal,
+            })
+          : {
+              carModel: await this.assetRepository.getCarModel(normalizedCode, timeOfDay, {
+                signal: controller.signal,
+              }),
+              resolvedVariant: timeOfDay,
+            };
       if (this.disposed || generation !== this.loadGeneration) {
         return null;
       }
@@ -480,6 +490,7 @@ export class CarViewerSession {
       const requestedSlot = options.colorSlotIndex ?? 0;
       const safeSlot = Math.min(Math.max(0, requestedSlot), maxSlot);
 
+      this.timeOfDay = resolvedVariant;
       this.activeModel = model;
       this.colorSlotIndex = safeSlot;
       this.loading = false;
@@ -542,6 +553,14 @@ export class CarViewerSession {
     }
     this.colorSlotIndex = clamped;
     this.renderer?.setPaintSlot(clamped);
+    this.emitStateChange();
+  }
+
+  public setBrakeLightsPreview(enabled: boolean): void {
+    if (this.disposed || this.brakeLightsPreview === enabled) {
+      return;
+    }
+    this.brakeLightsPreview = enabled;
     this.emitStateChange();
   }
 
@@ -729,6 +748,9 @@ export class CarViewerSession {
           this.timeOfDay === 'night'
             ? STUDIO_NIGHT_ENVIRONMENT_PROFILE
             : STUDIO_DAY_ENVIRONMENT_PROFILE,
+        dynamicLights: this.resolvedHdQuality.dynamicLights,
+        nightLightsEnabled: this.timeOfDay === 'night',
+        brakeIntensity: this.brakeLightsPreview ? 1 : 0,
       },
     });
 
@@ -753,6 +775,7 @@ export class CarViewerSession {
     return {
       bodyCode: this.bodyCode,
       timeOfDay: this.timeOfDay,
+      brakeLightsPreview: this.brakeLightsPreview,
       colorSlotIndex: this.colorSlotIndex,
       renderMode: this.renderMode,
       ps1Width: this.ps1Width,

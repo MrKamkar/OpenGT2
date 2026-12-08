@@ -19,6 +19,7 @@ import {
   HD_TRACK_DEFAULT_MIP_BIAS,
   HD_TRACK_FRAGMENT_SHADER,
   HD_TRACK_VERTEX_SHADER,
+  applyHdTrackHeadlightUniforms,
 } from './hdTrackShader';
 import {
   DEFAULT_PS1_DISPLAY_ASPECT,
@@ -560,6 +561,7 @@ export class TrackRenderer {
       HD_TRACK_DEFAULT_LIGHT_DIR[1],
       HD_TRACK_DEFAULT_LIGHT_DIR[2],
     );
+    applyHdTrackHeadlightUniforms(this.hdProgram, false, 0);
     this.bindSharedAtlas(this.hdProgram, true);
 
     const sampleAlphaToCoverageCap =

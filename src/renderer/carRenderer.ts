@@ -382,6 +382,9 @@ export class CarRenderer {
     const hdPaintClearcoat = options.hd?.paintClearcoat;
     const hdReflectionMode = options.hd?.reflectionMode;
     const hdEnvironment = options.hd?.environment;
+    const hdDynamicLights = options.hd?.dynamicLights;
+    const hdNightLights = options.hd?.nightLightsEnabled;
+    const hdBrakeIntensity = options.hd?.brakeIntensity;
     const hdRenderOptions: HdRenderOptions = {
       ...(hdCrtFilter !== undefined ? { crtFilter: hdCrtFilter } : {}),
       ...(hdAspectMode !== undefined ? { hdAspectMode } : {}),
@@ -391,6 +394,9 @@ export class CarRenderer {
       ...(hdPaintClearcoat !== undefined ? { paintClearcoat: hdPaintClearcoat } : {}),
       ...(hdReflectionMode !== undefined ? { reflectionMode: hdReflectionMode } : {}),
       ...(hdEnvironment !== undefined ? { environment: hdEnvironment } : {}),
+      ...(hdDynamicLights !== undefined ? { dynamicLights: hdDynamicLights } : {}),
+      ...(hdNightLights !== undefined ? { nightLightsEnabled: hdNightLights } : {}),
+      ...(hdBrakeIntensity !== undefined ? { brakeIntensity: hdBrakeIntensity } : {}),
       materialMaskArray: options.hd?.materialMaskArray ?? this.hdMaterialMask,
     };
 

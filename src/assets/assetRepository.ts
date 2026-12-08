@@ -81,6 +81,11 @@ export interface GetCarModelOptions {
   readonly signal?: AbortSignal;
 }
 
+export interface CarModelFallbackResult {
+  readonly carModel: CarModel;
+  readonly resolvedVariant: CarTextureVariant;
+}
+
 export interface GetTrackModelOptions {
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: VolReaderTrackLoadProgress) => void;
@@ -367,6 +372,51 @@ export class AssetRepository {
 
     this.inflightCars.set(key, loadPromise);
     return awaitWithAbort(loadPromise, options.signal);
+  }
+
+  /**
+   * Loads `preferredVariant` (`'day'` or `'night'`) for `bodyCode`, falling back cleanly to
+   * the alternate variant (`.cno`/`.cnp` -> `.cdo`/`.cdp`) when the preferred model is absent (`M13.4`).
+   */
+  public async getCarModelWithFallback(
+    bodyCode: string,
+    preferredVariant: CarTextureVariant,
+    options: GetCarModelOptions = {},
+  ): Promise<CarModelFallbackResult> {
+    this.assertNotDisposed();
+    if (options.signal?.aborted === true) {
+      throw createAbortError(options.signal.reason);
+    }
+
+    const normalizedCode = bodyCode.trim().toLowerCase();
+    const resolved = this.carAssetIndex.resolveByCode(normalizedCode);
+    const hasPreferred =
+      preferredVariant === 'night' ? resolved.nightModel !== null : resolved.dayModel !== null;
+    const fallbackVariant: CarTextureVariant = preferredVariant === 'night' ? 'day' : 'night';
+    const hasFallback =
+      fallbackVariant === 'night' ? resolved.nightModel !== null : resolved.dayModel !== null;
+
+    if (hasPreferred) {
+      try {
+        const carModel = await this.getCarModel(normalizedCode, preferredVariant, options);
+        return { carModel, resolvedVariant: preferredVariant };
+      } catch (error: unknown) {
+        if (error instanceof Error && error.name === 'AbortError') {
+          throw error;
+        }
+        if (!hasFallback) {
+          throw error;
+        }
+      }
+    }
+
+    if (hasFallback) {
+      const carModel = await this.getCarModel(normalizedCode, fallbackVariant, options);
+      return { carModel, resolvedVariant: fallbackVariant };
+    }
+
+    const carModel = await this.getCarModel(normalizedCode, preferredVariant, options);
+    return { carModel, resolvedVariant: preferredVariant };
   }
 
   /**

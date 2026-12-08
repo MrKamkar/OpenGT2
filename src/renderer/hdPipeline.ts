@@ -383,6 +383,9 @@ export interface HdRenderOptions {
   readonly reflectionMode?: HdReflectionMode;
   readonly environment?: TrackEnvironmentProfile;
   readonly materialMaskArray?: HdCarMaterialMaskArray | null;
+  readonly dynamicLights?: boolean;
+  readonly nightLightsEnabled?: boolean;
+  readonly brakeIntensity?: number;
 }
 
 const HD_WIREFRAME_VERTEX_SHADER = `#version 300 es
@@ -750,6 +753,10 @@ export class HdPipeline {
     const maskArray = options.materialMaskArray ?? null;
     const clearcoatEnabled = options.paintClearcoat ?? true;
     const reflectionMode = options.reflectionMode ?? 'gradient';
+    const envProfile = options.environment ?? STUDIO_DAY_ENVIRONMENT_PROFILE;
+    const dynamicLightsEnabled = options.dynamicLights ?? true;
+    const nightLightsEnabled = options.nightLightsEnabled ?? envProfile.isNight;
+    const brakeIntensity = options.brakeIntensity ?? 0;
 
     this.carProgram.use();
     this.carProgram.setInt('u_useInstancing', 0);
@@ -763,8 +770,11 @@ export class HdPipeline {
       clearcoatEnabled,
       reflectionMode: reflectionMode === 'cubemap' ? 'gradient' : reflectionMode,
       wheelSpinBlurEnabled: false,
+      dynamicLightsEnabled,
+      nightLightsEnabled,
+      brakeIntensity,
       cameraPos: eyePos,
-      environment: options.environment ?? STUDIO_DAY_ENVIRONMENT_PROFILE,
+      environment: envProfile,
       hasCubemap: false,
     });
 

@@ -39,11 +39,17 @@ import {
 import { HD_DEFAULT_MAX_ANISOTROPY } from './hdPipeline';
 import { GL_SAMPLE_ALPHA_TO_COVERAGE, type HdReflectionMode } from './hdQuality';
 import {
-  HD_TRACK_DEFAULT_LIGHT_DIR,
   HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH,
   HD_TRACK_DEFAULT_MIP_BIAS,
   HD_TRACK_FRAGMENT_SHADER,
+  HD_TRACK_HEADLIGHT_AI_MAX_DISTANCE_METERS,
+  HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS,
+  HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS,
   HD_TRACK_VERTEX_SHADER,
+  MAX_TRACK_HEADLIGHT_CARS,
+  applyHdTrackHeadlightUniforms,
+  createTrackHeadlightSlotsScratch,
+  fillTrackHeadlightSlotFromPose,
 } from './hdTrackShader';
 import {
   STUDIO_DAY_ENVIRONMENT_PROFILE,
@@ -131,6 +137,8 @@ export interface DriveOpponentCarRenderInstance {
   readonly pose: VehiclePose;
   readonly comHeightMeters: number;
   readonly wheelStates?: DriveWheelRenderTuple;
+  /** Live braking intensity `[0..1]` driving dynamic HD brake lights (`M13.4`). */
+  readonly brakeIntensity?: number;
 }
 
 export interface DriveGhostCarAsset {
@@ -166,6 +174,10 @@ export interface DriveRenderOptions extends TrackRenderOptions {
   readonly paintClearcoat?: boolean;
   readonly reflectionMode?: HdReflectionMode;
   readonly wheelSpinBlur?: boolean;
+  readonly dynamicLights?: boolean;
+  readonly nightLightsEnabled?: boolean;
+  readonly brakeIntensity?: number;
+  readonly headlightProjection?: boolean;
 }
 
 const PS1_TRACK_VERTEX_SHADER = `#version 300 es
@@ -662,6 +674,9 @@ export class DriveRenderer {
   private readonly cubemapFrustumScratch: MutableFrustumPlanes = createFrustumPlanesScratch();
   private readonly cubemapOriginScratch: [number, number, number] = [0, 0, 0];
   private cubemapVisibleMask = new Uint8Array(0);
+  private readonly headlightSlotsScratch = createTrackHeadlightSlotsScratch();
+  private readonly nearestAiIndicesScratch: [number, number] = [-1, -1];
+  private readonly nearestAiDistSqScratch: [number, number] = [Infinity, Infinity];
 
   private carSlot: CarGpuSlot<WebGL2DriveRendererContext> | null = null;
   private carLodIndex = 0;
@@ -1282,6 +1297,7 @@ export class DriveRenderer {
             this.trackEnvironment.lightDir[1],
             this.trackEnvironment.lightDir[2],
           );
+          applyHdTrackHeadlightUniforms(this.hdTrackProgram, false, 0);
           this.bindTrackAtlas(this.hdTrackProgram, true);
           const res = this.trackMesh.drawVisibleSegments(this.cubemapVisibleMask);
           this.frameDrawCalls += res.drawCalls;
@@ -1389,6 +1405,9 @@ export class DriveRenderer {
     reflectionMode: HdReflectionMode,
     wheelSpinBlur: boolean,
     cubemapReady: boolean,
+    dynamicLights: boolean,
+    nightLightsEnabled: boolean,
+    brakeIntensity: number,
     isGhost = false,
   ): void {
     const gl = this.gl;
@@ -1427,6 +1446,9 @@ export class DriveRenderer {
       clearcoatEnabled: paintClearcoat && !isGhost,
       reflectionMode: effectiveReflMode,
       wheelSpinBlurEnabled: wheelSpinBlur,
+      dynamicLightsEnabled: dynamicLights && !isGhost,
+      nightLightsEnabled: nightLightsEnabled && !isGhost,
+      brakeIntensity: isGhost ? 0 : brakeIntensity,
       cameraPos: camPos,
       environment: this.trackEnvironment,
       hasCubemap: useCubemap,
@@ -1701,6 +1723,11 @@ export class DriveRenderer {
     const paintClearcoat = options.paintClearcoat ?? true;
     const reflectionMode = options.reflectionMode ?? 'gradient';
     const wheelSpinBlur = options.wheelSpinBlur ?? true;
+    const dynamicLights = options.dynamicLights ?? true;
+    const nightLightsEnabled = options.nightLightsEnabled ?? this.trackEnvironment.isNight;
+    const playerBrakeIntensity = options.brakeIntensity ?? 0;
+    const headlightProjectionEnabled =
+      dynamicLights && nightLightsEnabled && (options.headlightProjection ?? true);
 
     // Pass 0 (High/Ultra only): Amortized 1-face/frame 64×64 Env Cubemap from player pose.
     let cubemapReady = false;
@@ -1743,9 +1770,89 @@ export class DriveRenderer {
       this.hdTrackProgram.setVec3('u_cameraPos', camPos[0], camPos[1], camPos[2]);
       this.hdTrackProgram.setVec3(
         'u_lightDir',
-        HD_TRACK_DEFAULT_LIGHT_DIR[0],
-        HD_TRACK_DEFAULT_LIGHT_DIR[1],
-        HD_TRACK_DEFAULT_LIGHT_DIR[2],
+        this.trackEnvironment.lightDir[0],
+        this.trackEnvironment.lightDir[1],
+        this.trackEnvironment.lightDir[2],
+      );
+
+      // M13.4: Optional shader-based asphalt headlight cone projection (player + up to 2 nearest AI cars on night tracks).
+      let headlightCount = 0;
+      if (headlightProjectionEnabled && this.carSlot !== null) {
+        const playerBounds = this.carSlot.getPrimaryMesh()?.data.boundsMeters;
+        const playerOverhang = playerBounds !== undefined ? Math.max(1.2, -playerBounds.min[2]) : 2.0;
+        const playerHalfSpread =
+          playerBounds !== undefined
+            ? Math.max(0.42, Math.min(0.85, (playerBounds.max[0] - playerBounds.min[0]) * 0.36))
+            : HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS;
+        fillTrackHeadlightSlotFromPose(
+          carPose,
+          playerOverhang,
+          playerHalfSpread,
+          HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS,
+          1.15,
+          this.headlightSlotsScratch[0],
+        );
+        headlightCount = 1;
+
+        if (options.opponents !== undefined && options.opponents.length > 0) {
+          this.nearestAiIndicesScratch[0] = -1;
+          this.nearestAiIndicesScratch[1] = -1;
+          this.nearestAiDistSqScratch[0] = Infinity;
+          this.nearestAiDistSqScratch[1] = Infinity;
+          const maxDistSq =
+            HD_TRACK_HEADLIGHT_AI_MAX_DISTANCE_METERS * HD_TRACK_HEADLIGHT_AI_MAX_DISTANCE_METERS;
+
+          for (let i = 0; i < options.opponents.length; i += 1) {
+            const opp = options.opponents[i]!;
+            const p = opp.pose.position;
+            const dx = p.x - camPos[0];
+            const dy = p.y - camPos[1];
+            const dz = p.z - camPos[2];
+            const distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > maxDistSq) {
+              continue;
+            }
+            if (distSq < this.nearestAiDistSqScratch[0]) {
+              this.nearestAiDistSqScratch[1] = this.nearestAiDistSqScratch[0];
+              this.nearestAiIndicesScratch[1] = this.nearestAiIndicesScratch[0];
+              this.nearestAiDistSqScratch[0] = distSq;
+              this.nearestAiIndicesScratch[0] = i;
+            } else if (distSq < this.nearestAiDistSqScratch[1]) {
+              this.nearestAiDistSqScratch[1] = distSq;
+              this.nearestAiIndicesScratch[1] = i;
+            }
+          }
+
+          for (let k = 0; k < 2 && headlightCount < MAX_TRACK_HEADLIGHT_CARS; k += 1) {
+            const aiIdx = this.nearestAiIndicesScratch[k]!;
+            if (aiIdx < 0) {
+              continue;
+            }
+            const opp = options.opponents[aiIdx]!;
+            const aiSlot = this.opponentSlots.get(opp.id);
+            const aiBounds = aiSlot?.getPrimaryMesh()?.data.boundsMeters;
+            const aiOverhang = aiBounds !== undefined ? Math.max(1.2, -aiBounds.min[2]) : 1.95;
+            const aiHalfSpread =
+              aiBounds !== undefined
+                ? Math.max(0.42, Math.min(0.85, (aiBounds.max[0] - aiBounds.min[0]) * 0.36))
+                : HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS;
+            fillTrackHeadlightSlotFromPose(
+              opp.pose,
+              aiOverhang,
+              aiHalfSpread,
+              HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS * 0.85,
+              0.85,
+              this.headlightSlotsScratch[headlightCount]!,
+            );
+            headlightCount += 1;
+          }
+        }
+      }
+      applyHdTrackHeadlightUniforms(
+        this.hdTrackProgram,
+        headlightProjectionEnabled && headlightCount > 0,
+        headlightCount,
+        this.headlightSlotsScratch,
       );
       this.bindTrackAtlas(this.hdTrackProgram, true);
 
@@ -1802,6 +1909,9 @@ export class DriveRenderer {
           reflectionMode,
           wheelSpinBlur,
           cubemapReady,
+          dynamicLights,
+          nightLightsEnabled,
+          playerBrakeIntensity,
         );
       }
     }
@@ -1837,6 +1947,9 @@ export class DriveRenderer {
           reflectionMode === 'cubemap' ? 'gradient' : reflectionMode,
           wheelSpinBlur,
           false,
+          dynamicLights,
+          nightLightsEnabled,
+          opp.brakeIntensity ?? 0,
         );
       }
     }
@@ -1863,6 +1976,9 @@ export class DriveRenderer {
             'off',
             false,
             false,
+            false,
+            false,
+            0,
             true,
           );
         }

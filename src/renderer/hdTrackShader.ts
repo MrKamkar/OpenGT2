@@ -1,9 +1,149 @@
+import type { VehiclePose } from '../physics';
+import type { ShaderProgram } from './shaderProgram';
 import {
   TRACK_MESH_ATTR_COLOR,
   TRACK_MESH_ATTR_MATERIAL,
   TRACK_MESH_ATTR_POSITION,
   TRACK_MESH_ATTR_UV,
 } from './trackMesh';
+
+/** Maximum concurrent vehicles projecting shader headlight cones onto track asphalt (`M13.4`: player + 2 nearest AI). */
+export const MAX_TRACK_HEADLIGHT_CARS = 3;
+
+/** Default forward reach (meters) of projected asphalt headlight cones on night tracks (`M13.4`). */
+export const HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS = 48.0;
+
+/** Default half-spacing (meters) between left & right car headlamps (`M13.4`). */
+export const HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS = 0.64;
+
+/** Maximum distance (meters) from camera for nearby AI cars to project headlight cones on asphalt (`M13.4`). */
+export const HD_TRACK_HEADLIGHT_AI_MAX_DISTANCE_METERS = 75.0;
+
+export interface MutableTrackHeadlightSlot {
+  originX: number;
+  originY: number;
+  originZ: number;
+  forwardX: number;
+  forwardY: number;
+  forwardZ: number;
+  halfSpreadMeters: number;
+  rangeMeters: number;
+  intensity: number;
+}
+
+export function createTrackHeadlightSlotsScratch(): readonly [
+  MutableTrackHeadlightSlot,
+  MutableTrackHeadlightSlot,
+  MutableTrackHeadlightSlot,
+] {
+  const make = (): MutableTrackHeadlightSlot => ({
+    originX: 0,
+    originY: 0,
+    originZ: 0,
+    forwardX: 0,
+    forwardY: 0,
+    forwardZ: -1,
+    halfSpreadMeters: HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS,
+    rangeMeters: HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS,
+    intensity: 0,
+  });
+  return [make(), make(), make()];
+}
+
+/**
+ * Projects a vehicle's world pose into a front-bumper headlight origin and horizontal forward unit vector
+ * into pre-allocated `out` (zero heap allocations per frame, `M13.4`).
+ * Vehicle forward in OpenGT2 local space is `-Z` (`E3`).
+ */
+export function fillTrackHeadlightSlotFromPose(
+  pose: VehiclePose,
+  frontOverhangMeters: number,
+  halfSpreadMeters: number,
+  rangeMeters: number,
+  intensity: number,
+  out: MutableTrackHeadlightSlot,
+): MutableTrackHeadlightSlot {
+  const qx = pose.orientation.x;
+  const qy = pose.orientation.y;
+  const qz = pose.orientation.z;
+  const qw = pose.orientation.w;
+
+  // Rotate local -Z forward vector (0, 0, -1) by unit quaternion q.
+  const fx = -(2 * (qx * qz + qw * qy));
+  const fy = -(2 * (qy * qz - qw * qx));
+  const fz = -(1 - 2 * (qx * qx + qy * qy));
+  const fLen = Math.hypot(fx, fy, fz);
+  const invLen = fLen > 1e-6 ? 1 / fLen : 1;
+  const nfx = fLen > 1e-6 ? fx * invLen : 0;
+  const nfy = fLen > 1e-6 ? fy * invLen : 0;
+  const nfz = fLen > 1e-6 ? fz * invLen : -1;
+
+  const overhang = Number.isFinite(frontOverhangMeters) ? Math.max(0.8, frontOverhangMeters) : 1.9;
+  out.originX = pose.position.x + nfx * overhang;
+  out.originY = pose.position.y + nfy * overhang + 0.12;
+  out.originZ = pose.position.z + nfz * overhang;
+  out.forwardX = nfx;
+  out.forwardY = nfy;
+  out.forwardZ = nfz;
+  out.halfSpreadMeters =
+    Number.isFinite(halfSpreadMeters) && halfSpreadMeters > 0.2
+      ? halfSpreadMeters
+      : HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS;
+  out.rangeMeters =
+    Number.isFinite(rangeMeters) && rangeMeters > 4
+      ? rangeMeters
+      : HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS;
+  out.intensity = Number.isFinite(intensity) ? Math.max(0, Math.min(2, intensity)) : 0;
+  return out;
+}
+
+const HEADLIGHT_ORIGIN_UNIFORMS = [
+  'u_headlightOrigin[0]',
+  'u_headlightOrigin[1]',
+  'u_headlightOrigin[2]',
+] as const;
+const HEADLIGHT_FORWARD_UNIFORMS = [
+  'u_headlightForward[0]',
+  'u_headlightForward[1]',
+  'u_headlightForward[2]',
+] as const;
+const HEADLIGHT_PARAMS_UNIFORMS = [
+  'u_headlightParams[0]',
+  'u_headlightParams[1]',
+  'u_headlightParams[2]',
+] as const;
+
+/**
+ * Applies uniform-gated asphalt headlight cone uniforms onto a bound `HD_TRACK_*` shader program
+ * with strictly zero allocations per frame (`M13.4`).
+ */
+export function applyHdTrackHeadlightUniforms(
+  program: ShaderProgram,
+  enabled: boolean,
+  count: number,
+  slots?: readonly MutableTrackHeadlightSlot[],
+): void {
+  const safeCount =
+    enabled && slots !== undefined
+      ? Math.max(0, Math.min(MAX_TRACK_HEADLIGHT_CARS, Math.min(Math.trunc(count), slots.length)))
+      : 0;
+  program.setInt('u_headlightConeEnabled', safeCount > 0 ? 1 : 0);
+  program.setInt('u_headlightCount', safeCount);
+  if (safeCount === 0 || slots === undefined) {
+    return;
+  }
+  for (let i = 0; i < safeCount; i += 1) {
+    const slot = slots[i]!;
+    program.setVec3(HEADLIGHT_ORIGIN_UNIFORMS[i]!, slot.originX, slot.originY, slot.originZ);
+    program.setVec3(HEADLIGHT_FORWARD_UNIFORMS[i]!, slot.forwardX, slot.forwardY, slot.forwardZ);
+    program.setVec3(
+      HEADLIGHT_PARAMS_UNIFORMS[i]!,
+      slot.halfSpreadMeters,
+      slot.rangeMeters,
+      slot.intensity,
+    );
+  }
+}
 
 /** Gentle shimmer-free mip-bias keeping painted road markings & kerbs crisp under anisotropy (`M13.2`). */
 export const HD_TRACK_DEFAULT_MIP_BIAS = -0.35;
@@ -77,6 +217,11 @@ uniform float u_microBumpStrength;
 uniform float u_mipBias;
 uniform vec3 u_cameraPos;
 uniform vec3 u_lightDir;
+uniform int u_headlightConeEnabled;
+uniform int u_headlightCount;
+uniform vec3 u_headlightOrigin[${String(MAX_TRACK_HEADLIGHT_CARS)}];
+uniform vec3 u_headlightForward[${String(MAX_TRACK_HEADLIGHT_CARS)}];
+uniform vec3 u_headlightParams[${String(MAX_TRACK_HEADLIGHT_CARS)}];
 
 in vec3 v_worldPos;
 in vec2 v_uv;
@@ -99,6 +244,9 @@ float rgbLuminance(vec3 c) {
 void main() {
   vec3 finalRgb = v_color;
   float outAlpha = 1.0;
+
+  vec3 surfaceNormal = vec3(0.0, 1.0, 0.0);
+  bool hasSurfaceNormal = false;
 
   if (v_material.z != 0u && u_hasTexture != 0) {
     vec2 uvNorm = clamp(v_uv / 256.0, vec2(0.5 / 256.0), vec2(255.5 / 256.0));
@@ -168,6 +316,8 @@ void main() {
         if (dot(n, vDir) < 0.0) {
           n = -n;
         }
+        surfaceNormal = n;
+        hasSurfaceNormal = true;
 
         // Distance / footprint fade prevents sub-pixel shimmering on distant track segments.
         vec2 duv1 = dFdx(uvNorm);
@@ -232,6 +382,72 @@ void main() {
           finalRgb = clamp(finalRgb * microRelief + vec3(grazingSpec), 0.0, 1.0);
         }
       }
+    }
+  }
+
+  // M13.4: Optional shader-based asphalt headlight cone projection on night tracks (zero extra geometry/textures per §1.1).
+  if (u_headlightConeEnabled != 0 && u_headlightCount > 0 && outAlpha > 0.5) {
+    vec3 surfN = surfaceNormal;
+    if (!hasSurfaceNormal) {
+      vec3 gCross = cross(dFdx(v_worldPos), dFdy(v_worldPos));
+      float gLen = length(gCross);
+      if (gLen > 1e-6) {
+        surfN = gCross / gLen;
+        if (dot(surfN, u_cameraPos - v_worldPos) < 0.0) {
+          surfN = -surfN;
+        }
+      }
+    }
+    float upness = smoothstep(0.12, 0.72, surfN.y);
+    if (upness > 0.01) {
+      vec3 headAccum = vec3(0.0);
+      vec3 lampColor = vec3(1.0, 0.94, 0.80);
+      for (int i = 0; i < ${String(MAX_TRACK_HEADLIGHT_CARS)}; i += 1) {
+        if (i >= u_headlightCount) {
+          break;
+        }
+        vec3 origin = u_headlightOrigin[i];
+        vec3 fwd = u_headlightForward[i];
+        vec3 params = u_headlightParams[i];
+        float halfSpread = params.x;
+        float maxRange = params.y;
+        float intensity = params.z;
+
+        float dy = abs(v_worldPos.y - origin.y);
+        if (dy > 3.6 || intensity <= 0.001) {
+          continue;
+        }
+        vec3 toFrag = v_worldPos - origin;
+        float dist = dot(toFrag, fwd);
+        if (dist < 0.25 || dist > maxRange) {
+          continue;
+        }
+
+        // Horizontal right vector perpendicular to car forward direction.
+        vec3 rightVec = normalize(vec3(-fwd.z, 0.0, fwd.x));
+        float lat = dot(toFrag, rightVec);
+        float latLeft = abs(lat + halfSpread);
+        float latRight = abs(lat - halfSpread);
+
+        float nearRamp = smoothstep(0.25, 2.2, dist);
+        float rangeFade = 1.0 - smoothstep(maxRange * 0.42, maxRange, dist);
+        float distAtten = nearRamp * rangeFade / (1.0 + dist * 0.055 + dist * dist * 0.0014);
+        float vertFade = 1.0 - smoothstep(1.2, 3.6, dy);
+
+        // Twin overlapping lamp cores + wide road-edge spill.
+        float coreHalfW = 0.55 + dist * 0.145;
+        float spillHalfW = 1.15 + dist * 0.36;
+        float coreL = 1.0 - smoothstep(coreHalfW * 0.35, coreHalfW, latLeft);
+        float coreR = 1.0 - smoothstep(coreHalfW * 0.35, coreHalfW, latRight);
+        float spill = 1.0 - smoothstep(spillHalfW * 0.3, spillHalfW, abs(lat));
+        float beam = clamp(max(coreL, coreR) * 0.95 + spill * 0.42, 0.0, 1.35);
+
+        headAccum += lampColor * (beam * distAtten * vertFade * intensity * upness);
+      }
+
+      // Illuminate dark night asphalt cleanly (albedo bounce + gentle direct pool) with SDR shoulder headroom.
+      vec3 roadLift = finalRgb * (vec3(1.0) + headAccum * 1.85) + headAccum * 0.22;
+      finalRgb = clamp(roadLift / (vec3(1.0) + max(roadLift - vec3(0.90), vec3(0.0)) * 0.4), 0.0, 1.0);
     }
   }
 

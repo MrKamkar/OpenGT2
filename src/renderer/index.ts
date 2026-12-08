@@ -207,7 +207,15 @@ export {
   HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH,
   HD_TRACK_DEFAULT_MIP_BIAS,
   HD_TRACK_FRAGMENT_SHADER,
+  HD_TRACK_HEADLIGHT_AI_MAX_DISTANCE_METERS,
+  HD_TRACK_HEADLIGHT_DEFAULT_HALF_SPREAD_METERS,
+  HD_TRACK_HEADLIGHT_DEFAULT_RANGE_METERS,
   HD_TRACK_VERTEX_SHADER,
+  MAX_TRACK_HEADLIGHT_CARS,
+  type MutableTrackHeadlightSlot,
+  applyHdTrackHeadlightUniforms,
+  createTrackHeadlightSlotsScratch,
+  fillTrackHeadlightSlotFromPose,
 } from './hdTrackShader';
 export {
   EMPTY_TRACK_RENDER_STATS,
@@ -389,6 +397,7 @@ export {
   type WebGL2HdMaskContext,
   applyHdCarEnvironmentUniforms,
   classifyCdpClutMaterial,
+  computeBrakeLightIntensity,
   computeCdpSlotMaskSignature,
   computeWheelSpinBlurAmount,
   decodeCdpIlluminationMaskBit,

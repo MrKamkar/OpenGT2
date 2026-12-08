@@ -233,6 +233,27 @@ export function computeWheelSpinBlurAmount(angularSpeedRadS: number): number {
 }
 
 /**
+ * Pure read-only brake-light intensity `[0..1]` from live vehicle controls, current gear,
+ * and race-grid launch lock (`M13.4`). Never alters physics state.
+ */
+export function computeBrakeLightIntensity(
+  brake: number,
+  handbrake: number,
+  gear: number,
+  launchLocked = false,
+): number {
+  if (launchLocked) {
+    return 0.9;
+  }
+  const safeBrake = Number.isFinite(brake) ? Math.max(0, Math.min(1, brake)) : 0;
+  const safeHandbrake = Number.isFinite(handbrake) ? Math.max(0, Math.min(1, handbrake)) : 0;
+  // In reverse gear (< 0), S/ArrowDown acts as reverse throttle rather than forward braking.
+  const footBrakeLight = gear < 0 ? 0 : safeBrake > 0.04 ? safeBrake : 0;
+  const handbrakeLight = safeHandbrake > 0.25 ? 0.65 : 0;
+  return Math.max(footBrakeLight, handbrakeLight);
+}
+
+/**
  * Encodes `HdReflectionMode` into the shader uniform integer (`0 = off`, `1 = gradient`, `2 = cubemap`).
  */
 export function encodeReflectionModeUniform(mode: HdReflectionMode): 0 | 1 | 2 {
@@ -483,6 +504,7 @@ uniform float u_vertexScale;
 
 out vec2 v_uv;
 out vec3 v_worldPos;
+out vec3 v_localPos;
 out vec3 v_normal;
 out vec3 v_color;
 out float v_wheelSpinBlur;
@@ -497,6 +519,7 @@ void main() {
   gl_Position = activeMvp * vec4(posMeters, 1.0);
   v_uv = (a_uv + vec2(0.5)) / u_texSize;
   v_worldPos = worldPos4.xyz;
+  v_localPos = posMeters;
   v_normal = mat3(activeModel) * a_normal;
   v_color = a_color;
   float instBlur = instIdx == 0 ? u_instanceWheelSpinBlur.x : u_instanceWheelSpinBlur.y;
@@ -531,6 +554,9 @@ uniform int u_isWheelMesh;
 uniform int u_clearcoatEnabled;
 uniform int u_reflectionMode;
 uniform int u_wheelSpinBlurEnabled;
+uniform int u_dynamicLightsEnabled;
+uniform int u_nightLightsEnabled;
+uniform float u_brakeIntensity;
 uniform vec2 u_texSize;
 uniform vec3 u_cameraPos;
 uniform vec3 u_lightDir;
@@ -541,6 +567,7 @@ uniform float u_ghostTintMix;
 
 in vec2 v_uv;
 in vec3 v_worldPos;
+in vec3 v_localPos;
 in vec3 v_normal;
 in vec3 v_color;
 in float v_wheelSpinBlur;
@@ -601,6 +628,9 @@ void main() {
   float layerF = float(v_material.x);
   vec4 baseColor = vec4(v_color, 1.0);
   float coatMask = 0.0;
+  float illumMask = 0.0;
+  vec3 emissiveAdd = vec3(0.0);
+  float emissiveUnlit = 0.0;
 
   if (faceMode != ${String(CAR_FACE_MODE_UNTEXTURED)}u && u_hasTexture != 0) {
     vec4 texel = sampleCarTexel(v_uv, layerF, v_wheelSpinBlur);
@@ -617,9 +647,52 @@ void main() {
     if (u_hasMaterialMask != 0) {
       vec2 maskSample = texture(u_materialMaskArray, vec3(v_uv, layerF)).rg;
       coatMask = maskSample.r;
+      illumMask = maskSample.g;
     } else if (u_isWheelMesh != 0) {
       // Fallback alloy rim sheen when using standalone carwheel/*.tim texture.
       coatMask = 0.78;
+    }
+
+    // M13.4: Dynamic brake lights (E3 palette 14 -> palette 15 swap + illuminationMasks[15]) & night lights.
+    if (u_dynamicLightsEnabled != 0 && u_isWheelMesh == 0) {
+      if (u_nightLightsEnabled != 0 && illumMask > 0.05) {
+        // Headlights/markers (palettes 1..13) & running taillights (palette 14) on .cno/.cnp night cars.
+        float nightGain = v_material.x == 14u ? 0.72 : 1.05;
+        vec3 litTone = max(baseColor.rgb, vec3(0.12));
+        emissiveAdd += litTone * (illumMask * nightGain);
+        emissiveUnlit = max(emissiveUnlit, illumMask);
+      }
+
+      if (u_brakeIntensity > 0.01) {
+        float brakeAmt = clamp(u_brakeIntensity, 0.0, 1.0);
+        if (v_material.x == 14u) {
+          // Sample verified E3 lit brake-light palette 15 using alpha-gated blend (protects opaque bezels).
+          vec4 brakeTexel = texture(u_carTexArray, vec3(v_uv, 15.0));
+          float brakeIllum = u_hasMaterialMask != 0
+            ? texture(u_materialMaskArray, vec3(v_uv, 15.0)).g
+            : 1.0;
+          if (brakeTexel.a > 0.5 && brakeIllum > 0.05) {
+            float filamentWeight = brakeIllum * brakeAmt;
+            baseColor.rgb = mix(baseColor.rgb, brakeTexel.rgb, filamentWeight);
+            vec3 brakeGlow = mix(brakeTexel.rgb, vec3(1.0, 0.14, 0.05), 0.36);
+            emissiveAdd += brakeGlow * (1.45 * filamentWeight);
+            emissiveUnlit = max(emissiveUnlit, filamentWeight);
+          } else if (baseColor.r > baseColor.g + 0.12 && baseColor.r > baseColor.b + 0.12) {
+            // Safe fallback when a synthetic/unusual car omits palette 15 entries.
+            emissiveAdd += vec3(1.0, 0.16, 0.06) * (1.25 * brakeAmt);
+            emissiveUnlit = max(emissiveUnlit, brakeAmt);
+          }
+        } else if (
+          v_material.x == 1u &&
+          v_localPos.z > 0.25 &&
+          baseColor.r > baseColor.g + 0.14 &&
+          baseColor.r > baseColor.b + 0.14
+        ) {
+          // LOD2 distant opponent car rear brake lights (palette 1 unified atlas).
+          emissiveAdd += vec3(1.0, 0.15, 0.05) * (1.35 * brakeAmt);
+          emissiveUnlit = max(emissiveUnlit, brakeAmt);
+        }
+      }
     }
   } else if (u_isWheelMesh != 0) {
     // Untextured wheel sidewalls, tyre tread, and inner hub remain strictly matte rubber.
@@ -635,8 +708,9 @@ void main() {
   float ndl = max(dot(n, l), 0.0);
   float fill = max(dot(n, -l), 0.0);
   float hemi = 0.5 + 0.5 * n.y;
-  float lighting = mix(0.42, 0.62, hemi) + 0.52 * ndl + 0.14 * fill;
-  vec3 outRgb = baseColor.rgb * lighting;
+  float ambientScale = u_nightLightsEnabled != 0 ? 0.68 : 1.0;
+  float lighting = (mix(0.42, 0.62, hemi) + 0.52 * ndl + 0.14 * fill) * ambientScale;
+  vec3 outRgb = baseColor.rgb * mix(lighting, max(lighting, 1.05), emissiveUnlit);
 
   if (u_clearcoatEnabled != 0 && coatMask > 0.02) {
     vec3 viewVec = u_cameraPos - v_worldPos;
@@ -671,7 +745,9 @@ void main() {
     }
   }
 
-  // Soft shoulder roll-off in SDR preserving crisp highlights while keeping clean headroom for M13.7 HDR/ACES.
+  outRgb += emissiveAdd;
+
+  // Soft shoulder roll-off in SDR preserving crisp highlights & brake/headlight saturation while leaving headroom for M13.7 HDR/ACES.
   outRgb = clamp(outRgb / (vec3(1.0) + max(outRgb - vec3(0.88), vec3(0.0)) * 0.45), 0.0, 1.0);
 
   if (u_ghostTintMix > 0.0) {
@@ -685,14 +761,17 @@ export interface HdCarMaterialUniformState {
   readonly clearcoatEnabled: boolean;
   readonly reflectionMode: HdReflectionMode;
   readonly wheelSpinBlurEnabled: boolean;
+  readonly dynamicLightsEnabled?: boolean;
+  readonly nightLightsEnabled?: boolean;
+  readonly brakeIntensity?: number;
   readonly cameraPos: readonly [number, number, number];
   readonly environment?: TrackEnvironmentProfile;
   readonly hasCubemap?: boolean;
 }
 
 /**
- * Applies the shared `M13.3` HD car clearcoat, environment reflection, and wheel-spin-blur uniforms
- * onto a bound `HD_CAR_*` `ShaderProgram` with zero allocations.
+ * Applies the shared `M13.3` / `M13.4` HD car clearcoat, environment reflection, wheel-spin-blur,
+ * and dynamic brake/night-light uniforms onto a bound `HD_CAR_*` `ShaderProgram` with zero allocations.
  */
 export function applyHdCarEnvironmentUniforms(
   program: ShaderProgram,
@@ -705,6 +784,13 @@ export function applyHdCarEnvironmentUniforms(
   program.setInt('u_clearcoatEnabled', state.clearcoatEnabled ? 1 : 0);
   program.setInt('u_reflectionMode', effectiveRefl);
   program.setInt('u_wheelSpinBlurEnabled', state.wheelSpinBlurEnabled ? 1 : 0);
+  program.setInt('u_dynamicLightsEnabled', state.dynamicLightsEnabled === false ? 0 : 1);
+  program.setInt('u_nightLightsEnabled', state.nightLightsEnabled === true ? 1 : 0);
+  const safeBrake =
+    state.brakeIntensity !== undefined && Number.isFinite(state.brakeIntensity)
+      ? Math.max(0, Math.min(1, state.brakeIntensity))
+      : 0;
+  program.setFloat('u_brakeIntensity', safeBrake);
   program.setVec3('u_cameraPos', state.cameraPos[0], state.cameraPos[1], state.cameraPos[2]);
   program.setVec3('u_lightDir', env.lightDir[0], env.lightDir[1], env.lightDir[2]);
   program.setVec3('u_skyZenithColor', env.skyZenithRgb[0], env.skyZenithRgb[1], env.skyZenithRgb[2]);

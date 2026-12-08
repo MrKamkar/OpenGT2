@@ -308,7 +308,18 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
   nightBtn.dataset['testid'] = 'viewer-time-night';
   nightBtn.setAttribute('aria-pressed', 'false');
   timeButtons.append(dayBtn, nightBtn);
-  timeField.append(timeButtons);
+
+  const brakePreviewRow = el('label', 'ogt2-viewer-check');
+  brakePreviewRow.htmlFor = 'ogt2-viewer-brake-lights';
+  const brakePreviewCheck = el('input');
+  brakePreviewCheck.type = 'checkbox';
+  brakePreviewCheck.id = 'ogt2-viewer-brake-lights';
+  brakePreviewCheck.name = 'viewerBrakeLights';
+  brakePreviewCheck.dataset['testid'] = 'viewer-brake-lights';
+  brakePreviewCheck.checked = false;
+  brakePreviewRow.append(brakePreviewCheck, el('span', undefined, 'Brake Lights Preview'));
+
+  timeField.append(timeButtons, brakePreviewRow);
 
   // Paint selector
   const paintField = el('div', 'ogt2-viewer-field');
@@ -690,6 +701,8 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     dayBtn.setAttribute('aria-pressed', String(snap.timeOfDay === 'day'));
     nightBtn.classList.toggle('is-active', snap.timeOfDay === 'night');
     nightBtn.setAttribute('aria-pressed', String(snap.timeOfDay === 'night'));
+    brakePreviewCheck.checked = snap.brakeLightsPreview;
+    brakePreviewRow.hidden = snap.renderMode === 'ps1';
 
     const isPs1 = snap.renderMode === 'ps1';
     hdBtn.classList.toggle('is-active', !isPs1);
@@ -921,7 +934,7 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     canvas.focus({ preventScroll: true });
   });
 
-  nightBtn.addEventListener('click', () => {
+    nightBtn.addEventListener('click', () => {
     const active = getSelectedBodyOption();
     if (active === null || !active.hasNight) {
       return;
@@ -934,6 +947,11 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
       preserveCamera: true,
       colorSlotIndex: snap.colorSlotIndex,
     });
+    canvas.focus({ preventScroll: true });
+  });
+
+  brakePreviewCheck.addEventListener('change', () => {
+    session.setBrakeLightsPreview(brakePreviewCheck.checked);
     canvas.focus({ preventScroll: true });
   });
 

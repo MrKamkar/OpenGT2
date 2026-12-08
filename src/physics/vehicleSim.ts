@@ -714,6 +714,11 @@ export class VehicleSimulation {
     return vec3Length(this.body.linearVelocity);
   }
 
+  /** Returns live transmission gear (`-1` = Reverse, `0` = Neutral, `1..N` = Forward) without allocating. */
+  getLiveGear(): number {
+    return this.drivetrain.gear;
+  }
+
   /** Copies live position & linear velocity into scratch vectors (zero allocations). */
   fillNearbyCarState(outPosition: MutablePhysicsVec3, outLinearVelocity: MutablePhysicsVec3): void {
     const p = this.body.position;

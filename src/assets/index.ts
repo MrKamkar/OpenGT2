@@ -3,6 +3,7 @@ export {
   type AssetRepositoryCacheStats,
   type AssetRepositoryOptions,
   type AssetRepositoryWorkerBackend,
+  type CarModelFallbackResult,
   DEFAULT_CAR_CACHE_MAX_ENTRIES,
   DEFAULT_ENGINE_AUDIO_CACHE_MAX_ENTRIES,
   DEFAULT_TRACK_CACHE_MAX_ENTRIES,
