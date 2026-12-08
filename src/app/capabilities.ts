@@ -15,6 +15,30 @@ export interface CapabilityProbes {
 export const WEBGL2_UNSUPPORTED_MESSAGE =
   'Your browser or device does not support WebGL2, which is required by OpenGT2 Web Engine. Enable hardware acceleration or use a newer browser.';
 
+export interface WebGL2Diagnostics {
+  readonly title: string;
+  readonly summary: string;
+  readonly degradationNote: string;
+  readonly troubleshootingSteps: readonly string[];
+}
+
+export const WEBGL2_TROUBLESHOOTING_STEPS: readonly string[] = [
+  'Enable hardware acceleration in your browser settings and restart the browser.',
+  'Update your browser (Chrome, Edge, Firefox, or Safari) and GPU drivers to a current version.',
+  'Ensure WebGL2 is not disabled by enterprise policies, browser privacy extensions, or about:config / chrome://flags overrides.',
+  'If running in a virtual machine or remote desktop session, enable 3D GPU passthrough or open OpenGT2 on the host browser.',
+];
+
+export function getWebGL2Diagnostics(): WebGL2Diagnostics {
+  return {
+    title: 'WebGL2 Graphics Context Unavailable',
+    summary: WEBGL2_UNSUPPORTED_MESSAGE,
+    degradationNote:
+      'OpenGT2 renders vehicles, tracks, and driving views directly on raw WebGL2 without software fallback placeholders, so 3D playback cannot start until WebGL2 is enabled.',
+    troubleshootingSteps: WEBGL2_TROUBLESHOOTING_STEPS,
+  };
+}
+
 function defaultProbeWebGL2(): boolean {
   if (typeof document === 'undefined') {
     return false;

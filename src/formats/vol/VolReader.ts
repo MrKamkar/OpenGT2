@@ -12,6 +12,7 @@ import { resolveVolSizes } from './sizes';
 import { parseVolToc } from './toc';
 import { buildVolTree } from './tree';
 import { VolError, type VolEntry, type VolInfo } from './types';
+import { detectVolVariant } from './variant';
 
 export interface VolReaderOpenOptions {
   /** Optional archive file modification time (ms since Unix epoch) used in `fingerprint()`. */
@@ -109,12 +110,18 @@ export class VolReader {
       siblings.push(mutable);
     }
 
+    const variant = detectVolVariant({
+      fileCount: header.files,
+      entryCount: header.totalEntries,
+      entries,
+    });
+
     const volInfo: VolInfo = {
       fingerprint: fp,
       fileCount: header.files,
       entryCount: header.totalEntries,
       warnings: [...sized.warnings],
-      variant: 'unknown',
+      variant,
     };
 
     this.cachedSource = cached;

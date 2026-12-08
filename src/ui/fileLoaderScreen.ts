@@ -1,5 +1,5 @@
 import type { AppState, AppStateMachine, SelectedFileMeta } from '../app/appState';
-import type { BrowserCapabilities } from '../app/capabilities';
+import { type BrowserCapabilities, getWebGL2Diagnostics } from '../app/capabilities';
 import { formatShortFingerprint } from '../io/fingerprint';
 import { formatSizeMB } from './formatSize';
 
@@ -75,6 +75,10 @@ export interface FileLoaderScreenOptions {
    * Optional callback invoked when the user clicks "Key Bindings" (`M12.9`).
    */
   readonly onOpenKeyBindings?: () => void;
+  /**
+   * Optional callback invoked when the user opens the "How to obtain GT2.VOL legally" help dialog (`M12.5`).
+   */
+  readonly onOpenLegalHelp?: () => void;
 }
 
 interface CapabilityRow {
@@ -214,6 +218,17 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   selectButton.dataset['testid'] = 'select-file-button';
   selectButton.textContent = 'Select GT2.VOL File';
 
+  const legalHelpButton = document.createElement('button');
+  legalHelpButton.type = 'button';
+  legalHelpButton.className = 'ogt2-button ogt2-button-subtle';
+  legalHelpButton.dataset['testid'] = 'open-legal-help-button';
+  legalHelpButton.textContent = 'How to obtain GT2.VOL legally';
+  legalHelpButton.hidden = options.onOpenLegalHelp === undefined;
+
+  const dropzoneActions = document.createElement('div');
+  dropzoneActions.className = 'ogt2-dropzone-actions';
+  dropzoneActions.append(selectButton, legalHelpButton);
+
   const rememberedPanel = document.createElement('div');
   rememberedPanel.className = 'ogt2-remembered';
   rememberedPanel.dataset['testid'] = 'remembered-file-panel';
@@ -235,7 +250,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
 
   rememberedPanel.append(rememberedLabel, reopenButton, rememberedNote);
 
-  dropzone.append(dropPrompt, dropHint, selectButton, fileInput, rememberedPanel);
+  dropzone.append(dropPrompt, dropHint, dropzoneActions, fileInput, rememberedPanel);
 
   const statusPanel = document.createElement('section');
   statusPanel.className = 'ogt2-status';
@@ -410,6 +425,10 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
     options.onOpenKeyBindings?.();
   };
 
+  const onOpenLegalHelpClick = (): void => {
+    options.onOpenLegalHelp?.();
+  };
+
   const onResetSettingsButtonClick = (): void => {
     options.onResetSettings?.();
     setClearDataStatus('Preferences reset to defaults (race history and ghosts preserved).');
@@ -489,6 +508,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   inspectorTracksBtn.addEventListener('click', onInspectorTracksClick);
   inspectorDriveBtn.addEventListener('click', onInspectorDriveClick);
   selectButton.addEventListener('click', onSelectButtonClick);
+  legalHelpButton.addEventListener('click', onOpenLegalHelpClick);
   reopenButton.addEventListener('click', onReopenButtonClick);
   keyBindingsButton.addEventListener('click', onOpenKeyBindingsClick);
   resetSettingsButton.addEventListener('click', onResetSettingsButtonClick);
@@ -509,12 +529,16 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
       case 'NoFile': {
         dropzone.hidden = false;
         statusPanel.hidden = true;
+        statusPanel.removeAttribute('role');
+        statusPanel.setAttribute('aria-live', 'polite');
         break;
       }
 
       case 'Loading': {
         dropzone.hidden = true;
         statusPanel.hidden = false;
+        statusPanel.setAttribute('role', 'status');
+        statusPanel.setAttribute('aria-live', 'polite');
 
         const heading = document.createElement('h2');
         heading.className = 'ogt2-status-title';
@@ -531,6 +555,8 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
       case 'Ready': {
         dropzone.hidden = true;
         statusPanel.hidden = false;
+        statusPanel.setAttribute('role', 'status');
+        statusPanel.setAttribute('aria-live', 'polite');
 
         const heading = document.createElement('h2');
         heading.className = 'ogt2-status-title';
@@ -582,38 +608,88 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
       case 'Error': {
         dropzone.hidden = true;
         statusPanel.hidden = false;
+        statusPanel.setAttribute('role', 'alert');
+        statusPanel.setAttribute('aria-live', 'assertive');
+
+        const isWebGl2Missing = !capabilities.webgl2;
+        const alertBox = document.createElement('div');
+        alertBox.className = 'ogt2-error-box';
+        alertBox.tabIndex = -1;
 
         const heading = document.createElement('h2');
         heading.className = 'ogt2-status-title ogt2-status-error';
-        heading.textContent = 'Unable to Start Application';
 
         const message = document.createElement('p');
         message.className = 'ogt2-error-message';
         message.dataset['testid'] = 'error-message';
-        message.textContent = state.message;
 
-        statusPanel.append(heading, message);
+        if (isWebGl2Missing) {
+          const diag = getWebGL2Diagnostics();
+          heading.textContent = diag.title;
+          message.textContent = state.message;
+
+          const degradeNote = document.createElement('p');
+          degradeNote.className = 'ogt2-error-guidance';
+          degradeNote.dataset['testid'] = 'webgl2-degradation-note';
+          degradeNote.textContent = diag.degradationNote;
+
+          const stepsHeading = document.createElement('h3');
+          stepsHeading.className = 'ogt2-error-subheading';
+          stepsHeading.textContent = 'Browser Troubleshooting Steps';
+
+          const stepsList = document.createElement('ul');
+          stepsList.className = 'ogt2-troubleshoot-list';
+          stepsList.dataset['testid'] = 'webgl2-troubleshooting-steps';
+          for (const step of diag.troubleshootingSteps) {
+            const li = document.createElement('li');
+            li.textContent = step;
+            stepsList.append(li);
+          }
+
+          alertBox.append(heading, message, degradeNote, stepsHeading, stepsList);
+        } else {
+          heading.textContent = 'Unable to Load Archive';
+          message.textContent = state.message;
+          alertBox.append(heading, message);
+        }
 
         if (state.file !== undefined) {
           const fileInfo = document.createElement('p');
           fileInfo.className = 'ogt2-status-text';
           fileInfo.textContent = `${state.file.name} (${formatSizeMB(state.file.size)})`;
-          statusPanel.append(fileInfo);
+          alertBox.append(fileInfo);
         }
 
-        if (capabilities.webgl2) {
-          const actions = document.createElement('div');
-          actions.className = 'ogt2-actions';
+        const actions = document.createElement('div');
+        actions.className = 'ogt2-actions';
 
+        if (capabilities.webgl2) {
           const retryButton = document.createElement('button');
           retryButton.type = 'button';
-          retryButton.className = 'ogt2-button';
+          retryButton.className = 'ogt2-button ogt2-button-primary';
           retryButton.dataset['testid'] = 'reset-file-button';
-          retryButton.textContent = 'Back to File Selection';
+          retryButton.textContent = 'Choose Another File';
           retryButton.addEventListener('click', onReset);
-
           actions.append(retryButton);
-          statusPanel.append(actions);
+        }
+
+        if (options.onOpenLegalHelp !== undefined) {
+          const helpButton = document.createElement('button');
+          helpButton.type = 'button';
+          helpButton.className = 'ogt2-button ogt2-button-subtle';
+          helpButton.dataset['testid'] = 'error-legal-help-button';
+          helpButton.textContent = 'How to obtain GT2.VOL legally';
+          helpButton.addEventListener('click', onOpenLegalHelpClick);
+          actions.append(helpButton);
+        }
+
+        if (actions.childElementCount > 0) {
+          alertBox.append(actions);
+        }
+
+        statusPanel.append(alertBox);
+        if (alertBox.isConnected) {
+          alertBox.focus({ preventScroll: true });
         }
         break;
       }
@@ -667,6 +743,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
       inspectorTracksBtn.removeEventListener('click', onInspectorTracksClick);
       inspectorDriveBtn.removeEventListener('click', onInspectorDriveClick);
       selectButton.removeEventListener('click', onSelectButtonClick);
+      legalHelpButton.removeEventListener('click', onOpenLegalHelpClick);
       reopenButton.removeEventListener('click', onReopenButtonClick);
       keyBindingsButton.removeEventListener('click', onOpenKeyBindingsClick);
       resetSettingsButton.removeEventListener('click', onResetSettingsButtonClick);

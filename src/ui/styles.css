@@ -3396,3 +3396,147 @@ body {
     justify-content: flex-start;
   }
 }
+
+/* ----- M12.5 Accessibility, Error States, Variant Warning & Legal-File Help Modal -------------- */
+
+.ogt2-dropzone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.ogt2-dropzone-actions .ogt2-button {
+  margin-top: 0;
+}
+
+.ogt2-error-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  background: rgba(127, 29, 29, 0.24);
+  outline: none;
+}
+
+.ogt2-error-box:focus-visible {
+  box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.45);
+}
+
+.ogt2-error-subheading {
+  margin: 4px 0 0;
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--ogt2-text);
+}
+
+.ogt2-error-guidance {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  color: var(--ogt2-text);
+}
+
+.ogt2-error-detail {
+  margin: 0;
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  font-size: 0.76rem;
+  line-height: 1.4;
+  color: var(--ogt2-muted);
+  word-break: break-word;
+}
+
+.ogt2-troubleshoot-list {
+  margin: 2px 0 4px;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--ogt2-text);
+}
+
+.ogt2-variant-banner {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(250, 204, 21, 0.55);
+  background: rgba(113, 63, 18, 0.3);
+  color: #fef08a;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ogt2-variant-banner-title {
+  margin: 0;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: #fde047;
+}
+
+.ogt2-variant-banner-text {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: #fef9c3;
+}
+
+.ogt2-help-dialog {
+  max-width: 640px;
+}
+
+.ogt2-help-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 4px;
+}
+
+.ogt2-help-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.ogt2-help-section-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.ogt2-help-text {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.ogt2-help-steps {
+  margin: 2px 0 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+
+.ogt2-help-footer-note {
+  font-size: 0.76rem;
+  color: var(--ogt2-muted);
+}

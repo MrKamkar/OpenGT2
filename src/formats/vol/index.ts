@@ -3,6 +3,21 @@ export { parseVolOffsets, splitOffset, type SplitOffset } from './offsets';
 export { resolveVolSizes, type VolEntriesResult } from './sizes';
 export { computeTocBounds, parseVolToc, type RawTocEntry, type VolTocBounds } from './toc';
 export { buildVolTree, type ResolvedTocEntry } from './tree';
+export {
+  KNOWN_VOL_VARIANTS,
+  VERIFIED_PAL_MULTI5_ENTRY_COUNT,
+  VERIFIED_PAL_MULTI5_FILE_COUNT,
+  classifyVolVariant,
+  describeVolVariant,
+  detectVolVariant,
+  isConservativeVolVariant,
+  type KnownVolVariantId,
+  type KnownVolVariantSpec,
+  type VolVariantClassification,
+  type VolVariantConfidence,
+  type VolVariantDetectionInput,
+  type VolVariantId,
+} from './variant';
 export { VolReader, type VolReaderOpenOptions } from './VolReader';
 export {
   VOL_FLAG_DIRECTORY,

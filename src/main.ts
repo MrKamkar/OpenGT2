@@ -14,6 +14,7 @@ import {
   isDebugMode,
 } from './core/input';
 import { findGtdbEntries, pairGtdbRegionVariants } from './formats/gtdb';
+import { isConservativeVolVariant } from './formats/vol';
 import {
   CarViewerSession,
   DriveSession,
@@ -41,9 +42,10 @@ import {
 } from './ui/trackViewer';
 import { type DriveViewHandle, installDriveDebugHook, mountDriveView } from './ui/drive';
 import { extractFileMeta, mountFileLoaderScreen } from './ui/fileLoaderScreen';
+import { mountLegalHelpModal } from './ui/legalHelpModal';
 import { mountKeyBindingsModal } from './ui/settings';
 import { type ArchivePanelHandle, mountArchivePanel } from './ui/explorer/explorerView';
-import { describeVolOpenError, loadAllVolEntries } from './app/volArchiveSession';
+import { diagnoseVolOpenError, loadAllVolEntries } from './app/volArchiveSession';
 import { createHealthWorker } from './workers/createHealthWorker';
 import { createImageDecoderWorker } from './workers/createImageDecoderWorker';
 import { createScannerWorker } from './workers/createScannerWorker';
@@ -336,7 +338,7 @@ export function initApp(): void {
     try {
       client = new VolReaderRpcClient(createVolReaderWorker());
     } catch (error: unknown) {
-      panel.showError(describeVolOpenError(error));
+      panel.showError(diagnoseVolOpenError(error));
       return;
     }
     volSession = client;
@@ -431,10 +433,15 @@ export function initApp(): void {
         });
         assetRepository = repo;
 
+        const conservativeMode = isConservativeVolVariant(info.variant);
         const canViewCars =
-          glContext !== null && carVariants.length > 0 && repo.carAssetIndex.indexedBodyCount > 0;
-        const canViewTracks = glContext !== null && repo.trackAssetIndex.trackCount > 0;
-        const canDrive = canViewCars && canViewTracks;
+          !conservativeMode &&
+          glContext !== null &&
+          carVariants.length > 0 &&
+          repo.carAssetIndex.indexedBodyCount > 0;
+        const canViewTracks =
+          !conservativeMode && glContext !== null && repo.trackAssetIndex.trackCount > 0;
+        const canDrive = !conservativeMode && canViewCars && canViewTracks;
 
         const currentPrefs = localStore.loadPreferences();
 
@@ -649,7 +656,7 @@ export function initApp(): void {
           return;
         }
         closeVolSession();
-        panel.showError(describeVolOpenError(error));
+        panel.showError(diagnoseVolOpenError(error));
       });
   };
 
@@ -766,6 +773,9 @@ export function initApp(): void {
     onOpenKeyBindings(): void {
       keyBindingsModal.open('race');
     },
+    onOpenLegalHelp(): void {
+      legalHelpModal.open();
+    },
     onResetSettings: resetPreferencesOnly,
     async onClearData(): Promise<void> {
       await Promise.all([idbCache.clear(), fileHandleStore.clearHandle(), ghostStore.clear()]);
@@ -840,6 +850,10 @@ export function initApp(): void {
     onVisibilityChange(_visible: boolean, state): void {
       screen.setWide(state === 'ready');
     },
+    onChooseAnotherFile: resetLoadedArchive,
+    onOpenLegalHelp(): void {
+      legalHelpModal.open();
+    },
   });
 
   if (capabilities.showOpenFilePicker) {
@@ -869,18 +883,35 @@ export function initApp(): void {
     canvas,
   });
 
+  let keyBindingsOpen = false;
+  let legalHelpOpen = false;
+
+  const syncModalInputSuspension = (): void => {
+    const anyModalOpen = keyBindingsOpen || legalHelpOpen;
+    domInputBridge.setSuspended(anyModalOpen);
+    if (!anyModalOpen && (hasActiveViewer || hasActiveTrackViewer || hasActiveDrive)) {
+      const viewMode = root.dataset['viewMode'];
+      if (viewMode === 'viewer' || viewMode === 'tracks' || viewMode === 'drive') {
+        canvas.focus({ preventScroll: true });
+      }
+    }
+  };
+
   const keyBindingsModal = mountKeyBindingsModal({
     container: root,
     inputManager,
     localStore,
     onOpenChange(isOpen: boolean): void {
-      domInputBridge.setSuspended(isOpen);
-      if (!isOpen && (hasActiveViewer || hasActiveTrackViewer || hasActiveDrive)) {
-        const viewMode = root.dataset['viewMode'];
-        if (viewMode === 'viewer' || viewMode === 'tracks' || viewMode === 'drive') {
-          canvas.focus({ preventScroll: true });
-        }
-      }
+      keyBindingsOpen = isOpen;
+      syncModalInputSuspension();
+    },
+  });
+
+  const legalHelpModal = mountLegalHelpModal({
+    container: root,
+    onOpenChange(isOpen: boolean): void {
+      legalHelpOpen = isOpen;
+      syncModalInputSuspension();
     },
   });
   startInputUpdateLoop(

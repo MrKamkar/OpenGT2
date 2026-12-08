@@ -1,4 +1,4 @@
-import { isAbortLikeError } from '../../app/volArchiveSession';
+import { isAbortLikeError, type VolOpenErrorDiagnosis } from '../../app/volArchiveSession';
 import {
   findGtdbEntries,
   pairGtdbRegionVariants,
@@ -7,7 +7,12 @@ import {
   REGISTRY_HEAD_PROBE_BYTES,
   classifyFile,
 } from '../../formats/registry';
-import type { VolEntry, VolInfo } from '../../formats/vol';
+import {
+  describeVolVariant,
+  isConservativeVolVariant,
+  type VolEntry,
+  type VolInfo,
+} from '../../formats/vol';
 import { parseHexHash } from '../../tools/hexview';
 import {
   type CarCatalogPanelHandle,
@@ -71,7 +76,7 @@ export interface ArchiveExplorerSource extends HexDataSource {
 
 export interface ArchivePanelHandle {
   showLoading(fileName: string): void;
-  showError(message: string): void;
+  showError(error: string | VolOpenErrorDiagnosis): void;
   showArchive(info: VolInfo, entries: readonly VolEntry[], source: ArchiveExplorerSource): void;
   clear(): void;
   dispose(): void;
@@ -81,6 +86,10 @@ export interface ArchivePanelOptions {
   readonly container: HTMLElement;
   /** Invoked whenever the panel switches between empty and non-empty content. */
   readonly onVisibilityChange?: (visible: boolean, state: ArchivePanelState) => void;
+  /** Invoked when the user clicks "Choose Another File" from an archive error state (`M12.5`). */
+  readonly onChooseAnotherFile?: () => void;
+  /** Invoked when the user clicks "How to obtain GT2.VOL legally" from an archive error state (`M12.5`). */
+  readonly onOpenLegalHelp?: () => void;
 }
 
 export type ArchivePanelState = 'empty' | 'loading' | 'error' | 'ready';
@@ -159,10 +168,33 @@ function mountExplorer(
     actionBusy = null;
   };
 
+  // ----- Unknown Variant Conservative-Mode Banner (§4.5 / M12.5) -------------------------------
+  const conservativeMode = isConservativeVolVariant(info.variant);
+  let variantBanner: HTMLElement | null = null;
+  if (conservativeMode) {
+    variantBanner = el('aside', 'ogt2-variant-banner');
+    variantBanner.dataset['testid'] = 'vol-variant-warning';
+    variantBanner.setAttribute('role', 'status');
+    variantBanner.setAttribute('aria-live', 'polite');
+
+    const bannerTitle = el(
+      'p',
+      'ogt2-variant-banner-title',
+      'Unrecognized GT2.VOL Variant — Conservative Mode Active',
+    );
+    const bannerBody = el(
+      'p',
+      'ogt2-variant-banner-text',
+      'This archive does not match a verified Gran Turismo 2 disc layout. File Explorer and Research Tools (Hex View, Signature Scanner, Entropy/Stride Analyzer, Struct View, Blind Image, Evidence Pack) remain fully available, while unverified 3D Car/Track/Drive modes remain guarded.',
+    );
+    variantBanner.append(bannerTitle, bannerBody);
+  }
+
   // ----- Summary -------------------------------------------------------------------------------
   const summary = el('div', 'ogt2-archive-summary');
   summary.dataset['testid'] = 'archive-summary';
   const summaryList = el('dl', 'ogt2-meta-list ogt2-archive-meta');
+  appendMetaRow(summaryList, 'Variant', describeVolVariant(info.variant), 'vol-variant');
   appendMetaRow(summaryList, 'Files (header)', String(info.fileCount), 'vol-file-count');
   appendMetaRow(summaryList, 'TOC entries (header)', String(info.entryCount), 'vol-entry-count');
   appendMetaRow(summaryList, 'Listed files', String(index.fileCount), 'vol-listed-files');
@@ -368,8 +400,14 @@ function mountExplorer(
       switchArchiveTab?.('cars');
     });
 
+    if (variantBanner !== null) {
+      host.append(variantBanner);
+    }
     host.append(summary, tabBar, layout, carCatalogMount);
   } else {
+    if (variantBanner !== null) {
+      host.append(variantBanner);
+    }
     host.append(summary, layout);
   }
 
@@ -1046,12 +1084,71 @@ export function mountArchivePanel(options: ArchivePanelOptions): ArchivePanelHan
       text.dataset['testid'] = 'archive-loading';
       panel.append(el('h2', 'ogt2-status-title', 'VOL Explorer'), text);
     },
-    showError(message: string): void {
+    showError(error: string | VolOpenErrorDiagnosis): void {
       reset('error');
-      const text = el('p', 'ogt2-error-message', message);
-      text.dataset['testid'] = 'archive-error';
-      text.setAttribute('role', 'alert');
-      panel.append(el('h2', 'ogt2-status-title ogt2-status-error', 'Unable to Open Archive'), text);
+      const diagnosis: VolOpenErrorDiagnosis =
+        typeof error === 'string'
+          ? {
+              category: 'Unknown',
+              title: 'Unable to Open Archive',
+              summary: error,
+              detail: null,
+              guidance: 'Verify that you selected an unmodified GT2.VOL archive and try again.',
+            }
+          : error;
+
+      const alertBox = el('div', 'ogt2-error-box');
+      alertBox.setAttribute('role', 'alert');
+      alertBox.setAttribute('aria-live', 'assertive');
+      alertBox.tabIndex = -1;
+      alertBox.dataset['errorCategory'] = diagnosis.category;
+
+      const heading = el('h2', 'ogt2-status-title ogt2-status-error', diagnosis.title);
+      const summaryText = el('p', 'ogt2-error-message', diagnosis.summary);
+      summaryText.dataset['testid'] = 'archive-error';
+
+      const guidanceText = el('p', 'ogt2-error-guidance', diagnosis.guidance);
+      guidanceText.dataset['testid'] = 'archive-error-guidance';
+
+      alertBox.append(heading, summaryText, guidanceText);
+
+      if (
+        diagnosis.detail !== null &&
+        diagnosis.detail.length > 0 &&
+        !diagnosis.summary.includes(diagnosis.detail)
+      ) {
+        const detailText = el('p', 'ogt2-error-detail', `Details: ${diagnosis.detail}`);
+        detailText.dataset['testid'] = 'archive-error-detail';
+        alertBox.append(detailText);
+      }
+
+      const actions = el('div', 'ogt2-actions');
+      if (options.onChooseAnotherFile !== undefined) {
+        const retryBtn = el('button', 'ogt2-button ogt2-button-primary', 'Choose Another File');
+        retryBtn.type = 'button';
+        retryBtn.dataset['testid'] = 'archive-error-retry';
+        retryBtn.addEventListener('click', () => {
+          options.onChooseAnotherFile?.();
+        });
+        actions.append(retryBtn);
+      }
+      if (options.onOpenLegalHelp !== undefined) {
+        const helpBtn = el('button', 'ogt2-button ogt2-button-subtle', 'How to obtain GT2.VOL legally');
+        helpBtn.type = 'button';
+        helpBtn.dataset['testid'] = 'archive-error-help';
+        helpBtn.addEventListener('click', () => {
+          options.onOpenLegalHelp?.();
+        });
+        actions.append(helpBtn);
+      }
+      if (actions.childElementCount > 0) {
+        alertBox.append(actions);
+      }
+
+      panel.append(alertBox);
+      if (alertBox.isConnected) {
+        alertBox.focus({ preventScroll: true });
+      }
     },
     showArchive(info: VolInfo, entries: readonly VolEntry[], source: ArchiveExplorerSource): void {
       reset('ready');
