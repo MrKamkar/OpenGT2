@@ -100,6 +100,22 @@ TOC entries appear in directory-grouped "first encounter" order:
     - `5` `.dat` containers (`37.55–46.83 MB` compressed) holding `16,914` individual gzip members indexed via `5` `.idx` tables (`3,379–3,386` per file; previously counted as `12,658` in M4.1 because `node:zlib` concatenated adjacent members with `tail === 0`), padded to 4-byte boundaries (`tail = raw & 3`), every member starting with `47 4D 03 00` (`"GM\x03\x00"`) (**E3**).
     - `2` extensionless containers (`116,736 B` and `118,784 B` compressed) holding `12` sequential gzip members each (`24` total), zero-padded to 2048-byte sector boundaries, every member being a valid 16-bpp PS1 TIM image (`10 00 00 00 02 00 00 00`).
 
+### 8. Known `GT2.VOL` Variants (`src/formats/vol/variant.ts`, ROADMAP §4.5 / M12.6)
+
+`VolReader.open()` classifies opened `GTFS` archives solely from header counts and TOC layout (never loading the archive into RAM). Recognized variants enable full 3D/DB features; unrecognized variants activate **conservative mode** (File Explorer & Research Tools active, non-blocking UI warning banner shown, unverified 3D views guarded).
+
+| Variant ID | Region / Disc Type | Header `files` / `totalEntries` | Database Prefix Pattern (`carparam/`) | Runtime Mode / Status | Confidence |
+| --- | --- | --- | --- | --- | --- |
+| `gt2-sim-pal-multi5` | PAL Multi-5 — Simulation Mode (Disc 2, `488,241,152 B`) | `11,581` / `11,620` (`11,578` files, `21` dirs) | `eng_`, `fra_`, `ger_`, `ita_`, `spa_`, `usa_`, `(none)` `gtmode_data.dat.gz` + `unistrdb.dat.gz` | Verified full support (Explorer, DB, Car/Track 3D, Drive, Audio) | **E3** |
+| `gt2-sim-pal` | PAL — Simulation Mode (Disc 2, structural match) | varies by revision (unverified exact counts) | `(eng\|fra\|ger\|ita\|spa)_gtmode_data.dat*` + matching `unistrdb.dat*` + `carobj/` + `crsobj/` | Full support via dynamic TOC/DB discovery | **E2** |
+| `gt2-sim-ntsc-u` | NTSC-U (North America) — Simulation Mode (Disc 2) | varies by revision (`v1.0`/`v1.1`/`v1.2`, unverified locally) | `usa_gtmode_data.dat*` + `usa_unistrdb.dat*` + `carobj/` + `crsobj/` | Full support via dynamic TOC/DB discovery | **E2** |
+| `gt2-sim-ntsc-j` | NTSC-J (Japan) — Simulation Mode (Disc 2) | varies by revision (unverified locally) | Unprefixed `gtmode_data.dat*` + `(jpn_)?unistrdb.dat*` + `carobj/` + `crsobj/` | Full support via dynamic TOC/DB discovery | **E2** |
+| `gt2-arcade` | PAL / NTSC — Arcade Mode (Disc 1) | varies by region (unverified locally) | `(<region>_)?arcade_data.dat*` (no `gtmode_data`) + `carobj/` + `crsobj/` | Explorer + Track/Asset inspection (no GT Mode car DB) | **E2** |
+| `unknown` | Custom, trimmed, demo, or unrecognized `GTFS` archive | any valid `GTFS` counts | Does not match a verified GT2 Simulation/Arcade TOC profile | **Conservative mode** (Explorer & Research Tools; non-blocking warning; 3D auto-launch guarded) | **E0** |
+| *(unsupported)* `GT2K` | GT2000 / prototype big-endian archive (`"GT2K"`) | N/A (rejected by `GTFS` header check) | N/A | Rejected with `VolError.BadMagic` (deferred to Backlog) | **E1** |
+
+- **Regression coverage (`tests/unit/volVariantsRegression.test.ts`):** Verifies `gt2-sim-pal-multi5` against `local_assets/GT2.VOL` when present locally (skipped cleanly in CI when absent) alongside synthetic fixtures for PAL, NTSC-U, NTSC-J, Arcade, unknown/custom conservative mode, and 7 corrupt/truncated/`GT2K` header error paths.
+
 ---
 
 ## Formaty obrazów w GT2.VOL
