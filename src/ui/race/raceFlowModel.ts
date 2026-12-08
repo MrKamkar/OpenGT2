@@ -462,7 +462,7 @@ export class RaceFlowController {
       track,
       paintIndex: this.paintIndex,
       sessionMode: this.sessionMode,
-      ghostEnabled: this.ghostEnabled && track.hasGhost,
+      ghostEnabled: this.ghostEnabled,
       transmissionMode: this.transmissionMode,
     };
   }

@@ -1256,8 +1256,12 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
               lengthMeters: courseSummary.totalLengthMeters,
             }
           : {}),
-        hasGhost: snapshot.ghostAvailable,
-        ghostBestLapSec: snapshot.ghostBestLapTimeSec,
+        ...(!snapshot.loading
+          ? {
+              hasGhost: snapshot.ghostAvailable,
+              ghostBestLapSec: snapshot.ghostBestLapTimeSec,
+            }
+          : {}),
       });
     }
 

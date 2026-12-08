@@ -681,6 +681,7 @@ export function initApp(): void {
     },
     async onClearData(): Promise<void> {
       await Promise.all([idbCache.clear(), fileHandleStore.clearHandle(), ghostStore.clear()]);
+      await driveSession?.loadGhostRecording(null);
       localStore.clearAll();
       audioMixer.setMasterVolume(DEFAULT_USER_PREFERENCES.audioMasterVolume);
       audioMixer.setSfxVolume(DEFAULT_USER_PREFERENCES.audioSfxVolume);

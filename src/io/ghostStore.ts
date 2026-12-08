@@ -494,11 +494,12 @@ export class GhostStore {
 
   public async listGhostSummaries(volFingerprint?: string): Promise<readonly GhostSummary[]> {
     return this.enqueue(async () => {
+      const normFp = volFingerprint?.trim();
       const all = await this.backend.listAll();
       const filtered = all.filter(
         (item) =>
           item.version === GHOST_FORMAT_VERSION &&
-          (volFingerprint === undefined || item.volFingerprint === volFingerprint),
+          (normFp === undefined || item.volFingerprint.trim() === normFp),
       );
       filtered.sort((a, b) => a.trackId.localeCompare(b.trackId));
       return filtered;

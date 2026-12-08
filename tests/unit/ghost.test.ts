@@ -40,6 +40,10 @@ import {
 import {
   DriveRenderer,
   DriveSession,
+  type DriveLapCompletedEvent,
+  type DriveRenderOptions,
+  type DriveSessionSnapshot,
+  type DriveTelemetrySnapshot,
   EMPTY_GPU_RESOURCE_COUNTS,
   type GlCanvasTarget,
   GlContext,
@@ -837,6 +841,10 @@ describe('M10.6 — GhostStore Persistence, Fallback & Clear', () => {
     const listVol1 = await store.listGhostSummaries('vol-1');
     expect(listVol1.map((s) => s.trackId)).toEqual(['track_a', 'track_b']);
     expect(listVol1[0]?.bestLapTimeSec).toBe(61.25);
+    expect((await store.listGhostSummaries('  vol-1  ')).map((s) => s.trackId)).toEqual([
+      'track_a',
+      'track_b',
+    ]);
 
     await store.deleteGhost('vol-1', 'track_b');
     expect(await store.hasGhost('vol-1', 'track_b')).toBe(false);
@@ -970,6 +978,369 @@ describe('M10.6 — DriveRenderer & DriveSession Translucent Ghost Playback & 0 
     session.setGhostEnabled(false);
     expect(session.getTelemetry().race.ghostActive).toBe(false);
     session.setGhostEnabled(true);
+    expect(session.getTelemetry().race.ghostActive).toBe(true);
+
+    session.dispose();
+    expect(session.getGpuResourceCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+    expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+  });
+
+  it('activates saved ghost immediately after Lap 1 for Lap 2+, KeyR reset, Ghost On/Off, Time Trial re-entry, and HD/PS1 rendering with 0 GPU leaks (M10.9)', async () => {
+    const harness = createDriveGlHarness();
+    const carModel = makeTestCarModel();
+    const baseTrack = makeTestTrackModel();
+    const ovalTrack: TrackModel = {
+      ...baseTrack,
+      collision: createFlatOvalCollisionMesh(),
+      startGrid: [
+        { position: { x: 0, y: 0, z: 0 }, forward: { x: 0, y: 0, z: -1 }, up: { x: 0, y: 1, z: 0 } },
+      ],
+      checkpoints: [
+        { point: { x: 0, y: 0, z: 5 }, normal: { x: 0, y: 0, z: -1 }, width: 240 },
+        { point: { x: -45, y: 0, z: -20 }, normal: { x: 0, y: 0, z: 1 }, width: 240 },
+      ],
+    };
+    const carEntry = createTestCarEntry(99);
+
+    const volInfo: VolInfo = {
+      fingerprint: 'm109-vol-fp',
+      fileCount: 4,
+      entryCount: 5,
+      warnings: [],
+      variant: 'synthetic',
+    };
+    const entries: VolEntry[] = [
+      { path: 'carobj/tcar0.cdo.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/tcar0.cdp.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/oval_m109.tro.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/oval_m109.trp.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+    ];
+    const repo = new AssetRepository({
+      volInfo,
+      entries,
+      backend: {
+        list: async () => entries,
+        read: async () => new Uint8Array(0),
+        readDecompressed: async () => new Uint8Array(0),
+        loadCarResources: async () => ({ carModel }),
+        loadTrackResources: async () => ({ trackModel: ovalTrack }),
+      },
+    });
+
+    const ghostStore = new GhostStore({ backend: createMemoryGhostBackend() });
+    const inputManager = new InputManager({ initialContext: 'race' });
+
+    const renderedGhostPositions: { x: number; y: number; z: number }[] = [];
+    const stateHistory: DriveSessionSnapshot[] = [];
+    const lapEvents: DriveLapCompletedEvent[] = [];
+    const telemetryHistory: DriveTelemetrySnapshot[] = [];
+
+    const session = new DriveSession({
+      glContext: harness.glContext,
+      gl: harness.gl,
+      inputManager,
+      assetRepository: repo,
+      ghostStore,
+      initialMode: 'hd',
+      initialSessionMode: 'time-trial',
+      onStateChange: (snap) => stateHistory.push(snap),
+      onTelemetryUpdate: (tel) => telemetryHistory.push(tel),
+      onLapCompleted: (ev) => lapEvents.push(ev),
+      rendererFactory: (gl, opts) => {
+        const inner = new DriveRenderer(gl, opts);
+        const origRender = inner.render.bind(inner);
+        inner.render = (camera, carPose, comHeight, w, h, options?: DriveRenderOptions) => {
+          if (options?.ghost !== undefined) {
+            renderedGhostPositions.push({ ...options.ghost.pose.position });
+          }
+          return origRender(camera, carPose, comHeight, w, h, options);
+        };
+        return inner;
+      },
+    });
+
+    session.start();
+    const ok = await session.loadSession({
+      carEntry,
+      bodyCode: 'tcar0',
+      trackStem: 'oval_m109',
+      colorSlotIndex: 0,
+    });
+    expect(ok).toBe(true);
+    await session.waitForGhostReady();
+
+    expect(session.getSnapshot().ghostAvailable).toBe(false);
+    expect(session.getSnapshot().ghostBestLapTimeSec).toBeNull();
+    expect(renderedGhostPositions.length).toBe(0);
+
+    // Helper: drive a complete valid lap using real InputManager KeyboardEvent.code keys (W + A left-turn oval).
+    const driveOneLap = (maxFrames = 2400, steerDelayFrames = 120): boolean => {
+      const startCompleted = session.getTelemetry().race.completedLaps;
+      inputManager.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+      if (steerDelayFrames === 0) {
+        inputManager.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+      }
+      for (let f = 0; f < maxFrames; f += 1) {
+        if (steerDelayFrames > 0 && f === steerDelayFrames) {
+          inputManager.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+        }
+        session.stepFrame(1 / 60);
+        if (session.getTelemetry().race.completedLaps > startCompleted) {
+          inputManager.releaseAll();
+          return true;
+        }
+      }
+      inputManager.releaseAll();
+      return false;
+    };
+
+    // 1. Complete valid standing-start Lap 1 -> ghost persists & activates IMMEDIATELY for UI + Lap 2.
+    expect(driveOneLap(2400)).toBe(true);
+    await session.waitForGhostReady();
+
+    expect(session.getTelemetry().race.shortcutCount).toBe(0);
+    expect(lapEvents.length).toBe(1);
+    expect(lapEvents[0]?.ghostSaved).toBe(true);
+    expect(await ghostStore.hasGhost(volInfo.fingerprint, 'oval_m109')).toBe(true);
+
+    const savedSummary = await ghostStore.getGhostSummary(volInfo.fingerprint, 'oval_m109');
+    expect(savedSummary).not.toBeNull();
+    expect(savedSummary!.bestLapTimeSec).toBeCloseTo(lapEvents[0]!.lapTimeSec, 5);
+
+    const postLap1Snap = session.getSnapshot();
+    expect(postLap1Snap.ghostAvailable).toBe(true);
+    expect(postLap1Snap.ghostBestLapTimeSec).toBeCloseTo(lapEvents[0]!.lapTimeSec, 5);
+    expect(postLap1Snap.ghostSavedThisSession).toBe(true);
+    expect(stateHistory[stateHistory.length - 1]?.ghostAvailable).toBe(true);
+    const latestTelemetry = telemetryHistory[telemetryHistory.length - 1];
+    expect(latestTelemetry?.race.ghostActive).toBe(true);
+    expect(latestTelemetry?.race.ghostSavedThisSession).toBe(true);
+
+    // 2. Continue onto Lap 2: ghost spawns at start pose, moves forward, and draws translucently in HD & PS1.
+    // Verify PS1 translucent ghost draw call right at Lap 2 entry while ghost is ahead in the camera frustum.
+    harness.blendEnableCalls.length = 0;
+    harness.blendColorAlphas.length = 0;
+    harness.depthMaskCalls.length = 0;
+    session.setRenderMode('ps1');
+    session.stepFrame(1 / 60);
+    expect(harness.blendEnableCalls).toContain(1);
+    expect(harness.blendEnableCalls[harness.blendEnableCalls.length - 1]).toBe(0);
+    expect(harness.blendColorAlphas.some((a) => a > 0.3 && a < 0.7)).toBe(true);
+    expect(harness.depthMaskCalls).toContain(false);
+    expect(harness.depthMaskCalls[harness.depthMaskCalls.length - 1]).toBe(true);
+    session.setRenderMode('hd');
+
+    renderedGhostPositions.length = 0;
+    harness.blendEnableCalls.length = 0;
+    harness.blendColorAlphas.length = 0;
+    harness.depthMaskCalls.length = 0;
+
+    for (let f = 0; f < 120; f += 1) {
+      session.stepFrame(1 / 60);
+    }
+    expect(renderedGhostPositions.length).toBeGreaterThanOrEqual(120);
+    const lap2Start = renderedGhostPositions[0]!;
+    const lap2End = renderedGhostPositions[renderedGhostPositions.length - 1]!;
+    const lap2GhostDist = Math.hypot(lap2End.x - lap2Start.x, lap2End.z - lap2Start.z);
+    expect(lap2GhostDist).toBeGreaterThan(5.0);
+    expect(harness.blendEnableCalls).toContain(1);
+    expect(harness.blendEnableCalls[harness.blendEnableCalls.length - 1]).toBe(0);
+    expect(harness.blendColorAlphas.some((a) => a > 0.3 && a < 0.7)).toBe(true);
+    expect(harness.depthMaskCalls).toContain(false);
+    expect(harness.depthMaskCalls[harness.depthMaskCalls.length - 1]).toBe(true);
+
+    // 3. Complete rolling Lap 2 -> must NOT corrupt/overwrite standing-start ghost in GhostStore, and restarts ghost.
+    const lap1TickCount = savedSummary!.tickCount;
+    expect(driveOneLap(2400, 0)).toBe(true);
+    await session.waitForGhostReady();
+    expect(lapEvents.length).toBe(2);
+    expect(lapEvents[1]?.ghostSaved).toBe(false);
+    const afterLap2Summary = await ghostStore.getGhostSummary(volInfo.fingerprint, 'oval_m109');
+    expect(afterLap2Summary?.tickCount).toBe(lap1TickCount);
+
+    // Ghost restarted back at spawnPose for Lap 3 instead of staying frozen at the end of Lap 1.
+    renderedGhostPositions.length = 0;
+    session.stepFrame(1 / 60);
+    expect(renderedGhostPositions.length).toBeGreaterThanOrEqual(1);
+    expect(Math.hypot(renderedGhostPositions[0]!.x, renderedGhostPositions[0]!.z)).toBeLessThan(1.0);
+
+    // 4. KeyR Reset -> ghost stays available & active, resets to start, and moves forward cleanly.
+    inputManager.handleKeyEvent({ type: 'keydown', code: 'KeyR', repeat: false });
+    session.stepFrame(1 / 60);
+    inputManager.handleKeyEvent({ type: 'keyup', code: 'KeyR', repeat: false });
+    await session.waitForGhostReady();
+
+    expect(session.getSnapshot().ghostAvailable).toBe(true);
+    expect(session.getSnapshot().ghostSavedThisSession).toBe(false);
+    expect(session.getTelemetry().race.ghostActive).toBe(true);
+
+    renderedGhostPositions.length = 0;
+    harness.blendEnableCalls.length = 0;
+    harness.blendColorAlphas.length = 0;
+    harness.depthMaskCalls.length = 0;
+    for (let f = 0; f < 120; f += 1) {
+      session.stepFrame(1 / 60);
+    }
+    const resetStart = renderedGhostPositions[0]!;
+    const resetEnd = renderedGhostPositions[renderedGhostPositions.length - 1]!;
+    expect(Math.hypot(resetEnd.x - resetStart.x, resetEnd.z - resetStart.z)).toBeGreaterThan(5.0);
+    expect(harness.blendEnableCalls).toContain(1);
+    expect(harness.blendEnableCalls[harness.blendEnableCalls.length - 1]).toBe(0);
+    expect(harness.blendColorAlphas.some((a) => a > 0.3 && a < 0.7)).toBe(true);
+    expect(harness.depthMaskCalls).toContain(false);
+    expect(harness.depthMaskCalls[harness.depthMaskCalls.length - 1]).toBe(true);
+
+    // Verify PS1 translucent ghost draw calls after KeyR reset too.
+    harness.blendEnableCalls.length = 0;
+    harness.depthMaskCalls.length = 0;
+    session.setRenderMode('ps1');
+    session.stepFrame(1 / 60);
+    expect(harness.blendEnableCalls).toContain(1);
+    expect(harness.blendEnableCalls[harness.blendEnableCalls.length - 1]).toBe(0);
+    expect(harness.depthMaskCalls).toContain(false);
+    expect(harness.depthMaskCalls[harness.depthMaskCalls.length - 1]).toBe(true);
+    session.setRenderMode('hd');
+
+    // 5. Toggle Ghost Off / On, re-select Time Trial, suppress in Race mode, and verify reload from GhostStore.
+    session.setGhostEnabled(false);
+    expect(session.getTelemetry().race.ghostActive).toBe(false);
+    const drawCallsGhostOff = session.getDebugStats().renderStats.drawCalls;
+
+    session.setGhostEnabled(true);
+    expect(session.getTelemetry().race.ghostActive).toBe(true);
+    const drawCallsGhostOn = session.getDebugStats().renderStats.drawCalls;
+    expect(drawCallsGhostOn).toBeGreaterThan(drawCallsGhostOff);
+
+    session.startRace({ targetLaps: 3, countdownSeconds: 3 });
+    expect(session.getTelemetry().race.ghostActive).toBe(false);
+
+    session.startTimeTrial({ ghostEnabled: true });
+    await session.waitForGhostReady();
+    expect(session.getSnapshot().ghostAvailable).toBe(true);
+    expect(session.getTelemetry().race.ghostActive).toBe(true);
+
+    // Explicitly clear in-memory ghost, then re-enter Time Trial -> automatically reloads persisted ghost from GhostStore.
+    await session.loadGhostRecording(null);
+    expect(session.getSnapshot().ghostAvailable).toBe(false);
+    session.startTimeTrial({ ghostEnabled: true });
+    await session.waitForGhostReady();
+    expect(session.getSnapshot().ghostAvailable).toBe(true);
+    expect(session.getTelemetry().race.ghostActive).toBe(true);
+
+    // Dispose -> exact 0 leaked GPU handles.
+    session.dispose();
+    expect(session.getGpuResourceCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+    expect(harness.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
+  });
+
+  it('handles immediate KeyR reset while async GhostStore.saveIfFaster is still in flight without losing the ghost (M10.9)', async () => {
+    const harness = createDriveGlHarness();
+    const carModel = makeTestCarModel();
+    const baseTrack = makeTestTrackModel();
+    const ovalTrack: TrackModel = {
+      ...baseTrack,
+      collision: createFlatOvalCollisionMesh(),
+      startGrid: [
+        { position: { x: 0, y: 0, z: 0 }, forward: { x: 0, y: 0, z: -1 }, up: { x: 0, y: 1, z: 0 } },
+      ],
+      checkpoints: [
+        { point: { x: 0, y: 0, z: 5 }, normal: { x: 0, y: 0, z: -1 }, width: 240 },
+        { point: { x: -45, y: 0, z: -20 }, normal: { x: 0, y: 0, z: 1 }, width: 240 },
+      ],
+    };
+    const carEntry = createTestCarEntry(99);
+    const volInfo: VolInfo = {
+      fingerprint: 'm109-race-fp',
+      fileCount: 4,
+      entryCount: 5,
+      warnings: [],
+      variant: 'synthetic',
+    };
+    const entries: VolEntry[] = [
+      { path: 'carobj/tcar0.cdo.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+      { path: 'carobj/tcar0.cdp.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/oval_race.tro.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+      { path: 'crsobj/oval_race.trp.gz', kind: 'file', address: 0, size: 100, unixTime: 0, isGzip: true },
+    ];
+    const repo = new AssetRepository({
+      volInfo,
+      entries,
+      backend: {
+        list: async () => entries,
+        read: async () => new Uint8Array(0),
+        readDecompressed: async () => new Uint8Array(0),
+        loadCarResources: async () => ({ carModel }),
+        loadTrackResources: async () => ({ trackModel: ovalTrack }),
+      },
+    });
+
+    // Gate backend.put() behind a deferred promise to simulate slow IndexedDB commit during immediate KeyR.
+    const innerBackend = createMemoryGhostBackend();
+    const putGate: { release: (() => void) | null } = { release: null };
+    const delayedBackend = {
+      get: (k: string) => innerBackend.get(k),
+      put: async (rec: Parameters<typeof innerBackend.put>[0]) => {
+        await new Promise<void>((resolve) => {
+          putGate.release = resolve;
+        });
+        await innerBackend.put(rec);
+      },
+      delete: (k: string) => innerBackend.delete(k),
+      clear: () => innerBackend.clear(),
+      listAll: () => innerBackend.listAll(),
+    };
+
+    const ghostStore = new GhostStore({ backend: delayedBackend });
+    const inputManager = new InputManager({ initialContext: 'race' });
+    const session = new DriveSession({
+      glContext: harness.glContext,
+      gl: harness.gl,
+      inputManager,
+      assetRepository: repo,
+      ghostStore,
+      initialMode: 'hd',
+      initialSessionMode: 'time-trial',
+      rendererFactory: (gl, opts) => new DriveRenderer(gl, opts),
+    });
+
+    session.start();
+    expect(
+      await session.loadSession({
+        carEntry,
+        bodyCode: 'tcar0',
+        trackStem: 'oval_race',
+        colorSlotIndex: 0,
+      }),
+    ).toBe(true);
+    await session.waitForGhostReady();
+
+    // Drive Lap 1 until completion triggers async saveIfFaster().
+    inputManager.handleKeyEvent({ type: 'keydown', code: 'KeyW', repeat: false });
+    let completed = false;
+    for (let f = 0; f < 2400; f += 1) {
+      if (f === 120) {
+        inputManager.handleKeyEvent({ type: 'keydown', code: 'KeyA', repeat: false });
+      }
+      session.stepFrame(1 / 60);
+      if (session.getTelemetry().race.completedLaps >= 1) {
+        completed = true;
+        break;
+      }
+    }
+    inputManager.releaseAll();
+    expect(completed).toBe(true);
+
+    // Wait one microtask so saveIfFaster reaches the gated put(), then immediately press KeyR!
+    await Promise.resolve();
+    await Promise.resolve();
+    session.resetCar();
+
+    // Release the pending IndexedDB put and await ghost readiness.
+    putGate.release?.();
+    await session.waitForGhostReady();
+
+    expect(session.getSnapshot().ghostAvailable).toBe(true);
+    expect(session.getSnapshot().ghostSavedThisSession).toBe(false);
     expect(session.getTelemetry().race.ghostActive).toBe(true);
 
     session.dispose();

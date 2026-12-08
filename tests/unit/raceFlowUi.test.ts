@@ -212,6 +212,26 @@ describe('M10.7 — Race Setup, Pause & Results Keyboard Navigation (InputManage
     expect(input.getContext()).toBe('race');
   });
 
+  it('preserves ghostEnabled preference when launching from Race Setup on a track without a saved ghost yet (M10.9)', () => {
+    const input = new InputManager({ initialContext: 'race' });
+    const flow = new RaceFlowController(input);
+    flow.setCars(createSampleCars());
+    flow.setTracks(createSampleTracks(), 'strip_beta'); // hasGhost: false
+    flow.syncExternalSelection({ sessionMode: 'time-trial', ghostEnabled: true });
+
+    flow.openSetup({ canResume: false });
+    expect(flow.getSnapshot().selectedTrack?.hasGhost).toBe(false);
+    expect(flow.getSnapshot().setupItems).not.toContain('ghost');
+
+    const cmd = flow.confirmStartSession();
+    expect(cmd?.type).toBe('start-session');
+    if (cmd?.type === 'start-session') {
+      expect(cmd.sessionMode).toBe('time-trial');
+      expect(cmd.track.stem).toBe('strip_beta');
+      expect(cmd.ghostEnabled).toBe(true);
+    }
+  });
+
   it('releases all held keys cleanly across menu <-> race transitions so throttle/steer never stick', () => {
     const input = new InputManager({ initialContext: 'race' });
     const flow = new RaceFlowController(input);

@@ -529,12 +529,16 @@ export class DriveSession {
   private activeOpponentLoadPromise: Promise<void> | null = null;
   private ghostEnabled = true;
   private ghostRecorder: GhostRecorder | null = null;
+  private ghostRecorderStandingLapActive = false;
   private ghostRuntime: GhostPlaybackRuntime | null = null;
   private lastRecordedGhost: GhostRecording | null = null;
   private ghostSavedThisSession = false;
   private ghostLoadGeneration = 0;
+  private ghostClearGeneration = 0;
+  private resetGeneration = 0;
   private activeGhostAbort: AbortController | null = null;
-  private activeGhostLoadPromise: Promise<void> | null = null;
+  private readonly pendingGhostOps = new Set<Promise<void>>();
+  private savedGhostLoadInFlightForGen: number | null = null;
   private carImpactSfxCooldownSec = 0;
   private engineAudio: EngineAudio | null = null;
   private vehicleSfx: VehicleSfx | null = null;
@@ -859,6 +863,7 @@ export class DriveSession {
     if (this.disposed || this.simulation === null) {
       return;
     }
+    this.resetGeneration += 1;
     const targetPlayerPose =
       this.sessionMode === 'race' && this.playerGridPose !== null
         ? this.playerGridPose
@@ -876,6 +881,15 @@ export class DriveSession {
     this.carImpactSfxCooldownSec = 0;
     this.ghostSavedThisSession = false;
     this.resetGhostRecorderAndPlayer();
+    if (this.sessionMode !== 'race') {
+      if (this.ghostRuntime !== null) {
+        if (this.ghostEnabled && this.renderer !== null && !this.renderer.hasGhostCar()) {
+          this.syncGhostSlotToRenderer();
+        }
+      } else {
+        this.ensureSavedGhostLoaded();
+      }
+    }
     this.resetRaceTrackers(targetPlayerPose.position, this.sessionMode === 'race');
     this.inputManager.releaseAll();
     this.camera.snapToPose(this.simulation.getPose());
@@ -897,9 +911,15 @@ export class DriveSession {
       return;
     }
     this.ghostEnabled = enabled;
-    if (enabled && this.ghostRuntime !== null) {
-      this.syncGhostSlotToRenderer();
-    } else if (!enabled) {
+    if (enabled) {
+      if (this.ghostRuntime !== null) {
+        if (this.sessionMode !== 'race') {
+          this.syncGhostSlotToRenderer();
+        }
+      } else {
+        this.ensureSavedGhostLoaded();
+      }
+    } else {
       this.renderer?.clearGhostCar();
     }
     this.renderCurrentFrame();
@@ -917,8 +937,8 @@ export class DriveSession {
   }
 
   public async waitForGhostReady(): Promise<void> {
-    if (this.activeGhostLoadPromise !== null) {
-      await this.activeGhostLoadPromise;
+    while (this.pendingGhostOps.size > 0) {
+      await Promise.all(Array.from(this.pendingGhostOps));
     }
   }
 
@@ -951,6 +971,7 @@ export class DriveSession {
     this.ghostLoadGeneration += 1;
     const ghostGen = this.ghostLoadGeneration;
     const loadGen = this.loadGeneration;
+    const clearGen = this.ghostClearGeneration;
     if (this.activeGhostAbort !== null) {
       this.activeGhostAbort.abort('Superseded by newer ghost load');
     }
@@ -988,7 +1009,8 @@ export class DriveSession {
           if (
             this.disposed ||
             ghostGen !== this.ghostLoadGeneration ||
-            loadGen !== this.loadGeneration
+            loadGen !== this.loadGeneration ||
+            clearGen !== this.ghostClearGeneration
           ) {
             return;
           }
@@ -1008,7 +1030,8 @@ export class DriveSession {
               if (
                 this.disposed ||
                 ghostGen !== this.ghostLoadGeneration ||
-                loadGen !== this.loadGeneration
+                loadGen !== this.loadGeneration ||
+                clearGen !== this.ghostClearGeneration
               ) {
                 return;
               }
@@ -1021,6 +1044,7 @@ export class DriveSession {
           this.disposed ||
           ghostGen !== this.ghostLoadGeneration ||
           loadGen !== this.loadGeneration ||
+          clearGen !== this.ghostClearGeneration ||
           carModel === null ||
           spec === null
         ) {
@@ -1045,8 +1069,10 @@ export class DriveSession {
           spec,
           simulation: ghostSim,
         };
-        if (this.ghostEnabled) {
+        if (this.ghostEnabled && this.sessionMode !== 'race') {
           this.syncGhostSlotToRenderer();
+        } else {
+          this.renderer?.clearGhostCar();
         }
         loadedOk = true;
         this.renderCurrentFrame();
@@ -1062,13 +1088,9 @@ export class DriveSession {
       if (this.activeGhostAbort === controller) {
         this.activeGhostAbort = null;
       }
-      if (this.activeGhostLoadPromise === task) {
-        this.activeGhostLoadPromise = null;
-      }
     });
 
-    this.activeGhostLoadPromise = task;
-    await task;
+    await this.trackGhostOp(task);
     return loadedOk;
   }
 
@@ -1130,6 +1152,7 @@ export class DriveSession {
     if (options?.ghostEnabled !== undefined) {
       this.ghostEnabled = options.ghostEnabled;
     }
+    this.resetGeneration += 1;
     this.sessionMode = 'time-trial';
     this.clearAiOpponents();
     this.ghostSavedThisSession = false;
@@ -1145,10 +1168,17 @@ export class DriveSession {
       this.camera.snapToPose(this.simulation.getPose());
       this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, false);
       this.resetGhostRecorderAndPlayer();
-      if (this.ghostEnabled && this.ghostRuntime !== null) {
-        this.syncGhostSlotToRenderer();
-      } else if (!this.ghostEnabled) {
-        this.renderer?.clearGhostCar();
+      if (this.ghostRuntime !== null) {
+        if (this.ghostEnabled) {
+          this.syncGhostSlotToRenderer();
+        } else {
+          this.renderer?.clearGhostCar();
+        }
+      } else {
+        if (!this.ghostEnabled) {
+          this.renderer?.clearGhostCar();
+        }
+        this.ensureSavedGhostLoaded();
       }
       this.renderCurrentFrame();
     } else {
@@ -1159,6 +1189,7 @@ export class DriveSession {
     }
     this.emitStateChange();
     this.emitTelemetry();
+    this.emitDebugStats();
   }
 
   /**
@@ -1192,6 +1223,7 @@ export class DriveSession {
     }
     this.sessionMode = mode;
     if (mode === 'free-drive') {
+      this.resetGeneration += 1;
       this.clearAiOpponents();
       this.ghostSavedThisSession = false;
       if (this.simulation !== null) {
@@ -1206,6 +1238,15 @@ export class DriveSession {
         this.camera.snapToPose(this.simulation.getPose());
         this.initRaceTrackersForTrack(this.activeTrackModel, this.spawnPose.position, false);
         this.resetGhostRecorderAndPlayer();
+        if (this.ghostRuntime !== null) {
+          if (this.ghostEnabled) {
+            this.syncGhostSlotToRenderer();
+          } else {
+            this.renderer?.clearGhostCar();
+          }
+        } else {
+          this.ensureSavedGhostLoaded();
+        }
         this.renderCurrentFrame();
       } else {
         this.raceStateMachine.reset({
@@ -1215,6 +1256,7 @@ export class DriveSession {
       }
       this.emitStateChange();
       this.emitTelemetry();
+      this.emitDebugStats();
       return;
     }
 
@@ -1243,7 +1285,11 @@ export class DriveSession {
     if (options?.countdownSeconds !== undefined) {
       this.countdownSeconds = options.countdownSeconds;
     }
+    this.resetGeneration += 1;
     this.sessionMode = 'race';
+    this.ghostRecorderStandingLapActive = false;
+    this.ghostSavedThisSession = false;
+    this.renderer?.clearGhostCar();
     const autoStart = options?.autoStartCountdown !== false;
 
     if (this.simulation !== null && this.activeTrackModel !== null) {
@@ -1534,6 +1580,8 @@ export class DriveSession {
       this.colorSlotIndex = clampedSlot;
       this.elapsedSeconds = 0;
       this.ghostRecorder = this.createGhostRecorderForSession(spawn);
+      this.ghostRecorderStandingLapActive =
+        this.ghostRecorder !== null && this.sessionMode !== 'race';
 
       const course = this.getOrBuildTrackCourse(trackModel);
       const shouldSpawnOpponents =
@@ -1577,7 +1625,7 @@ export class DriveSession {
         void this.loadRaceOpponentsForCurrentSession(true);
       }
       if (this.ghostStore !== undefined) {
-        void this.loadSavedGhostForCurrentTrack(generation);
+        this.ensureSavedGhostLoaded();
       }
       return true;
     } catch (error: unknown) {
@@ -1701,8 +1749,8 @@ export class DriveSession {
             }
           }
 
-          if (!launchLocked) {
-            if (this.ghostRecorder !== null && this.sessionMode !== 'race') {
+          if (!launchLocked && this.sessionMode !== 'race') {
+            if (this.ghostRecorder !== null && this.ghostRecorderStandingLapActive) {
               this.ghostRecorder.recordTick(effectiveControls);
             }
             if (
@@ -1820,7 +1868,7 @@ export class DriveSession {
       });
       renderer.setWheelFallbackTexture(this.activeWheelFallbackTexture);
       this.syncOpponentSlotsToRenderer(renderer);
-      if (this.ghostEnabled) {
+      if (this.ghostEnabled && this.sessionMode !== 'race') {
         this.syncGhostSlotToRenderer(renderer);
       }
     }
@@ -2221,7 +2269,7 @@ export class DriveSession {
         });
         renderer.setWheelFallbackTexture(this.activeWheelFallbackTexture);
         this.syncOpponentSlotsToRenderer(renderer);
-        if (this.ghostEnabled) {
+        if (this.ghostEnabled && this.sessionMode !== 'race') {
           this.syncGhostSlotToRenderer(renderer);
         }
       }
@@ -2923,6 +2971,9 @@ export class DriveSession {
       for (const ev of events) {
         if (ev.kind === 'lap-completed') {
           completedLapTimeSec = ev.lapTimeSec;
+        } else if (ev.kind === 'shortcut-detected') {
+          // A shortcut invalidates the standing-start lap so a later rolling lap cannot be saved as a standing ghost.
+          this.ghostRecorderStandingLapActive = false;
         }
       }
     }
@@ -3019,7 +3070,7 @@ export class DriveSession {
       lapProgressMeters: standing?.lapProgressMeters ?? 0,
       totalProgressMeters: standing?.totalProgressMeters ?? 0,
       trackLengthMeters: trackLen,
-      ghostActive: this.ghostEnabled && this.ghostRuntime !== null,
+      ghostActive: this.sessionMode !== 'race' && this.ghostEnabled && this.ghostRuntime !== null,
       ghostAvailable: this.ghostRuntime !== null,
       ghostBestLapTimeSec: this.ghostRuntime?.recording.bestLapTimeSec ?? null,
       ghostSavedThisSession: this.ghostSavedThisSession,
@@ -3044,12 +3095,30 @@ export class DriveSession {
     });
   }
 
+  private trackGhostOp<T>(promise: Promise<T>): Promise<T> {
+    const tracked = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.pendingGhostOps.add(tracked);
+    void tracked.finally(() => {
+      this.pendingGhostOps.delete(tracked);
+    });
+    return promise;
+  }
+
   private resetGhostRecorderAndPlayer(): void {
     const activeSpawn =
       this.sessionMode === 'race' && this.playerGridPose !== null
         ? this.playerGridPose
         : this.spawnPose;
     this.ghostRecorder = this.createGhostRecorderForSession(activeSpawn);
+    this.ghostRecorderStandingLapActive =
+      this.ghostRecorder !== null && this.sessionMode !== 'race';
+    this.resetGhostPlaybackToStart();
+  }
+
+  private resetGhostPlaybackToStart(): void {
     if (this.ghostRuntime !== null) {
       this.ghostRuntime.player.reset();
       this.ghostRuntime.simulation.reset(
@@ -3060,13 +3129,15 @@ export class DriveSession {
   }
 
   private clearGhostPlayback(): void {
+    this.ghostClearGeneration += 1;
     this.ghostLoadGeneration += 1;
     if (this.activeGhostAbort !== null) {
       this.activeGhostAbort.abort('Cleared ghost playback');
       this.activeGhostAbort = null;
     }
-    this.activeGhostLoadPromise = null;
+    this.savedGhostLoadInFlightForGen = null;
     this.ghostRuntime = null;
+    this.ghostSavedThisSession = false;
     this.renderer?.clearGhostCar();
   }
 
@@ -3075,7 +3146,7 @@ export class DriveSession {
     if (target === null || target.isDisposed()) {
       return;
     }
-    if (!this.ghostEnabled || this.ghostRuntime === null) {
+    if (this.sessionMode === 'race' || !this.ghostEnabled || this.ghostRuntime === null) {
       target.clearGhostCar();
       return;
     }
@@ -3087,27 +3158,62 @@ export class DriveSession {
     target.setGhostCar(asset);
   }
 
-  private async loadSavedGhostForCurrentTrack(loadGen: number): Promise<void> {
+  private ensureSavedGhostLoaded(): void {
+    if (
+      this.disposed ||
+      this.ghostStore === undefined ||
+      this.ghostRuntime !== null ||
+      this.trackStem === null ||
+      this.activeTrackModel === null ||
+      this.collisionIndex === null
+    ) {
+      return;
+    }
+    const loadGen = this.loadGeneration;
+    if (this.savedGhostLoadInFlightForGen === loadGen) {
+      return;
+    }
+    const clearGen = this.ghostClearGeneration;
+    void this.loadSavedGhostForCurrentTrack(loadGen, clearGen);
+  }
+
+  private async loadSavedGhostForCurrentTrack(loadGen: number, clearGen: number): Promise<void> {
     if (this.disposed || this.ghostStore === undefined || this.trackStem === null) {
       return;
     }
     const fp = this.assetRepository.volInfo.fingerprint;
     const trackId = this.trackStem;
-    try {
-      const saved = await this.ghostStore.loadBestGhost(fp, trackId);
-      if (this.disposed || loadGen !== this.loadGeneration || saved === null) {
-        return;
+    this.savedGhostLoadInFlightForGen = loadGen;
+
+    const task = (async (): Promise<void> => {
+      try {
+        const saved = await this.ghostStore!.loadBestGhost(fp, trackId);
+        if (
+          this.disposed ||
+          loadGen !== this.loadGeneration ||
+          clearGen !== this.ghostClearGeneration ||
+          saved === null ||
+          this.ghostRuntime !== null
+        ) {
+          return;
+        }
+        await this.loadGhostRecording(saved);
+      } catch {
+        // Ghost persistence errors never block driving.
+      } finally {
+        if (this.savedGhostLoadInFlightForGen === loadGen) {
+          this.savedGhostLoadInFlightForGen = null;
+        }
       }
-      await this.loadGhostRecording(saved);
-    } catch {
-      // Ghost persistence errors never block driving.
-    }
+    })();
+
+    await this.trackGhostOp(task);
   }
 
   private buildInterpolatedGhostRenderInstance(
     alpha: number,
   ): DriveGhostCarRenderInstance | undefined {
-    if (!this.ghostEnabled || this.ghostRuntime === null) {
+    if (this.sessionMode === 'race' || !this.ghostEnabled || this.ghostRuntime === null) {
       return undefined;
     }
     return {
@@ -3123,53 +3229,117 @@ export class DriveSession {
   ): void {
     const trackStem = this.trackStem;
     const carEntry = this.carEntry;
+    const sessionMode = this.sessionMode;
     const loadGen = this.loadGeneration;
-    let savedGhostSync = false;
+    const clearGen = this.ghostClearGeneration;
+    const resetGen = this.resetGeneration;
 
-    if (
-      this.sessionMode !== 'race' &&
-      this.ghostRecorder !== null &&
-      this.ghostRecorder.getTickCount() > 0
-    ) {
-      const candidate = this.ghostRecorder.finalize({
-        bestLapTimeSec: playerLap.bestLapTimeSec ?? lapTimeSec,
-        totalTimeSec: this.ghostRecorder.getElapsedSeconds(),
-      });
-      this.lastRecordedGhost = candidate;
-
-      if (this.ghostStore !== undefined) {
-        void this.ghostStore
-          .saveIfFaster(candidate)
-          .then((result) => {
-            if (this.disposed || loadGen !== this.loadGeneration) {
-              return;
-            }
-            if (result.saved) {
-              this.ghostSavedThisSession = true;
-              this.emitStateChange();
-              this.emitTelemetry();
-            }
-          })
-          .catch(() => {
-            // Ignore storage failures cleanly.
-          });
-        savedGhostSync = this.ghostSavedThisSession;
+    const emitLapEvent = (ghostSaved: boolean): void => {
+      if (this.disposed || trackStem === null || carEntry === null) {
+        return;
       }
-    }
-
-    if (trackStem !== null && carEntry !== null) {
       this.onLapCompleted?.({
         trackStem,
         carId: carEntry.carId,
         carName: carEntry.name.displayName,
-        sessionMode: this.sessionMode,
+        sessionMode,
         lapTimeSec,
         bestLapTimeSec: playerLap.bestLapTimeSec,
         completedLaps: playerLap.completedLaps,
         finished: playerLap.finished,
         finishTimeSec: playerLap.finishTimeSec,
-        ghostSaved: savedGhostSync,
+        ghostSaved,
       });
+    };
+
+    // Only commit standing-start Lap 1 recordings anchored at spawnPose (0 km/h) so OG2G v1
+    // deterministic replay from spawnPose never diverges on rolling-start inputs.
+    const canCommitStandingLap =
+      sessionMode !== 'race' &&
+      this.ghostRecorder !== null &&
+      this.ghostRecorderStandingLapActive &&
+      playerLap.completedLaps === 1 &&
+      this.ghostRecorder.getTickCount() > 0;
+
+    if (sessionMode !== 'race') {
+      this.ghostRecorderStandingLapActive = false;
     }
+
+    if (canCommitStandingLap && this.ghostRecorder !== null) {
+      const candidate = this.ghostRecorder.finalize({
+        bestLapTimeSec: lapTimeSec,
+        totalTimeSec: this.ghostRecorder.getElapsedSeconds(),
+      });
+      this.lastRecordedGhost = candidate;
+
+      if (this.ghostStore !== undefined) {
+        const saveTask = this.ghostStore
+          .saveIfFaster(candidate)
+          .then(async (result) => {
+            if (this.disposed) {
+              return;
+            }
+            const sameTrackAndUnclear =
+              loadGen === this.loadGeneration && clearGen === this.ghostClearGeneration;
+
+            if (result.saved) {
+              if (sameTrackAndUnclear) {
+                if (resetGen === this.resetGeneration) {
+                  this.ghostSavedThisSession = true;
+                }
+                await this.loadGhostRecording(candidate);
+              }
+              emitLapEvent(true);
+              return;
+            }
+
+            if (sameTrackAndUnclear) {
+              if (this.ghostRuntime !== null) {
+                if (resetGen === this.resetGeneration) {
+                  this.resetGhostPlaybackToStart();
+                  this.renderCurrentFrame();
+                  this.emitStateChange();
+                  this.emitTelemetry();
+                }
+              } else {
+                await this.loadSavedGhostForCurrentTrack(loadGen, clearGen);
+              }
+            }
+            emitLapEvent(false);
+          })
+          .catch(() => {
+            if (
+              !this.disposed &&
+              loadGen === this.loadGeneration &&
+              clearGen === this.ghostClearGeneration &&
+              resetGen === this.resetGeneration &&
+              this.ghostRuntime !== null
+            ) {
+              this.resetGhostPlaybackToStart();
+              this.renderCurrentFrame();
+              this.emitStateChange();
+              this.emitTelemetry();
+            }
+            emitLapEvent(false);
+          });
+
+        void this.trackGhostOp(saveTask);
+        return;
+      }
+    }
+
+    // Rolling laps (Lap 2+) or sessions without GhostStore: restart existing ghost cleanly for the next lap.
+    if (sessionMode !== 'race') {
+      if (this.ghostRuntime !== null) {
+        this.resetGhostPlaybackToStart();
+        this.renderCurrentFrame();
+        this.emitStateChange();
+        this.emitTelemetry();
+      } else {
+        this.ensureSavedGhostLoaded();
+      }
+    }
+
+    emitLapEvent(false);
   }
 }
