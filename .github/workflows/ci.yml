@@ -35,6 +35,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Repository Hygiene
+        run: npm run check:hygiene
+
       - name: Test
         run: npm test
 

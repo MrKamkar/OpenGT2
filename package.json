@@ -1,6 +1,6 @@
 {
   "name": "opengt2-web-engine",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,8 @@
     "test": "vitest run --passWithNoTests",
     "test:e2e": "playwright test",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check:hygiene": "node scripts/check-repo-hygiene.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
