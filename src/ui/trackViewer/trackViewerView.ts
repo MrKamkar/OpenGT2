@@ -87,7 +87,8 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
   const allTracks = assetRepository.trackAssetIndex.listTracks();
   let filteredTracks: TrackAssetEntry[] = [...allTracks];
   let searchQuery = '';
-  let listCollapsed = false;
+  let listCollapsed = typeof window !== 'undefined' && window.innerWidth <= 960;
+  let controlsCollapsed = typeof window !== 'undefined' && window.innerWidth <= 960;
   let visible = false;
   let disposed = false;
   let initialLoadTriggered = false;
@@ -161,12 +162,17 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
 
   const sidebarHeader = el('div', 'ogt2-viewer-panel-header');
   sidebarHeader.append(el('h2', 'ogt2-viewer-panel-title', 'Track Catalog (VOL)'));
-  const collapseBtn = el('button', 'ogt2-button ogt2-button-subtle ogt2-viewer-collapse', 'Collapse');
+  const collapseBtn = el(
+    'button',
+    'ogt2-button ogt2-button-subtle ogt2-viewer-collapse',
+    listCollapsed ? 'Expand' : 'Collapse',
+  );
   collapseBtn.type = 'button';
   collapseBtn.dataset['testid'] = 'track-sidebar-toggle';
   sidebarHeader.append(collapseBtn);
 
   const sidebarBody = el('div', 'ogt2-viewer-sidebar-body');
+  sidebarBody.hidden = listCollapsed;
 
   const searchRow = el('div', 'ogt2-viewer-field');
   const searchLabel = el('label', 'ogt2-viewer-label', 'Filter Tracks');
@@ -225,8 +231,20 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
   const controls = el('aside', 'ogt2-viewer-panel ogt2-viewer-controls');
   controls.dataset['testid'] = 'track-controls';
 
+  const controlsHeader = el('div', 'ogt2-viewer-panel-header');
   const trackTitle = el('h2', 'ogt2-viewer-panel-title', 'Select Track');
   trackTitle.dataset['testid'] = 'track-selected-name';
+  const controlsCollapseBtn = el(
+    'button',
+    'ogt2-button ogt2-button-subtle ogt2-viewer-collapse ogt2-viewer-controls-toggle',
+    controlsCollapsed ? 'Show' : 'Hide',
+  );
+  controlsCollapseBtn.type = 'button';
+  controlsCollapseBtn.dataset['testid'] = 'track-controls-toggle';
+  controlsHeader.append(trackTitle, controlsCollapseBtn);
+
+  const controlsBody = el('div', 'ogt2-viewer-sidebar-body ogt2-viewer-controls-body');
+  controlsBody.hidden = controlsCollapsed;
 
   const trackStats = el('p', 'ogt2-viewer-submeta', '—');
   trackStats.dataset['testid'] = 'track-model-stats';
@@ -356,7 +374,8 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
   );
   camField.append(teleportBtn, speedHeader, speedInput, camHint);
 
-  controls.append(trackTitle, trackStats, modeField, ps1Options, hdAspectField, crtRow, camField);
+  controlsBody.append(trackStats, modeField, ps1Options, hdAspectField, crtRow, camField);
+  controls.append(controlsHeader, controlsBody);
 
   // Debug HUD (?debug=1 only)
   let wireframeCheck: HTMLInputElement | null = null;
@@ -430,7 +449,7 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
       debugGpuEl,
     );
     debugPanel.append(debugHeader, wireLabel, debugList);
-    controls.append(debugPanel);
+    controlsBody.append(debugPanel);
 
     wireframeCheck.addEventListener('change', () => {
       session.setWireframe(wireframeCheck?.checked ?? false);
@@ -625,6 +644,13 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
     listCollapsed = !listCollapsed;
     sidebarBody.hidden = listCollapsed;
     collapseBtn.textContent = listCollapsed ? 'Expand' : 'Collapse';
+    canvas.focus({ preventScroll: true });
+  });
+
+  controlsCollapseBtn.addEventListener('click', () => {
+    controlsCollapsed = !controlsCollapsed;
+    controlsBody.hidden = controlsCollapsed;
+    controlsCollapseBtn.textContent = controlsCollapsed ? 'Show' : 'Hide';
     canvas.focus({ preventScroll: true });
   });
 

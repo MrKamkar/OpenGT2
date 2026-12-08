@@ -105,7 +105,8 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
   let bodyOptions: CarBodyOption[] = [];
   let searchQuery = '';
   let lastPaintModelRef: unknown = null;
-  let listCollapsed = false;
+  let listCollapsed = typeof window !== 'undefined' && window.innerWidth <= 960;
+  let controlsCollapsed = typeof window !== 'undefined' && window.innerWidth <= 960;
 
   // ----- Top Navigation Bar --------------------------------------------------------------------
   const topbar = el('header', 'ogt2-viewer-topbar');
@@ -176,12 +177,17 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
 
   const sidebarHeader = el('div', 'ogt2-viewer-panel-header');
   sidebarHeader.append(el('h2', 'ogt2-viewer-panel-title', '3D Car Catalog'));
-  const collapseBtn = el('button', 'ogt2-button ogt2-button-subtle ogt2-viewer-collapse', 'Collapse');
+  const collapseBtn = el(
+    'button',
+    'ogt2-button ogt2-button-subtle ogt2-viewer-collapse',
+    listCollapsed ? 'Expand' : 'Collapse',
+  );
   collapseBtn.type = 'button';
   collapseBtn.dataset['testid'] = 'viewer-sidebar-toggle';
   sidebarHeader.append(collapseBtn);
 
   const sidebarBody = el('div', 'ogt2-viewer-sidebar-body');
+  sidebarBody.hidden = listCollapsed;
 
   const regionRow = el('div', 'ogt2-viewer-field');
   const regionLabel = el('label', 'ogt2-viewer-label', 'Region');
@@ -245,8 +251,20 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
   const controls = el('aside', 'ogt2-viewer-panel ogt2-viewer-controls');
   controls.dataset['testid'] = 'viewer-controls';
 
+  const controlsHeader = el('div', 'ogt2-viewer-panel-header');
   const carTitle = el('h2', 'ogt2-viewer-panel-title', 'Select Car');
   carTitle.dataset['testid'] = 'viewer-selected-name';
+  const controlsCollapseBtn = el(
+    'button',
+    'ogt2-button ogt2-button-subtle ogt2-viewer-collapse ogt2-viewer-controls-toggle',
+    controlsCollapsed ? 'Show' : 'Hide',
+  );
+  controlsCollapseBtn.type = 'button';
+  controlsCollapseBtn.dataset['testid'] = 'viewer-controls-toggle';
+  controlsHeader.append(carTitle, controlsCollapseBtn);
+
+  const controlsBody = el('div', 'ogt2-viewer-sidebar-body ogt2-viewer-controls-body');
+  controlsBody.hidden = controlsCollapsed;
 
   const modelStats = el('p', 'ogt2-viewer-submeta', '—');
   modelStats.dataset['testid'] = 'viewer-model-stats';
@@ -410,8 +428,7 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
   );
   camField.append(camButtons, camHint);
 
-  controls.append(
-    carTitle,
+  controlsBody.append(
     modelStats,
     bodyField,
     timeField,
@@ -423,6 +440,7 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     lodField,
     camField,
   );
+  controls.append(controlsHeader, controlsBody);
 
   // Debug HUD (?debug=1 only)
   let wireframeCheck: HTMLInputElement | null = null;
@@ -474,7 +492,7 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
       debugGpuEl,
     );
     debugPanel.append(debugHeader, wireLabel, debugList);
-    controls.append(debugPanel);
+    controlsBody.append(debugPanel);
 
     wireframeCheck.addEventListener('change', () => {
       session.setWireframe(wireframeCheck?.checked ?? false);
@@ -803,6 +821,13 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     listCollapsed = !listCollapsed;
     sidebarBody.hidden = listCollapsed;
     collapseBtn.textContent = listCollapsed ? 'Expand' : 'Collapse';
+    canvas.focus({ preventScroll: true });
+  });
+
+  controlsCollapseBtn.addEventListener('click', () => {
+    controlsCollapsed = !controlsCollapsed;
+    controlsBody.hidden = controlsCollapsed;
+    controlsCollapseBtn.textContent = controlsCollapsed ? 'Show' : 'Hide';
     canvas.focus({ preventScroll: true });
   });
 

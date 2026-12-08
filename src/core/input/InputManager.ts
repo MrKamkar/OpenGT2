@@ -136,6 +136,8 @@ export class InputManager {
   private bindings: InputBindings;
   private readonly smoothing: InputSmoothingConfig;
   private readonly pressedCodes = new Set<string>();
+  private readonly virtualActionSources = new Map<InputAction, Set<string>>();
+  private readonly releaseAllListeners = new Set<() => void>();
   private steeringValue = 0;
   private throttleValue = 0;
   private brakeValue = 0;
@@ -156,11 +158,13 @@ export class InputManager {
       return;
     }
     this.context = nextContext;
+    this.clearVirtualActionsInternal();
     if (nextContext !== 'race') {
       this.steeringValue = 0;
       this.throttleValue = 0;
       this.brakeValue = 0;
     }
+    this.notifyReleaseAllListeners();
   }
 
   public getBindings(): InputBindings {
@@ -209,14 +213,91 @@ export class InputManager {
   }
 
   /**
-   * Releases all currently held keys and resets smoothed analog outputs.
-   * Must be invoked on window blur, visibilitychange (hidden), and pointerlockchange.
+   * Releases all currently held keys, virtual touch/mobile actions, and resets smoothed analog outputs.
+   * Must be invoked on window blur, visibilitychange (hidden), pointerlockchange, and context transitions.
    */
   public releaseAll(): void {
     this.pressedCodes.clear();
+    this.clearVirtualActionsInternal();
     this.steeringValue = 0;
     this.throttleValue = 0;
     this.brakeValue = 0;
+    this.notifyReleaseAllListeners();
+  }
+
+  /**
+   * Drives an `InputAction` from an additional non-keyboard input source (e.g. on-screen touch
+   * controls, `M12.4`). Routes through the exact same action, opposing-cancellation, and analog
+   * smoothing pipeline as physical keyboard keys (`ROADMAP §1.6`).
+   */
+  public setVirtualAction(action: InputAction, active: boolean, sourceId = 'virtual'): boolean {
+    if (active) {
+      let sources = this.virtualActionSources.get(action);
+      if (sources === undefined) {
+        sources = new Set<string>();
+        this.virtualActionSources.set(action, sources);
+      }
+      if (sources.has(sourceId)) {
+        return false;
+      }
+      sources.add(sourceId);
+      return true;
+    }
+    const sources = this.virtualActionSources.get(action);
+    if (sources === undefined || !sources.delete(sourceId)) {
+      return false;
+    }
+    if (sources.size === 0) {
+      this.virtualActionSources.delete(action);
+    }
+    return true;
+  }
+
+  /**
+   * Releases every virtual action currently held by `sourceId` (e.g. a cancelled touch/pointer ID).
+   */
+  public releaseVirtualSource(sourceId: string): boolean {
+    let changed = false;
+    for (const [action, sources] of this.virtualActionSources.entries()) {
+      if (sources.delete(sourceId)) {
+        changed = true;
+        if (sources.size === 0) {
+          this.virtualActionSources.delete(action);
+        }
+      }
+    }
+    return changed;
+  }
+
+  /**
+   * Releases all active virtual actions across every source without touching physical keyboard state.
+   */
+  public releaseAllVirtualActions(): void {
+    this.clearVirtualActionsInternal();
+  }
+
+  public getVirtualActions(): readonly InputAction[] {
+    return [...this.virtualActionSources.keys()].sort();
+  }
+
+  /**
+   * Subscribes to full-release / context-change resets so virtual overlays can clear pressed UI state.
+   */
+  public onReleaseAll(listener: () => void): () => void {
+    this.releaseAllListeners.add(listener);
+    return () => {
+      this.releaseAllListeners.delete(listener);
+    };
+  }
+
+  private clearVirtualActionsInternal(): void {
+    this.virtualActionSources.clear();
+  }
+
+  private notifyReleaseAllListeners(): void {
+    for (const listener of this.releaseAllListeners) {
+      listener();
+    }
   }
 
   public isCodePressed(code: string): boolean {
@@ -238,13 +319,25 @@ export class InputManager {
     return CANVAS_PREVENT_DEFAULT_CODES.has(code);
   }
 
+  private isActionAllowedInContext(action: InputAction, context: InputContext): boolean {
+    return (
+      this.bindings[context][action] !== undefined ||
+      DEFAULT_INPUT_BINDINGS[context][action] !== undefined
+    );
+  }
+
   private isActionRawPressed(action: InputAction, context: InputContext = this.context): boolean {
     const codes = this.bindings[context][action];
-    if (codes === undefined) {
-      return false;
+    if (codes !== undefined) {
+      for (const code of codes) {
+        if (this.pressedCodes.has(code)) {
+          return true;
+        }
+      }
     }
-    for (const code of codes) {
-      if (this.pressedCodes.has(code)) {
+    if (this.isActionAllowedInContext(action, context)) {
+      const sources = this.virtualActionSources.get(action);
+      if (sources !== undefined && sources.size > 0) {
         return true;
       }
     }
@@ -272,11 +365,19 @@ export class InputManager {
 
   public getActiveActions(): readonly InputAction[] {
     const contextBindings = this.bindings[this.context];
+    const defaultContextBindings = DEFAULT_INPUT_BINDINGS[this.context];
     const cancelled = this.getCancelledActions();
+    const seen = new Set<InputAction>();
     const active: InputAction[] = [];
 
     for (const rawAction of Object.keys(contextBindings)) {
-      const action = rawAction as InputAction;
+      seen.add(rawAction as InputAction);
+    }
+    for (const rawAction of Object.keys(defaultContextBindings)) {
+      seen.add(rawAction as InputAction);
+    }
+
+    for (const action of seen) {
       if (!cancelled.has(action) && this.isActionRawPressed(action)) {
         active.push(action);
       }

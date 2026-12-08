@@ -721,6 +721,7 @@ export function initApp(): void {
       driveSession.setAbsEnabled(prefs.absEnabled);
       driveSession.setGhostEnabled(prefs.ghostEnabled);
     }
+    driveHandle?.syncPreferences(prefs);
   };
 
   const resetPreferencesOnly = (): void => {

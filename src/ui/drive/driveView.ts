@@ -7,7 +7,13 @@ import {
   selectDefaultGtdbVariant,
 } from '../../formats/gtdb';
 import type { RaceOpponentCandidate, RacePhase } from '../../game';
-import type { GhostStore, LocalStore } from '../../io';
+import {
+  DEFAULT_TOUCH_CONTROLS_MODE,
+  type GhostStore,
+  type LocalStore,
+  type TouchControlsVisibilityMode,
+  type UserPreferences,
+} from '../../io';
 import { type DynoCurveResult } from '../../physics';
 import {
   CHASE_CAMERA_PRESETS,
@@ -51,6 +57,7 @@ import {
   formatDynoSummary,
   renderDynoChart,
 } from './dynoChart';
+import { mountTouchOverlay } from '../touch';
 
 export interface DriveViewMountOptions {
   readonly container: HTMLElement;
@@ -76,6 +83,7 @@ export interface DriveViewHandle {
   setVisible(visible: boolean): void;
   ensureInitialSessionLoaded(): void;
   refreshTrackRecords(): void;
+  syncPreferences(prefs: UserPreferences): void;
   updateState(snapshot: DriveSessionSnapshot): void;
   updateTelemetry(telemetry: DriveTelemetrySnapshot): void;
   updateDebugStats(stats: DriveDebugStats): void;
@@ -159,7 +167,9 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   let disposed = false;
   let initialLoadTriggered = false;
   let catalogAbort: AbortController | null = null;
-  let drawerCollapsed = false;
+  let drawerCollapsed = typeof window !== 'undefined' && window.innerWidth <= 960;
+  let touchControlsMode: TouchControlsVisibilityMode =
+    savedPrefs?.touchControlsMode ?? DEFAULT_TOUCH_CONTROLS_MODE;
   let currentPaused = false;
   let prevRacePhase: RacePhase = 'grid';
   let prevGhostSaved = false;
@@ -250,12 +260,17 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
 
   const drawerHeader = el('div', 'ogt2-viewer-panel-header');
   drawerHeader.append(el('h2', 'ogt2-viewer-panel-title', 'Drive Setup'));
-  const collapseBtn = el('button', 'ogt2-button ogt2-button-subtle ogt2-viewer-collapse', 'Hide');
+  const collapseBtn = el(
+    'button',
+    'ogt2-button ogt2-button-subtle ogt2-viewer-collapse',
+    drawerCollapsed ? 'Show' : 'Hide',
+  );
   collapseBtn.type = 'button';
   collapseBtn.dataset['testid'] = 'drive-drawer-toggle';
   drawerHeader.append(collapseBtn);
 
   const drawerBody = el('div', 'ogt2-viewer-sidebar-body');
+  drawerBody.hidden = drawerCollapsed;
 
   // Region variant selector (when multiple regions exist)
   const regionRow = el('div', 'ogt2-viewer-field');
@@ -450,6 +465,23 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   crtCheck.checked = false;
   crtRow.append(crtCheck, el('span', undefined, 'CRT Post-Process'));
 
+  // Touch Controls visibility policy (`M12.4`: Auto / On / Off)
+  const touchField = el('div', 'ogt2-viewer-field');
+  touchField.dataset['testid'] = 'drive-touch-mode-field';
+  touchField.append(el('span', 'ogt2-viewer-label', 'Touch Controls'));
+  const touchSeg = el('div', 'ogt2-viewer-seg ogt2-drive-mode-seg');
+  const touchAutoBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Auto');
+  touchAutoBtn.type = 'button';
+  touchAutoBtn.dataset['testid'] = 'drive-touch-auto';
+  const touchOnBtn = el('button', 'ogt2-button ogt2-button-subtle', 'On');
+  touchOnBtn.type = 'button';
+  touchOnBtn.dataset['testid'] = 'drive-touch-on';
+  const touchOffBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Off');
+  touchOffBtn.type = 'button';
+  touchOffBtn.dataset['testid'] = 'drive-touch-off';
+  touchSeg.append(touchAutoBtn, touchOnBtn, touchOffBtn);
+  touchField.append(touchSeg);
+
   // Quick actions row (Camera C, Reset R, Pause P)
   const actionRow = el('div', 'ogt2-drive-action-row');
   const cameraBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Camera (C)');
@@ -598,6 +630,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     ps1Box,
     hdAspectField,
     crtRow,
+    touchField,
     actionRow,
     audioField,
     dynoSlot,
@@ -830,15 +863,18 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     switch (cmd.type) {
       case 'resume-race':
         session.setPaused(false);
+        syncTouchOverlayActive();
         canvas.focus({ preventScroll: true });
         break;
       case 'restart-race':
         session.resetCar();
         session.setPaused(false);
+        syncTouchOverlayActive();
         canvas.focus({ preventScroll: true });
         break;
       case 'open-setup':
         session.setPaused(true);
+        syncTouchOverlayActive();
         void refreshGhostSummaries();
         break;
       case 'toggle-mute':
@@ -923,6 +959,43 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     controller: raceFlow,
     onCommand: handleRaceFlowCommand,
   });
+
+  const touchOverlay = mountTouchOverlay({
+    container: centerStage,
+    inputManager,
+    initialMode: touchControlsMode,
+    initialTransmissionMode: session.getSnapshot().transmissionMode,
+    onUserGesture(): void {
+      audioMixer?.unlockFromUserGesture();
+    },
+  });
+
+  const syncTouchModeUi = (): void => {
+    touchAutoBtn.classList.toggle('is-active', touchControlsMode === 'auto');
+    touchAutoBtn.setAttribute('aria-pressed', String(touchControlsMode === 'auto'));
+    touchOnBtn.classList.toggle('is-active', touchControlsMode === 'on');
+    touchOnBtn.setAttribute('aria-pressed', String(touchControlsMode === 'on'));
+    touchOffBtn.classList.toggle('is-active', touchControlsMode === 'off');
+    touchOffBtn.setAttribute('aria-pressed', String(touchControlsMode === 'off'));
+    touchOverlay.setMode(touchControlsMode);
+  };
+
+  const syncTouchOverlayActive = (): void => {
+    const canDriveTouch = visible && !currentPaused && raceFlow.getScreen() === 'none';
+    touchOverlay.setActive(canDriveTouch);
+    hudCluster.classList.toggle('has-touch-overlay', touchOverlay.isVisible());
+  };
+
+  const applyTouchControlsMode = (nextMode: TouchControlsVisibilityMode, persist: boolean): void => {
+    touchControlsMode = nextMode;
+    syncTouchModeUi();
+    syncTouchOverlayActive();
+    if (persist) {
+      localStore?.savePreferences({ touchControlsMode: nextMode });
+    }
+  };
+
+  syncTouchModeUi();
 
   const renderPaintSwatches = (snapshot: DriveSessionSnapshot): void => {
     const model = snapshot.activeCarModel;
@@ -1121,6 +1194,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       muted: session.getSnapshot().muted,
     });
     raceFlow.openSetup({ canResume: session.getSnapshot().ready });
+    syncTouchOverlayActive();
     refreshTrackRecords();
     void refreshGhostSummaries();
   });
@@ -1244,6 +1318,21 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(crtCheck);
   });
 
+  touchAutoBtn.addEventListener('click', () => {
+    applyTouchControlsMode('auto', true);
+    refocusCanvas(touchAutoBtn);
+  });
+
+  touchOnBtn.addEventListener('click', () => {
+    applyTouchControlsMode('on', true);
+    refocusCanvas(touchOnBtn);
+  });
+
+  touchOffBtn.addEventListener('click', () => {
+    applyTouchControlsMode('off', true);
+    refocusCanvas(touchOffBtn);
+  });
+
   cameraBtn.addEventListener('click', () => {
     session.cycleCamera();
     refocusCanvas(cameraBtn);
@@ -1284,6 +1373,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       session.setGhostEnabled(defaults.ghostEnabled);
       inputManager.setBindings(defaults.keyBindings);
       inputManager.releaseAll();
+      applyTouchControlsMode(defaults.touchControlsMode, false);
     }
     refocusCanvas(resetSettingsBtn);
   });
@@ -1469,6 +1559,8 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     wireCheck.checked = snapshot.wireframe;
     freeCamCheck.checked = snapshot.debugFreeCamActive;
     pauseBtn.textContent = snapshot.paused ? 'Resume (P)' : 'Pause (P)';
+    touchOverlay.setTransmissionMode(snapshot.transmissionMode);
+    syncTouchOverlayActive();
     raceScreens.render();
 
     camBadgeEl.textContent = snapshot.debugFreeCamActive
@@ -1610,9 +1702,12 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       if (!nextVisible) {
         raceFlow.closeSilent();
         raceScreens.setActive(false);
+        touchOverlay.setActive(false);
+        hudCluster.classList.remove('has-touch-overlay');
         return;
       }
       raceScreens.setActive(true);
+      syncTouchOverlayActive();
       if (!currentPaused && raceFlow.getScreen() === 'none') {
         canvas.focus({ preventScroll: true });
       }
@@ -1627,6 +1722,12 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       }
     },
     refreshTrackRecords,
+    syncPreferences(prefs: UserPreferences): void {
+      if (disposed) {
+        return;
+      }
+      applyTouchControlsMode(prefs.touchControlsMode, false);
+    },
     updateState,
     updateTelemetry,
     updateDebugStats,
@@ -1635,6 +1736,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
         return;
       }
       disposed = true;
+      touchOverlay.dispose();
       raceScreens.dispose();
       unsubscribeAudioMixer?.();
       catalogAbort?.abort();
