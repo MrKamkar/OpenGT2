@@ -991,6 +991,17 @@ Poniższa procedura porządkuje pracę badawczą nad nieznanymi plikami z `GT2.V
 - **Code impact:** Milestone 12 (`M12.1`–`M12.9`) and the entire M0–M12 roadmap are complete with internal release `v1.0.0` tagged locally. Zero modifications were made to `src/physics/carSpec.ts` or physics/audio tuning (`M9.39–M9.41`, `M11.8–M11.10`).
 - **Open questions:** Ready for user review and push (`git push && git push --tags`). Future work belongs strictly to the Backlog (including the public-release legal/history audit checklist before removing `noindex`).
 
+## 2026-12-08 — M12.5 CI Fix — Structural E2 Variant Classification for Single-Domain 3D GT2 Layouts
+- **Question:** Why did Playwright E2E `tests/e2e/carViewer.spec.ts` fail after `M12.5` (`[data-testid="car-viewer"]` not visible by default) while `trackViewer.spec.ts`, `driveMode.spec.ts`, `explorer.spec.ts`, and `smoke.spec.ts` all passed (`10/11`)?
+- **Method:** Audited `src/formats/vol/variant.ts`, `src/main.ts`, and all E2E VOL fixtures (`carViewer.spec.ts`, `trackViewer.spec.ts`, `driveMode.spec.ts`, `explorer.spec.ts`).
+- **Findings:**
+  - `classifyVolVariant()` required `hasCarModels && hasTrackMeshes` (`carobj/*.cdo*` AND `crsobj/*.tro*`) even for structural **E2** variants (`gt2-sim-pal`, `gt2-sim-ntsc-u`, `gt2-sim-ntsc-j`, `gt2-arcade`).
+  - Unlike `trackViewer.spec.ts` and `driveMode.spec.ts` (which bundle both `carobj/` and `crsobj/`), `carViewer.spec.ts` builds a valid car-only GT2 PAL Simulation archive (`carparam/eng_gtmode_data.dat.gz`, `carparam/eng_unistrdb.dat.gz`, `carobj/*.cdo.gz`/`.cdp.gz`), causing `classifyVolVariant()` to misclassify it as `'unknown'` and route `src/main.ts` into §4.5 conservative mode (Explorer only).
+  - Updated structural **E2** matching in `src/formats/vol/variant.ts` to require a verified GT2 database pair plus at least one verified GT2 3D asset directory (`hasAny3dAssets = hasCarModels || hasTrackMeshes`), while keeping **E3** `gt2-sim-pal-multi5` strict (`carobj/` + `crsobj/` + `engine/` + `sound/` + exact header counts) and keeping §4.5 conservative mode intact for unrecognized, DB-only, asset-only (no DB), and region-mismatched archives. `src/main.ts` already gates `canViewCars`, `canViewTracks`, and `canDrive` independently per available asset index.
+- **Confidence:** **E3** unchanged for `gt2-sim-pal-multi5`; **E2** structural match for `gt2-sim-pal`, `gt2-sim-ntsc-u`, `gt2-sim-ntsc-j`, and `gt2-arcade`; **E0** conservative mode unchanged for unrecognized archives.
+- **Code impact:** Restores `11/11` Playwright E2E pass rate with zero test-only backdoors and adds regression cases in `tests/unit/volVariantsRegression.test.ts`.
+- **Open questions:** None.
+
 
 
 

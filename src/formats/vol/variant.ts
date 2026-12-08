@@ -191,13 +191,20 @@ export function classifyVolVariant(input: VolVariantDetectionInput): VolVariantC
   const hasAnyPalRegion = PAL_REGION_PREFIXES.some(
     (prefix) => gtmodeRegions.has(prefix) && unistrRegions.has(prefix),
   );
-  const hasCore3dAssets = hasCarModels && hasTrackMeshes;
+  const hasFull3dAssets = hasCarModels && hasTrackMeshes;
+  const hasAny3dAssets = hasCarModels || hasTrackMeshes;
+  const assetDirsLabel =
+    hasCarModels && hasTrackMeshes
+      ? 'carobj/ and crsobj/ asset directories'
+      : hasCarModels
+        ? 'carobj/ asset directory'
+        : 'crsobj/ asset directory';
 
   if (
     input.fileCount === VERIFIED_PAL_MULTI5_FILE_COUNT &&
     input.entryCount === VERIFIED_PAL_MULTI5_ENTRY_COUNT &&
     hasAllPalMulti5Regions &&
-    hasCore3dAssets &&
+    hasFull3dAssets &&
     hasEngineAudio &&
     hasSoundBanks
   ) {
@@ -211,30 +218,30 @@ export function classifyVolVariant(input: VolVariantDetectionInput): VolVariantC
     };
   }
 
-  if (hasCore3dAssets && hasAnyPalRegion) {
+  if (hasAny3dAssets && hasAnyPalRegion) {
     return {
       variant: 'gt2-sim-pal',
       label: 'GT2 Simulation Disc (PAL)',
       confidence: 'E2',
       conservativeMode: false,
-      reason: 'Matched PAL Simulation database prefixes with carobj/ and crsobj/ asset directories.',
+      reason: `Matched PAL Simulation database prefixes with ${assetDirsLabel}.`,
       detectedDbRegions,
     };
   }
 
-  if (hasCore3dAssets && gtmodeRegions.has('usa') && unistrRegions.has('usa')) {
+  if (hasAny3dAssets && gtmodeRegions.has('usa') && unistrRegions.has('usa')) {
     return {
       variant: 'gt2-sim-ntsc-u',
       label: 'GT2 Simulation Disc (NTSC-U)',
       confidence: 'E2',
       conservativeMode: false,
-      reason: 'Matched NTSC-U Simulation database prefixes (usa_) with carobj/ and crsobj/ asset directories.',
+      reason: `Matched NTSC-U Simulation database prefixes (usa_) with ${assetDirsLabel}.`,
       detectedDbRegions,
     };
   }
 
   if (
-    hasCore3dAssets &&
+    hasAny3dAssets &&
     gtmodeRegions.has('jp') &&
     (unistrRegions.has('jpn') || unistrRegions.has('jp'))
   ) {
@@ -243,18 +250,18 @@ export function classifyVolVariant(input: VolVariantDetectionInput): VolVariantC
       label: 'GT2 Simulation Disc (NTSC-J)',
       confidence: 'E2',
       conservativeMode: false,
-      reason: 'Matched NTSC-J Simulation database layout with carobj/ and crsobj/ asset directories.',
+      reason: `Matched NTSC-J Simulation database layout with ${assetDirsLabel}.`,
       detectedDbRegions,
     };
   }
 
-  if (hasCore3dAssets && gtmodeRegions.size === 0 && arcadeRegions.size > 0) {
+  if (hasAny3dAssets && gtmodeRegions.size === 0 && arcadeRegions.size > 0) {
     return {
       variant: 'gt2-arcade',
       label: 'GT2 Arcade Disc',
       confidence: 'E2',
       conservativeMode: false,
-      reason: 'Matched GT2 Arcade disc database layout (arcade_data) with carobj/ and crsobj/ asset directories.',
+      reason: `Matched GT2 Arcade disc database layout (arcade_data) with ${assetDirsLabel}.`,
       detectedDbRegions: Array.from(arcadeRegions).sort(),
     };
   }

@@ -222,6 +222,84 @@ describe('M12.6 — Multi-variant VOL regression suite (synthetic CI fixtures)',
     expect(info2.variant).toBe('unknown');
     expect(isConservativeVolVariant(info2.variant)).toBe(true);
     reader2.close();
+
+    // 3D assets without a recognized GT2 database pair also stay in conservative mode.
+    const assetsWithoutDb = buildSyntheticVol([
+      {
+        kind: 'dir',
+        name: 'carobj',
+        children: [synthFile('s0001.cdo.gz', 11), synthFile('s0001.cdp.gz', 12)],
+      },
+      {
+        kind: 'dir',
+        name: 'crsobj',
+        children: [synthFile('t0001.tro.gz', 13), synthFile('t0001.trp.gz', 14)],
+      },
+    ]);
+    const reader3 = new VolReader();
+    const info3 = await reader3.open(new BufferByteSource(assetsWithoutDb.bytes));
+    expect(info3.variant).toBe('unknown');
+    expect(isConservativeVolVariant(info3.variant)).toBe(true);
+    reader3.close();
+
+    // Mismatched DB region prefix (eng_gtmode_data + usa_unistrdb) stays in conservative mode.
+    const mismatchedDb = buildSyntheticVol([
+      {
+        kind: 'dir',
+        name: 'carparam',
+        children: [synthFile('eng_gtmode_data.dat.gz', 15), synthFile('usa_unistrdb.dat.gz', 16)],
+      },
+      {
+        kind: 'dir',
+        name: 'carobj',
+        children: [synthFile('s0001.cdo.gz', 17), synthFile('s0001.cdp.gz', 18)],
+      },
+    ]);
+    const reader4 = new VolReader();
+    const info4 = await reader4.open(new BufferByteSource(mismatchedDb.bytes));
+    expect(info4.variant).toBe('unknown');
+    expect(isConservativeVolVariant(info4.variant)).toBe(true);
+    reader4.close();
+  });
+
+  it('recognizes car-only and track-only GT2 Simulation layouts when paired with a verified regional DB', async () => {
+    const carOnlyPal = buildSyntheticVol([
+      {
+        kind: 'dir',
+        name: 'carparam',
+        children: [synthFile('eng_gtmode_data.dat.gz', 21), synthFile('eng_unistrdb.dat.gz', 22)],
+      },
+      {
+        kind: 'dir',
+        name: 'carobj',
+        children: [synthFile('s0001.cdo.gz', 23), synthFile('s0001.cdp.gz', 24)],
+      },
+    ]);
+    const carReader = new VolReader();
+    const carInfo = await carReader.open(new BufferByteSource(carOnlyPal.bytes));
+    expect(carInfo.warnings).toEqual([]);
+    expect(carInfo.variant).toBe('gt2-sim-pal');
+    expect(isConservativeVolVariant(carInfo.variant)).toBe(false);
+    carReader.close();
+
+    const trackOnlyNtscU = buildSyntheticVol([
+      {
+        kind: 'dir',
+        name: 'carparam',
+        children: [synthFile('usa_gtmode_data.dat.gz', 25), synthFile('usa_unistrdb.dat.gz', 26)],
+      },
+      {
+        kind: 'dir',
+        name: 'crsobj',
+        children: [synthFile('t0001.tro.gz', 27), synthFile('t0001.trp.gz', 28)],
+      },
+    ]);
+    const trackReader = new VolReader();
+    const trackInfo = await trackReader.open(new BufferByteSource(trackOnlyNtscU.bytes));
+    expect(trackInfo.warnings).toEqual([]);
+    expect(trackInfo.variant).toBe('gt2-sim-ntsc-u');
+    expect(isConservativeVolVariant(trackInfo.variant)).toBe(false);
+    trackReader.close();
   });
 
   it('rejects corrupt, truncated, and big-endian GT2K headers with typed VolError and actionable diagnosis', async () => {
