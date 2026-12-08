@@ -6,13 +6,16 @@ import {
   selectDefaultGtdbVariant,
 } from '../../formats/gtdb';
 import type { LocalStore } from '../../io';
-import type {
-  CarLodSelection,
-  CarViewerDebugStats,
-  CarViewerSession,
-  CarViewerSessionSnapshot,
-  HdAspectMode,
-  RenderMode,
+import {
+  type CarLodSelection,
+  type CarViewerDebugStats,
+  type CarViewerSession,
+  type CarViewerSessionSnapshot,
+  HD_QUALITY_PRESET_OPTIONS,
+  type HdAspectMode,
+  type RenderMode,
+  formatResolvedProfileLabel,
+  isValidHdQualityPreset,
 } from '../../renderer';
 import { formatCarYear } from '../carCatalog/carCatalogModel';
 import type { LoadCarCatalogFn } from '../carCatalog';
@@ -375,6 +378,24 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
 
   ps1Options.append(ps1ResField, ditherRow, otRow);
 
+  // HD Quality Preset (Auto / Low / Medium / High / Ultra)
+  const hdQualityField = el('div', 'ogt2-viewer-field');
+  hdQualityField.dataset['testid'] = 'viewer-hd-quality-field';
+  const hdQualityLabel = el('label', 'ogt2-viewer-label', 'HD Quality');
+  hdQualityLabel.htmlFor = 'ogt2-viewer-hd-quality';
+  const hdQualitySelect = el('select', 'ogt2-viewer-select');
+  hdQualitySelect.id = 'ogt2-viewer-hd-quality';
+  hdQualitySelect.name = 'viewerHdQuality';
+  hdQualitySelect.dataset['testid'] = 'viewer-hd-quality-select';
+  for (const preset of HD_QUALITY_PRESET_OPTIONS) {
+    const opt = el('option', undefined, preset.label);
+    opt.value = preset.id;
+    hdQualitySelect.append(opt);
+  }
+  const hdQualityMeta = el('span', 'ogt2-viewer-count', 'Profile: Auto');
+  hdQualityMeta.dataset['testid'] = 'viewer-hd-quality-profile';
+  hdQualityField.append(hdQualityLabel, hdQualitySelect, hdQualityMeta);
+
   // HD Aspect Mode (Widescreen / Classic 4:3)
   const hdAspectField = el('div', 'ogt2-viewer-field');
   hdAspectField.dataset['testid'] = 'viewer-hd-aspect-field';
@@ -448,6 +469,7 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     paintField,
     modeField,
     ps1Options,
+    hdQualityField,
     hdAspectField,
     crtRow,
     lodField,
@@ -675,7 +697,17 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     ps1Btn.classList.toggle('is-active', isPs1);
     ps1Btn.setAttribute('aria-pressed', String(isPs1));
     ps1Options.hidden = !isPs1;
+    hdQualityField.hidden = isPs1;
     hdAspectField.hidden = isPs1;
+
+    if (hdQualitySelect.value !== snap.hdQualitySettings.preset) {
+      hdQualitySelect.value = snap.hdQualitySettings.preset;
+    }
+    const profileLabel = formatResolvedProfileLabel(snap.resolvedHdQuality.profileId);
+    hdQualityMeta.textContent =
+      snap.hdQualitySettings.preset === 'auto'
+        ? `Resolved: ${profileLabel} (DPR ≤ ${String(snap.resolvedHdQuality.maxDpr)}×)`
+        : `Profile: ${profileLabel} (DPR ≤ ${String(snap.resolvedHdQuality.maxDpr)}×)`;
 
     const isWide = snap.hdAspectMode === 'widescreen';
     hdWideBtn.classList.toggle('is-active', isWide);
@@ -929,6 +961,17 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
 
   hdWideBtn.addEventListener('click', () => applyHdAspect('widescreen'));
   hd43Btn.addEventListener('click', () => applyHdAspect('classic-4-3'));
+
+  hdQualitySelect.addEventListener('change', () => {
+    const value = hdQualitySelect.value;
+    if (isValidHdQualityPreset(value)) {
+      session.setHdQualityPreset(value);
+      const nextSettings = session.getSnapshot().hdQualitySettings;
+      localStore?.savePreferences({ hdQuality: nextSettings });
+    }
+    hdQualitySelect.blur();
+    canvas.focus({ preventScroll: true });
+  });
 
   ps1ResSelect.addEventListener('change', () => {
     const preset = PS1_VIEWER_RESOLUTION_OPTIONS.find((p) => p.id === ps1ResSelect.value);

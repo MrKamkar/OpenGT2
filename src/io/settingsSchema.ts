@@ -10,13 +10,22 @@ import {
 import type { TransmissionMode } from '../physics';
 import type { DriveSessionMode, HdAspectMode, RenderMode } from '../renderer';
 import { DEFAULT_HD_ASPECT_MODE } from '../renderer/graphicsOptions';
+import {
+  DEFAULT_HD_QUALITY_SETTINGS,
+  type HdQualitySettings,
+  cloneHdQualitySettings,
+  createDefaultHdQualitySettings,
+  sanitizeHdQualitySettings,
+} from '../renderer/hdQuality';
 import { DEFAULT_PS1_HEIGHT, DEFAULT_PS1_WIDTH } from '../renderer/ps1Math';
 
 export const LEGACY_SETTINGS_SCHEMA_VERSION_V1 = 1;
-export const LOCAL_SETTINGS_SCHEMA_VERSION = 2;
+export const LEGACY_SETTINGS_SCHEMA_VERSION_V2 = 2;
+export const LOCAL_SETTINGS_SCHEMA_VERSION = 3;
 
 export const LEGACY_SETTINGS_STORAGE_KEY_V1 = 'opengt2:settings:v1';
-export const LOCAL_SETTINGS_STORAGE_KEY = 'opengt2:settings:v2';
+export const LEGACY_SETTINGS_STORAGE_KEY_V2 = 'opengt2:settings:v2';
+export const LOCAL_SETTINGS_STORAGE_KEY = 'opengt2:settings:v3';
 
 export type TouchControlsVisibilityMode = 'auto' | 'on' | 'off';
 
@@ -47,6 +56,7 @@ export interface UserPreferences {
   readonly lastPaintIndex: number;
   readonly touchControlsMode: TouchControlsVisibilityMode;
   readonly keyBindings: InputBindings;
+  readonly hdQuality: HdQualitySettings;
 }
 
 export type UserPreferencesPatch = Partial<Omit<UserPreferences, 'schemaVersion'>>;
@@ -98,12 +108,14 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = Object.freeze({
   lastPaintIndex: 0,
   touchControlsMode: DEFAULT_TOUCH_CONTROLS_MODE,
   keyBindings: cloneInputBindingsMap(DEFAULT_INPUT_BINDINGS),
+  hdQuality: DEFAULT_HD_QUALITY_SETTINGS,
 });
 
 export function createDefaultUserPreferences(): UserPreferences {
   return {
     ...DEFAULT_USER_PREFERENCES,
     keyBindings: cloneInputBindingsMap(DEFAULT_INPUT_BINDINGS),
+    hdQuality: createDefaultHdQualitySettings(),
   };
 }
 
@@ -233,7 +245,7 @@ function parseTouchControlsMode(value: unknown): TouchControlsVisibilityMode {
 
 function parseCommonFields(obj: Record<string, unknown>): Omit<
   UserPreferences,
-  'schemaVersion' | 'touchControlsMode' | 'keyBindings'
+  'schemaVersion' | 'touchControlsMode' | 'keyBindings' | 'hdQuality'
 > {
   const renderMode: RenderMode = obj['renderMode'] === 'ps1' ? 'ps1' : 'hd';
   const hdAspectMode: HdAspectMode =
@@ -297,9 +309,10 @@ function parseCommonFields(obj: Record<string, unknown>): Omit<
 }
 
 /**
- * Pure deterministic settings parser & schema migrator (`M12.3`):
- * - `schemaVersion: 2`: validates and sanitizes all v2 fields (including `touchControlsMode` and `keyBindings`).
- * - `schemaVersion: 1`: deterministically migrates all v1 preferences to v2 while initializing new v2 fields to clean defaults.
+ * Pure deterministic settings parser & schema migrator (`M12.3` -> `M13.1`):
+ * - `schemaVersion: 3`: validates and sanitizes all v3 fields (including `hdQuality` preset & overrides).
+ * - `schemaVersion: 2`: deterministically migrates all v2 preferences (`touchControlsMode`, `keyBindings`, etc.) to v3.
+ * - `schemaVersion: 1`: deterministically migrates all v1 preferences through v2 -> v3 while initializing new fields to clean defaults.
  * - Corrupt JSON, unknown/future schema versions, or non-object payloads fall back cleanly to defaults.
  */
 export function migrateAndParseSettingsJson(raw: string | null | undefined): SettingsParseResult {
@@ -341,8 +354,24 @@ export function migrateAndParseSettingsJson(raw: string | null | undefined): Set
         ...common,
         touchControlsMode: DEFAULT_TOUCH_CONTROLS_MODE,
         keyBindings: cloneInputBindingsMap(DEFAULT_INPUT_BINDINGS),
+        hdQuality: createDefaultHdQualitySettings(),
       },
       migratedFromVersion: LEGACY_SETTINGS_SCHEMA_VERSION_V1,
+      fellBackToDefaults: false,
+    };
+  }
+
+  if (version === LEGACY_SETTINGS_SCHEMA_VERSION_V2) {
+    const common = parseCommonFields(obj);
+    return {
+      preferences: {
+        schemaVersion: LOCAL_SETTINGS_SCHEMA_VERSION,
+        ...common,
+        touchControlsMode: parseTouchControlsMode(obj['touchControlsMode']),
+        keyBindings: sanitizePersistedKeyBindings(obj['keyBindings']),
+        hdQuality: createDefaultHdQualitySettings(),
+      },
+      migratedFromVersion: LEGACY_SETTINGS_SCHEMA_VERSION_V2,
       fellBackToDefaults: false,
     };
   }
@@ -355,6 +384,7 @@ export function migrateAndParseSettingsJson(raw: string | null | undefined): Set
         ...common,
         touchControlsMode: parseTouchControlsMode(obj['touchControlsMode']),
         keyBindings: sanitizePersistedKeyBindings(obj['keyBindings']),
+        hdQuality: cloneHdQualitySettings(sanitizeHdQualitySettings(obj['hdQuality'])),
       },
       migratedFromVersion: null,
       fellBackToDefaults: false,
@@ -370,7 +400,7 @@ export function migrateAndParseSettingsJson(raw: string | null | undefined): Set
 }
 
 /**
- * Defensively parses and migrates serialized `UserPreferences` JSON to schema `v2`.
+ * Defensively parses and migrates serialized `UserPreferences` JSON to schema `v3`.
  */
 export function parseUserPreferencesJson(raw: string | null | undefined): UserPreferences {
   return migrateAndParseSettingsJson(raw).preferences;

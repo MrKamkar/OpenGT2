@@ -317,9 +317,13 @@ export class CarRenderer {
     const hdCrtFilter = options.hd?.crtFilter ?? options.crtFilter;
     const hdAspectMode = options.hd?.hdAspectMode ?? options.hdAspectMode;
     const hdWireframe = options.hd?.wireframe ?? options.wireframe;
+    const hdRenderScale = options.hd?.hdRenderScale;
+    const hdMsaaSamples = options.hd?.msaaSamples;
     const hdRenderOptions: HdRenderOptions = {
       ...(hdCrtFilter !== undefined ? { crtFilter: hdCrtFilter } : {}),
       ...(hdAspectMode !== undefined ? { hdAspectMode } : {}),
+      ...(hdRenderScale !== undefined ? { hdRenderScale } : {}),
+      ...(hdMsaaSamples !== undefined ? { msaaSamples: hdMsaaSamples } : {}),
       ...(hdWireframe !== undefined ? { wireframe: hdWireframe } : {}),
     };
 

@@ -3,11 +3,14 @@ import type { LocalStore } from '../../io';
 import {
   DEFAULT_FREECAM_MAX_SPEED_MPS,
   DEFAULT_FREECAM_MIN_SPEED_MPS,
+  HD_QUALITY_PRESET_OPTIONS,
   type HdAspectMode,
   type RenderMode,
   type TrackViewerDebugStats,
   type TrackViewerSession,
   type TrackViewerSessionSnapshot,
+  formatResolvedProfileLabel,
+  isValidHdQualityPreset,
 } from '../../renderer';
 import { PS1_VIEWER_RESOLUTION_OPTIONS } from '../carViewer/carViewerModel';
 import {
@@ -328,6 +331,24 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
 
   ps1Options.append(ps1ResField, ditherRow, snapRow, affineRow);
 
+  // HD Quality Preset (Auto / Low / Medium / High / Ultra)
+  const hdQualityField = el('div', 'ogt2-viewer-field');
+  hdQualityField.dataset['testid'] = 'track-hd-quality-field';
+  const hdQualityLabel = el('label', 'ogt2-viewer-label', 'HD Quality');
+  hdQualityLabel.htmlFor = 'ogt2-track-hd-quality';
+  const hdQualitySelect = el('select', 'ogt2-viewer-select');
+  hdQualitySelect.id = 'ogt2-track-hd-quality';
+  hdQualitySelect.name = 'trackHdQuality';
+  hdQualitySelect.dataset['testid'] = 'track-hd-quality-select';
+  for (const preset of HD_QUALITY_PRESET_OPTIONS) {
+    const opt = el('option', undefined, preset.label);
+    opt.value = preset.id;
+    hdQualitySelect.append(opt);
+  }
+  const hdQualityMeta = el('span', 'ogt2-viewer-count', 'Profile: Auto');
+  hdQualityMeta.dataset['testid'] = 'track-hd-quality-profile';
+  hdQualityField.append(hdQualityLabel, hdQualitySelect, hdQualityMeta);
+
   // HD Aspect Mode (Widescreen / Classic 4:3)
   const hdAspectField = el('div', 'ogt2-viewer-field');
   hdAspectField.dataset['testid'] = 'track-hd-aspect-field';
@@ -387,7 +408,7 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
   );
   camField.append(teleportBtn, speedHeader, speedInput, camHint);
 
-  controlsBody.append(trackStats, modeField, ps1Options, hdAspectField, crtRow, camField);
+  controlsBody.append(trackStats, modeField, ps1Options, hdQualityField, hdAspectField, crtRow, camField);
   controls.append(controlsHeader, controlsBody);
 
   // Debug HUD (?debug=1 only)
@@ -553,7 +574,17 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
     ps1Btn.classList.toggle('is-active', isPs1);
     ps1Btn.setAttribute('aria-pressed', String(isPs1));
     ps1Options.hidden = !isPs1;
+    hdQualityField.hidden = isPs1;
     hdAspectField.hidden = isPs1;
+
+    if (hdQualitySelect.value !== snap.hdQualitySettings.preset) {
+      hdQualitySelect.value = snap.hdQualitySettings.preset;
+    }
+    const profileLabel = formatResolvedProfileLabel(snap.resolvedHdQuality.profileId);
+    hdQualityMeta.textContent =
+      snap.hdQualitySettings.preset === 'auto'
+        ? `Resolved: ${profileLabel} (DPR ≤ ${String(snap.resolvedHdQuality.maxDpr)}×)`
+        : `Profile: ${profileLabel} (DPR ≤ ${String(snap.resolvedHdQuality.maxDpr)}×)`;
 
     const isWide = snap.hdAspectMode === 'widescreen';
     hdWideBtn.classList.toggle('is-active', isWide);
@@ -689,6 +720,17 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
 
   hdWideBtn.addEventListener('click', () => applyHdAspect('widescreen'));
   hd43Btn.addEventListener('click', () => applyHdAspect('classic-4-3'));
+
+  hdQualitySelect.addEventListener('change', () => {
+    const value = hdQualitySelect.value;
+    if (isValidHdQualityPreset(value)) {
+      session.setHdQualityPreset(value);
+      const nextSettings = session.getSnapshot().hdQualitySettings;
+      localStore?.savePreferences({ hdQuality: nextSettings });
+    }
+    hdQualitySelect.blur();
+    canvas.focus({ preventScroll: true });
+  });
 
   ps1ResSelect.addEventListener('change', () => {
     const preset = PS1_VIEWER_RESOLUTION_OPTIONS.find((p) => p.id === ps1ResSelect.value);

@@ -211,6 +211,7 @@ export function initApp(): void {
       target.setPs1Dithering(prefs.ps1Dithering);
       target.setCrtFilterEnabled(prefs.crtFilterEnabled);
       target.setHdAspectMode(prefs.hdAspectMode);
+      target.setHdQualitySettings(prefs.hdQuality);
     };
 
     if (mode === 'viewer' && hasActiveViewer && carViewerSession !== null && carViewerHandle !== null) {
@@ -458,6 +459,7 @@ export function initApp(): void {
             initialPs1Dithering: currentPrefs.ps1Dithering,
             initialCrtFilterEnabled: currentPrefs.crtFilterEnabled,
             initialHdAspectMode: currentPrefs.hdAspectMode,
+            initialHdQualitySettings: currentPrefs.hdQuality,
             onStateChange(snapshot): void {
               viewerHandleRef?.updateState(snapshot);
             },
@@ -517,6 +519,7 @@ export function initApp(): void {
             initialPs1Dithering: currentPrefs.ps1Dithering,
             initialCrtFilterEnabled: currentPrefs.crtFilterEnabled,
             initialHdAspectMode: currentPrefs.hdAspectMode,
+            initialHdQualitySettings: currentPrefs.hdQuality,
             onStateChange(snapshot): void {
               trackHandleRef?.updateState(snapshot);
             },
@@ -578,6 +581,7 @@ export function initApp(): void {
             initialPs1Dithering: currentPrefs.ps1Dithering,
             initialCrtFilterEnabled: currentPrefs.crtFilterEnabled,
             initialHdAspectMode: currentPrefs.hdAspectMode,
+            initialHdQualitySettings: currentPrefs.hdQuality,
             onStateChange(snapshot): void {
               driveHandleRef?.updateState(snapshot);
             },
@@ -731,6 +735,7 @@ export function initApp(): void {
         sessionRef.setPs1Dithering(prefs.ps1Dithering);
         sessionRef.setCrtFilterEnabled(prefs.crtFilterEnabled);
         sessionRef.setHdAspectMode(prefs.hdAspectMode);
+        sessionRef.setHdQualitySettings(prefs.hdQuality);
       }
     }
     if (driveSession !== null) {

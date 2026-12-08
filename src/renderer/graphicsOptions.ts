@@ -130,6 +130,7 @@ export function computePresentationFramingInto(
   ps1Height: number,
   hdAspectMode: HdAspectMode = DEFAULT_HD_ASPECT_MODE,
   ps1DisplayAspect = DEFAULT_PS1_DISPLAY_ASPECT,
+  hdRenderScale = 1,
 ): MutablePresentationFraming {
   const safeW = Math.max(1, Math.floor(viewportWidth));
   const safeH = Math.max(1, Math.floor(viewportHeight));
@@ -149,6 +150,11 @@ export function computePresentationFramingInto(
     return out;
   }
 
+  const clampedScale =
+    Number.isFinite(hdRenderScale) && hdRenderScale > 0
+      ? Math.max(0.5, Math.min(1.0, hdRenderScale))
+      : 1.0;
+
   if (hdAspectMode === 'classic-4-3') {
     writeLetterboxViewportInto(
       out.presentRect,
@@ -159,8 +165,8 @@ export function computePresentationFramingInto(
       DEFAULT_PS1_DISPLAY_ASPECT,
     );
     out.cameraAspect = out.presentRect.width / out.presentRect.height;
-    out.renderTargetWidth = out.presentRect.width;
-    out.renderTargetHeight = out.presentRect.height;
+    out.renderTargetWidth = Math.max(1, Math.round(out.presentRect.width * clampedScale));
+    out.renderTargetHeight = Math.max(1, Math.round(out.presentRect.height * clampedScale));
     out.isLetterboxed = out.presentRect.width !== safeW || out.presentRect.height !== safeH;
     return out;
   }
@@ -170,8 +176,8 @@ export function computePresentationFramingInto(
   out.presentRect.width = safeW;
   out.presentRect.height = safeH;
   out.cameraAspect = safeW / safeH;
-  out.renderTargetWidth = safeW;
-  out.renderTargetHeight = safeH;
+  out.renderTargetWidth = Math.max(1, Math.round(safeW * clampedScale));
+  out.renderTargetHeight = Math.max(1, Math.round(safeH * clampedScale));
   out.isLetterboxed = false;
   return out;
 }
@@ -188,6 +194,7 @@ export function computePresentationFraming(
   ps1Height: number,
   hdAspectMode: HdAspectMode = DEFAULT_HD_ASPECT_MODE,
   ps1DisplayAspect = DEFAULT_PS1_DISPLAY_ASPECT,
+  hdRenderScale = 1,
 ): PresentationFraming {
   const safeW = Math.max(1, Math.floor(viewportWidth));
   const safeH = Math.max(1, Math.floor(viewportHeight));
@@ -215,6 +222,11 @@ export function computePresentationFraming(
     };
   }
 
+  const clampedScale =
+    Number.isFinite(hdRenderScale) && hdRenderScale > 0
+      ? Math.max(0.5, Math.min(1.0, hdRenderScale))
+      : 1.0;
+
   if (hdAspectMode === 'classic-4-3') {
     const presentRect = computeLetterboxViewport(
       safeW,
@@ -225,8 +237,8 @@ export function computePresentationFraming(
     );
     return {
       cameraAspect: presentRect.width / presentRect.height,
-      renderTargetWidth: presentRect.width,
-      renderTargetHeight: presentRect.height,
+      renderTargetWidth: Math.max(1, Math.round(presentRect.width * clampedScale)),
+      renderTargetHeight: Math.max(1, Math.round(presentRect.height * clampedScale)),
       presentRect,
       isLetterboxed: presentRect.width !== safeW || presentRect.height !== safeH,
     };
@@ -234,8 +246,8 @@ export function computePresentationFraming(
 
   return {
     cameraAspect: safeW / safeH,
-    renderTargetWidth: safeW,
-    renderTargetHeight: safeH,
+    renderTargetWidth: Math.max(1, Math.round(safeW * clampedScale)),
+    renderTargetHeight: Math.max(1, Math.round(safeH * clampedScale)),
     presentRect: { x: 0, y: 0, width: safeW, height: safeH },
     isLetterboxed: false,
   };

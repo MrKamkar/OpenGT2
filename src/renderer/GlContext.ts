@@ -1,3 +1,5 @@
+import { invalidateGlCapabilityCache } from './hdQuality';
+
 export interface RgbaColor {
   readonly r: number;
   readonly g: number;
@@ -47,6 +49,7 @@ export interface GlContextLifecycleListener {
 export interface GlContextOptions {
   readonly clearColor?: RgbaColor;
   readonly getDevicePixelRatio?: () => number;
+  readonly maxDevicePixelRatio?: number | null;
   readonly createResizeObserver?: (onResize: () => void) => ResizeObserverLike;
   readonly onContextLost?: () => void;
   readonly onContextRestored?: () => void;
@@ -92,6 +95,7 @@ export class GlContext {
 
   private clearColorValue: RgbaColor;
   private readonly getDevicePixelRatio: () => number;
+  private maxDevicePixelRatio: number | null;
   private readonly onContextLostCallback: (() => void) | undefined;
   private readonly onContextRestoredCallback: (() => void) | undefined;
   private resizeObserver: ResizeObserverLike | null = null;
@@ -102,6 +106,7 @@ export class GlContext {
   private readonly handleContextLost = (event: Event): void => {
     event.preventDefault();
     this.contextLost = true;
+    invalidateGlCapabilityCache(this.gl);
     this.onContextLostCallback?.();
     for (const listener of this.contextListeners) {
       listener.onContextLost?.();
@@ -110,6 +115,7 @@ export class GlContext {
 
   private readonly handleContextRestored = (): void => {
     this.contextLost = false;
+    invalidateGlCapabilityCache(this.gl);
     this.resize();
     this.onContextRestoredCallback?.();
     for (const listener of this.contextListeners) {
@@ -131,6 +137,13 @@ export class GlContext {
     this.gl = gl;
     this.clearColorValue = options.clearColor ?? DEFAULT_CLEAR_COLOR;
     this.getDevicePixelRatio = options.getDevicePixelRatio ?? defaultDevicePixelRatio;
+    this.maxDevicePixelRatio =
+      options.maxDevicePixelRatio !== undefined &&
+      options.maxDevicePixelRatio !== null &&
+      Number.isFinite(options.maxDevicePixelRatio) &&
+      options.maxDevicePixelRatio > 0
+        ? options.maxDevicePixelRatio
+        : null;
     this.onContextLostCallback = options.onContextLost;
     this.onContextRestoredCallback = options.onContextRestored;
     this.contextLost = gl.isContextLost();
@@ -191,13 +204,31 @@ export class GlContext {
     this.clear();
   }
 
+  public getEffectiveDevicePixelRatio(): number {
+    const rawDpr = this.getDevicePixelRatio();
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+    if (this.maxDevicePixelRatio !== null) {
+      return Math.min(dpr, this.maxDevicePixelRatio);
+    }
+    return dpr;
+  }
+
+  public setMaxDevicePixelRatio(maxDpr: number | null): void {
+    const nextCap =
+      maxDpr !== null && Number.isFinite(maxDpr) && maxDpr > 0 ? maxDpr : null;
+    if (this.maxDevicePixelRatio === nextCap) {
+      return;
+    }
+    this.maxDevicePixelRatio = nextCap;
+    this.resize();
+  }
+
   public resize(): void {
     if (this.disposed) {
       return;
     }
 
-    const rawDpr = this.getDevicePixelRatio();
-    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+    const dpr = this.getEffectiveDevicePixelRatio();
     const cssWidth = this.canvas.clientWidth > 0 ? this.canvas.clientWidth : this.canvas.width;
     const cssHeight = this.canvas.clientHeight > 0 ? this.canvas.clientHeight : this.canvas.height;
     const pixelWidth = Math.max(1, Math.round(cssWidth * dpr));

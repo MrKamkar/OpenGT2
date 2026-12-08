@@ -387,6 +387,8 @@ export interface HdPipelineOptions {
 export interface HdRenderOptions {
   readonly crtFilter?: boolean;
   readonly hdAspectMode?: HdAspectMode;
+  readonly hdRenderScale?: number;
+  readonly msaaSamples?: number;
   readonly wireframe?: boolean;
 }
 
@@ -590,23 +592,35 @@ export class HdPipeline {
     return this.activeSamples;
   }
 
-  private ensureFramebuffers(width: number, height: number): void {
+  private ensureFramebuffers(width: number, height: number, requestedSamplesOverride?: number): void {
     const safeW = Math.max(1, Math.floor(width));
     const safeH = Math.max(1, Math.floor(height));
-    if (safeW === this.fboWidth && safeH === this.fboHeight && this.resolveFbo !== null) {
-      return;
-    }
-
-    this.releaseFramebuffers();
     const gl = this.gl;
 
     const maxSamplesRaw: unknown = gl.getParameter(gl.MAX_SAMPLES);
     const maxDriverSamples =
       typeof maxSamplesRaw === 'number' && Number.isFinite(maxSamplesRaw) ? maxSamplesRaw : 0;
+    const requestedSamples =
+      requestedSamplesOverride !== undefined
+        ? Math.max(0, Math.floor(requestedSamplesOverride))
+        : this.msaaRequested
+          ? this.maxRequestedSamples
+          : 0;
     const samples =
-      this.msaaRequested && maxDriverSamples >= 2
-        ? Math.min(this.maxRequestedSamples, maxDriverSamples)
+      requestedSamples >= 2 && maxDriverSamples >= 2
+        ? Math.min(requestedSamples, maxDriverSamples)
         : 0;
+
+    if (
+      safeW === this.fboWidth &&
+      safeH === this.fboHeight &&
+      samples === this.activeSamples &&
+      this.resolveFbo !== null
+    ) {
+      return;
+    }
+
+    this.releaseFramebuffers();
 
     const resolveFbo = gl.createFramebuffer();
     const resolveColorTex = gl.createTexture();
@@ -790,10 +804,12 @@ export class HdPipeline {
       safeW,
       safeH,
       hdAspectMode,
+      undefined,
+      options.hdRenderScale ?? 1,
     );
     const rtW = framing.renderTargetWidth;
     const rtH = framing.renderTargetHeight;
-    this.ensureFramebuffers(rtW, rtH);
+    this.ensureFramebuffers(rtW, rtH, options.msaaSamples);
 
     const gl = this.gl;
     const wireframe = options.wireframe ?? this.defaultWireframe;

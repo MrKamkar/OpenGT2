@@ -21,6 +21,9 @@ import {
   type DriveSession,
   type DriveSessionSnapshot,
   type DriveTelemetrySnapshot,
+  HD_QUALITY_PRESET_OPTIONS,
+  formatResolvedProfileLabel,
+  isValidHdQualityPreset,
 } from '../../renderer';
 import type { LoadCarCatalogFn } from '../carCatalog';
 import {
@@ -162,6 +165,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     session.setPs1Dithering(savedPrefs.ps1Dithering);
     session.setCrtFilterEnabled(savedPrefs.crtFilterEnabled);
     session.setHdAspectMode(savedPrefs.hdAspectMode);
+    session.setHdQualitySettings(savedPrefs.hdQuality);
     session.setGhostEnabled(savedPrefs.ghostEnabled);
   }
   let lastPaintModelRef: unknown = null;
@@ -452,6 +456,25 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
 
   ps1Box.append(resLabel, resSelect, ditherRow);
 
+  // HD Quality Preset (Auto / Low / Medium / High / Ultra)
+  const hdQualityField = el('div', 'ogt2-viewer-field');
+  hdQualityField.dataset['testid'] = 'drive-hd-quality-field';
+  const hdQualityLabel = el('label', 'ogt2-viewer-label', 'HD Quality');
+  hdQualityLabel.htmlFor = 'ogt2-drive-hd-quality';
+  const hdQualitySelect = el('select', 'ogt2-viewer-select');
+  hdQualitySelect.id = 'ogt2-drive-hd-quality';
+  hdQualitySelect.name = 'driveHdQuality';
+  hdQualitySelect.dataset['testid'] = 'drive-hd-quality-select';
+  for (const preset of HD_QUALITY_PRESET_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = preset.id;
+    opt.textContent = preset.label;
+    hdQualitySelect.append(opt);
+  }
+  const hdQualityMeta = el('span', 'ogt2-viewer-count', 'Profile: Auto');
+  hdQualityMeta.dataset['testid'] = 'drive-hd-quality-profile';
+  hdQualityField.append(hdQualityLabel, hdQualitySelect, hdQualityMeta);
+
   // HD Aspect Mode (Widescreen / Classic 4:3)
   const hdAspectField = el('div', 'ogt2-viewer-field');
   hdAspectField.dataset['testid'] = 'drive-hd-aspect-field';
@@ -648,6 +671,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     absField,
     modeField,
     ps1Box,
+    hdQualityField,
     hdAspectField,
     crtRow,
     touchField,
@@ -1333,6 +1357,16 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(hd43Btn);
   });
 
+  hdQualitySelect.addEventListener('change', () => {
+    const value = hdQualitySelect.value;
+    if (isValidHdQualityPreset(value)) {
+      session.setHdQualityPreset(value);
+      const nextSettings = session.getSnapshot().hdQualitySettings;
+      localStore?.savePreferences({ hdQuality: nextSettings });
+    }
+    refocusCanvas(hdQualitySelect);
+  });
+
   crtCheck.addEventListener('change', () => {
     session.setCrtFilterEnabled(crtCheck.checked);
     localStore?.savePreferences({ crtFilterEnabled: crtCheck.checked });
@@ -1389,6 +1423,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
       session.setPs1Dithering(defaults.ps1Dithering);
       session.setCrtFilterEnabled(defaults.crtFilterEnabled);
       session.setHdAspectMode(defaults.hdAspectMode);
+      session.setHdQualitySettings(defaults.hdQuality);
       session.setTransmissionMode(defaults.transmissionMode);
       session.setAbsEnabled(defaults.absEnabled);
       session.setGhostEnabled(defaults.ghostEnabled);
@@ -1568,7 +1603,17 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     hdModeBtn.classList.toggle('is-active', snapshot.renderMode === 'hd');
     ps1ModeBtn.classList.toggle('is-active', snapshot.renderMode === 'ps1');
     ps1Box.hidden = snapshot.renderMode !== 'ps1';
+    hdQualityField.hidden = snapshot.renderMode === 'ps1';
     hdAspectField.hidden = snapshot.renderMode === 'ps1';
+    if (hdQualitySelect.value !== snapshot.hdQualitySettings.preset) {
+      hdQualitySelect.value = snapshot.hdQualitySettings.preset;
+    }
+    const profileLabel = formatResolvedProfileLabel(snapshot.resolvedHdQuality.profileId);
+    const scalePct = Math.round(snapshot.dynamicRenderScale * 100);
+    hdQualityMeta.textContent =
+      snapshot.hdQualitySettings.preset === 'auto'
+        ? `Resolved: ${profileLabel} · ${String(scalePct)}% scale`
+        : `Profile: ${profileLabel} · ${String(scalePct)}% scale`;
     const isWide = snapshot.hdAspectMode === 'widescreen';
     hdWideBtn.classList.toggle('is-active', isWide);
     hdWideBtn.setAttribute('aria-pressed', String(isWide));

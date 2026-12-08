@@ -785,6 +785,7 @@ export class DriveRenderer {
 
   private hdWidth = 0;
   private hdHeight = 0;
+  private hdActiveSamples = 0;
   private hdResolveFbo: WebGLFramebuffer | null = null;
   private hdResolveColorTex: WebGLTexture | null = null;
   private hdResolveDepthRb: WebGLRenderbuffer | null = null;
@@ -1528,10 +1529,12 @@ export class DriveRenderer {
       safeW,
       safeH,
       hdAspectMode,
+      undefined,
+      options.hdRenderScale ?? 1,
     );
     const rtW = framing.renderTargetWidth;
     const rtH = framing.renderTargetHeight;
-    this.ensureHdFramebuffers(rtW, rtH);
+    this.ensureHdFramebuffers(rtW, rtH, options.msaaSamples);
     const gl = this.gl;
 
     const renderTarget = this.hdMsaaFbo ?? this.hdResolveFbo;
@@ -1892,20 +1895,36 @@ export class DriveRenderer {
     return this.lastStats;
   }
 
-  private ensureHdFramebuffers(width: number, height: number): void {
-    if (width === this.hdWidth && height === this.hdHeight && this.hdResolveFbo !== null) {
-      return;
-    }
-
-    this.releaseHdFramebuffers();
+  private ensureHdFramebuffers(
+    width: number,
+    height: number,
+    requestedSamplesOverride?: number,
+  ): void {
     const gl = this.gl;
     const maxSamplesRaw: unknown = gl.getParameter(gl.MAX_SAMPLES);
     const maxDriverSamples =
       typeof maxSamplesRaw === 'number' && Number.isFinite(maxSamplesRaw) ? maxSamplesRaw : 0;
+    const requestedSamples =
+      requestedSamplesOverride !== undefined
+        ? Math.max(0, Math.floor(requestedSamplesOverride))
+        : this.msaaRequested
+          ? this.maxRequestedSamples
+          : 0;
     const samples =
-      this.msaaRequested && maxDriverSamples >= 2
-        ? Math.min(this.maxRequestedSamples, maxDriverSamples)
+      requestedSamples >= 2 && maxDriverSamples >= 2
+        ? Math.min(requestedSamples, maxDriverSamples)
         : 0;
+
+    if (
+      width === this.hdWidth &&
+      height === this.hdHeight &&
+      samples === this.hdActiveSamples &&
+      this.hdResolveFbo !== null
+    ) {
+      return;
+    }
+
+    this.releaseHdFramebuffers();
 
     const resolveFbo = gl.createFramebuffer();
     const resolveColorTex = gl.createTexture();
@@ -2015,6 +2034,7 @@ export class DriveRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.hdWidth = width;
     this.hdHeight = height;
+    this.hdActiveSamples = samples;
     this.hdResolveFbo = resolveFbo;
     this.hdResolveColorTex = resolveColorTex;
     this.hdResolveDepthRb = resolveDepthRb;
@@ -2099,6 +2119,7 @@ export class DriveRenderer {
     }
     this.hdWidth = 0;
     this.hdHeight = 0;
+    this.hdActiveSamples = 0;
   }
 
   private releasePs1Framebuffer(): void {
@@ -2198,6 +2219,9 @@ export class DriveRenderer {
     this.hdMsaaFbo = null;
     this.hdMsaaColorRb = null;
     this.hdMsaaDepthRb = null;
+    this.hdWidth = 0;
+    this.hdHeight = 0;
+    this.hdActiveSamples = 0;
     this.trackMesh = null;
     this.trackAtlas = null;
     this.trackModel = null;

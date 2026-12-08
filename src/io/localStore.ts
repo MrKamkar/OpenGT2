@@ -17,7 +17,9 @@ import {
   DEFAULT_TOUCH_CONTROLS_MODE,
   DEFAULT_USER_PREFERENCES,
   LEGACY_SETTINGS_SCHEMA_VERSION_V1,
+  LEGACY_SETTINGS_SCHEMA_VERSION_V2,
   LEGACY_SETTINGS_STORAGE_KEY_V1,
+  LEGACY_SETTINGS_STORAGE_KEY_V2,
   LOCAL_SETTINGS_SCHEMA_VERSION,
   LOCAL_SETTINGS_STORAGE_KEY,
   type SettingsParseResult,
@@ -34,7 +36,9 @@ export {
   DEFAULT_TOUCH_CONTROLS_MODE,
   DEFAULT_USER_PREFERENCES,
   LEGACY_SETTINGS_SCHEMA_VERSION_V1,
+  LEGACY_SETTINGS_SCHEMA_VERSION_V2,
   LEGACY_SETTINGS_STORAGE_KEY_V1,
+  LEGACY_SETTINGS_STORAGE_KEY_V2,
   LOCAL_SETTINGS_SCHEMA_VERSION,
   LOCAL_SETTINGS_STORAGE_KEY,
   createDefaultUserPreferences,
@@ -62,6 +66,7 @@ export interface KeyValueStorageLike {
 export interface LocalStoreOptions {
   readonly storage?: KeyValueStorageLike | null;
   readonly settingsKey?: string;
+  readonly legacySettingsKeyV2?: string;
   readonly legacySettingsKeyV1?: string;
   readonly historyKey?: string;
 }
@@ -102,8 +107,8 @@ function resolveBrowserLocalStorage(): KeyValueStorageLike | null {
 }
 
 /**
- * Versioned local persistence manager for user preferences (`v2` with automatic `v1 -> v2`
- * migration, `M12.3`) and per-track lap/race history keyed by `volFingerprint` (`M10.8`).
+ * Versioned local persistence manager for user preferences (`v3` with automatic `v1 -> v2 -> v3`
+ * migration, `M12.3` / `M13.1`) and per-track lap/race history keyed by `volFingerprint` (`M10.8`).
  * Falls back gracefully to in-memory storage when `localStorage` is unavailable or restricted.
  */
 export class LocalStore {
@@ -111,6 +116,7 @@ export class LocalStore {
   private readonly fallbackStorage = createMemoryKeyValueStorage();
   private useFallback = false;
   private readonly settingsKey: string;
+  private readonly legacySettingsKeyV2: string;
   private readonly legacySettingsKeyV1: string;
   private readonly historyKey: string;
 
@@ -121,6 +127,7 @@ export class LocalStore {
       this.useFallback = true;
     }
     this.settingsKey = options.settingsKey ?? LOCAL_SETTINGS_STORAGE_KEY;
+    this.legacySettingsKeyV2 = options.legacySettingsKeyV2 ?? LEGACY_SETTINGS_STORAGE_KEY_V2;
     this.legacySettingsKeyV1 = options.legacySettingsKeyV1 ?? LEGACY_SETTINGS_STORAGE_KEY_V1;
     this.historyKey = options.historyKey ?? LOCAL_HISTORY_STORAGE_KEY;
   }
@@ -161,27 +168,40 @@ export class LocalStore {
     }
   }
 
+  private cleanupLegacySettingsKeys(): void {
+    if (this.legacySettingsKeyV2 !== this.settingsKey) {
+      this.removeRaw(this.legacySettingsKeyV2);
+    }
+    if (this.legacySettingsKeyV1 !== this.settingsKey) {
+      this.removeRaw(this.legacySettingsKeyV1);
+    }
+  }
+
   /**
-   * Loads user preferences from `v2` storage, deterministically migrating any legacy `v1`
-   * payload into `v2` (and persisting the upgraded record cleanly) when `v2` is absent.
+   * Loads user preferences from `v3` storage, deterministically migrating any legacy `v2` or `v1`
+   * payload into `v3` (and persisting the upgraded record cleanly) when `v3` is absent.
    */
   public loadPreferences(): UserPreferences {
-    const rawV2 = this.readRaw(this.settingsKey);
-    if (rawV2 !== null) {
-      const parsed = migrateAndParseSettingsJson(rawV2);
+    const rawV3 = this.readRaw(this.settingsKey);
+    if (rawV3 !== null) {
+      const parsed = migrateAndParseSettingsJson(rawV3);
       if (parsed.migratedFromVersion !== null) {
         this.writeRaw(this.settingsKey, serializeUserPreferencesJson(parsed.preferences));
       }
       return parsed.preferences;
     }
 
-    if (this.legacySettingsKeyV1 !== this.settingsKey) {
-      const rawV1 = this.readRaw(this.legacySettingsKeyV1);
-      if (rawV1 !== null) {
-        const parsed = migrateAndParseSettingsJson(rawV1);
+    const legacyKeys = [this.legacySettingsKeyV2, this.legacySettingsKeyV1];
+    for (const legacyKey of legacyKeys) {
+      if (legacyKey === this.settingsKey) {
+        continue;
+      }
+      const rawLegacy = this.readRaw(legacyKey);
+      if (rawLegacy !== null) {
+        const parsed = migrateAndParseSettingsJson(rawLegacy);
         if (!parsed.fellBackToDefaults) {
           this.writeRaw(this.settingsKey, serializeUserPreferencesJson(parsed.preferences));
-          this.removeRaw(this.legacySettingsKeyV1);
+          this.cleanupLegacySettingsKeys();
         }
         return parsed.preferences;
       }
@@ -200,21 +220,17 @@ export class LocalStore {
       }),
     );
     this.writeRaw(this.settingsKey, serializeUserPreferencesJson(merged));
-    if (this.legacySettingsKeyV1 !== this.settingsKey) {
-      this.removeRaw(this.legacySettingsKeyV1);
-    }
+    this.cleanupLegacySettingsKeys();
     return merged;
   }
 
   /**
-   * Resets only user preferences back to clean `v2` defaults without touching per-track
-   * lap/race history or saved ghosts (`M12.3`).
+   * Resets only user preferences back to clean `v3` defaults without touching per-track
+   * lap/race history or saved ghosts (`M12.3` / `M13.1`).
    */
   public resetPreferencesToDefaults(): UserPreferences {
     this.removeRaw(this.settingsKey);
-    if (this.legacySettingsKeyV1 !== this.settingsKey) {
-      this.removeRaw(this.legacySettingsKeyV1);
-    }
+    this.cleanupLegacySettingsKeys();
     return createDefaultUserPreferences();
   }
 
@@ -263,14 +279,12 @@ export class LocalStore {
   }
 
   /**
-   * Clears both saved user preferences (v2 + legacy v1) and all lap/race time history
+   * Clears both saved user preferences (v3 + legacy v2/v1) and all lap/race time history
    * (wired into global "Clear Data").
    */
   public clearAll(): void {
     this.removeRaw(this.settingsKey);
-    if (this.legacySettingsKeyV1 !== this.settingsKey) {
-      this.removeRaw(this.legacySettingsKeyV1);
-    }
+    this.cleanupLegacySettingsKeys();
     this.removeRaw(this.historyKey);
   }
 }

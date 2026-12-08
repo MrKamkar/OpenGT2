@@ -17,6 +17,16 @@ import {
   createPresentationFramingScratch,
 } from './graphicsOptions';
 import {
+  DEFAULT_HD_QUALITY_SETTINGS,
+  type HdHardwareCapabilities,
+  type HdQualityPresetId,
+  type HdQualitySettings,
+  type ResolvedHdQualityConfig,
+  cloneHdQualitySettings,
+  probeHdHardwareCapabilities,
+  resolveHdQualityConfig,
+} from './hdQuality';
+import {
   DEFAULT_PS1_HEIGHT,
   DEFAULT_PS1_WIDTH,
 } from './ps1Math';
@@ -35,6 +45,7 @@ export interface CarViewerGlContextLike {
   getSize(): GlViewportSize;
   clear(): void;
   addContextListener?(listener: GlContextLifecycleListener): () => void;
+  setMaxDevicePixelRatio?(maxDpr: number | null): void;
 }
 
 export interface CarViewerPixelSample {
@@ -106,6 +117,8 @@ export interface CarViewerSessionSnapshot {
   readonly ps1Dithering: boolean;
   readonly crtFilterEnabled: boolean;
   readonly hdAspectMode: HdAspectMode;
+  readonly hdQualitySettings: HdQualitySettings;
+  readonly resolvedHdQuality: ResolvedHdQualityConfig;
   readonly ps1OrderingTable: boolean;
   readonly lodSelection: CarLodSelection;
   readonly activeLodIndex: number;
@@ -137,6 +150,7 @@ export interface CarViewerSessionOptions {
   readonly initialPs1Dithering?: boolean;
   readonly initialCrtFilterEnabled?: boolean;
   readonly initialHdAspectMode?: HdAspectMode;
+  readonly initialHdQualitySettings?: HdQualitySettings;
   readonly rendererFactory?: (
     gl: WebGL2CarRendererContext,
     options: CarRendererOptions,
@@ -253,6 +267,9 @@ export class CarViewerSession {
   private ps1Dithering: boolean;
   private crtFilterEnabled: boolean;
   private hdAspectMode: HdAspectMode;
+  private hardwareCapabilities: HdHardwareCapabilities;
+  private hdQualitySettings: HdQualitySettings;
+  private resolvedHdQuality: ResolvedHdQualityConfig;
   private readonly framingScratch = createPresentationFramingScratch();
   private ps1OrderingTable = false;
   private lodSelection: CarLodSelection = 'auto';
@@ -355,6 +372,15 @@ export class CarViewerSession {
     this.ps1Dithering = options.initialPs1Dithering ?? true;
     this.crtFilterEnabled = options.initialCrtFilterEnabled ?? false;
     this.hdAspectMode = options.initialHdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
+    this.hardwareCapabilities = probeHdHardwareCapabilities({ gl: this.gl });
+    this.hdQualitySettings = cloneHdQualitySettings(
+      options.initialHdQualitySettings ?? DEFAULT_HD_QUALITY_SETTINGS,
+    );
+    this.resolvedHdQuality = resolveHdQualityConfig(
+      this.hdQualitySettings,
+      this.hardwareCapabilities,
+    );
+    this.glContext.setMaxDevicePixelRatio?.(this.resolvedHdQuality.maxDpr);
     this.rendererFactory =
       options.rendererFactory ?? ((gl, rendererOpts) => new CarRenderer(gl, rendererOpts));
     this.raf = options.raf ?? defaultRafScheduler();
@@ -566,6 +592,30 @@ export class CarViewerSession {
     this.emitStateChange();
   }
 
+  public setHdQualitySettings(settings: HdQualitySettings): void {
+    if (this.disposed) {
+      return;
+    }
+    this.hdQualitySettings = cloneHdQualitySettings(settings);
+    this.resolvedHdQuality = resolveHdQualityConfig(
+      this.hdQualitySettings,
+      this.hardwareCapabilities,
+    );
+    this.glContext.setMaxDevicePixelRatio?.(this.resolvedHdQuality.maxDpr);
+    this.renderCurrentFrame();
+    this.emitStateChange();
+  }
+
+  public setHdQualityPreset(preset: HdQualityPresetId): void {
+    if (this.disposed) {
+      return;
+    }
+    this.setHdQualitySettings({
+      preset,
+      overrides: this.hdQualitySettings.overrides,
+    });
+  }
+
   public setPs1OrderingTable(enabled: boolean): void {
     if (this.disposed || this.ps1OrderingTable === enabled) {
       return;
@@ -663,6 +713,8 @@ export class CarViewerSession {
       hd: {
         crtFilter: this.crtFilterEnabled,
         hdAspectMode: this.hdAspectMode,
+        hdRenderScale: this.resolvedHdQuality.maxRenderScale,
+        msaaSamples: this.resolvedHdQuality.msaaSamples,
       },
     });
 
@@ -694,6 +746,8 @@ export class CarViewerSession {
       ps1Dithering: this.ps1Dithering,
       crtFilterEnabled: this.crtFilterEnabled,
       hdAspectMode: this.hdAspectMode,
+      hdQualitySettings: this.hdQualitySettings,
+      resolvedHdQuality: this.resolvedHdQuality,
       ps1OrderingTable: this.ps1OrderingTable,
       lodSelection: this.lodSelection,
       activeLodIndex: this.activeLodIndex,
@@ -846,6 +900,12 @@ export class CarViewerSession {
     }
     this.contextLost = false;
     this.restoredCount += 1;
+    this.hardwareCapabilities = probeHdHardwareCapabilities({ gl: this.gl, forceRefresh: true });
+    this.resolvedHdQuality = resolveHdQualityConfig(
+      this.hdQualitySettings,
+      this.hardwareCapabilities,
+    );
+    this.glContext.setMaxDevicePixelRatio?.(this.resolvedHdQuality.maxDpr);
     this.lastGlError = {
       code: GL_NO_ERROR_CODE,
       name: 'NO_ERROR',
@@ -894,6 +954,8 @@ export class CarViewerSession {
         crtFilter: this.crtFilterEnabled,
       },
       hd: {
+        msaa: this.resolvedHdQuality.msaaSamples >= 2,
+        maxSamples: Math.max(1, this.resolvedHdQuality.msaaSamples),
         crtFilter: this.crtFilterEnabled,
         hdAspectMode: this.hdAspectMode,
       },

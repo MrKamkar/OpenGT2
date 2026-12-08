@@ -73,8 +73,15 @@ import type {
 } from './carViewerSession';
 import { ChaseCamera, type ChaseCameraPresetId } from './chaseCamera';
 import {
+  DynamicQualityScaler,
+  type DynamicScaleState,
+  applyDynamicQualityStepDownInto,
+} from './dynamicScaler';
+import {
   FrameProfiler,
   type FrameProfilerSummary,
+  type MutableFrameProfilerSummary,
+  SINGLE_CAR_DRAW_CALL_BUDGET,
 } from './frameProfiler';
 import { FreeCamera } from './freecam';
 import {
@@ -83,6 +90,18 @@ import {
   computePresentationFramingInto,
   createPresentationFramingScratch,
 } from './graphicsOptions';
+import {
+  DEFAULT_HD_QUALITY_SETTINGS,
+  type HdHardwareCapabilities,
+  type HdQualityPresetId,
+  type HdQualitySettings,
+  type MutableResolvedHdQualityConfig,
+  type ResolvedHdQualityConfig,
+  cloneHdQualitySettings,
+  createMutableResolvedHdQualityScratch,
+  probeHdHardwareCapabilities,
+  resolveHdQualityConfig,
+} from './hdQuality';
 import {
   type DriveGhostCarAsset,
   type DriveGhostCarRenderInstance,
@@ -222,6 +241,9 @@ export interface DriveSessionSnapshot {
   readonly ps1Dithering: boolean;
   readonly crtFilterEnabled: boolean;
   readonly hdAspectMode: HdAspectMode;
+  readonly hdQualitySettings: HdQualitySettings;
+  readonly resolvedHdQuality: ResolvedHdQualityConfig;
+  readonly dynamicRenderScale: number;
   readonly ps1VertexSnap: boolean;
   readonly ps1AffineMapping: boolean;
   readonly wireframe: boolean;
@@ -274,6 +296,7 @@ export interface DriveSessionOptions {
   readonly initialPs1Dithering?: boolean;
   readonly initialCrtFilterEnabled?: boolean;
   readonly initialHdAspectMode?: HdAspectMode;
+  readonly initialHdQualitySettings?: HdQualitySettings;
   readonly initialSessionMode?: DriveSessionMode;
   readonly targetLaps?: number;
   readonly countdownSeconds?: number;
@@ -640,6 +663,8 @@ export class DriveSession {
     ps1Quantize15Bit: boolean;
     crtFilter: boolean;
     hdAspectMode: HdAspectMode;
+    hdRenderScale: number;
+    msaaSamples: number;
     wheelStates: DriveWheelRenderTuple;
     opponents?: readonly DriveOpponentCarRenderInstance[];
     ghost?: DriveGhostCarRenderInstance;
@@ -651,10 +676,35 @@ export class DriveSession {
     ps1Quantize15Bit: true,
     crtFilter: false,
     hdAspectMode: DEFAULT_HD_ASPECT_MODE,
+    hdRenderScale: 1,
+    msaaSamples: 4,
     wheelStates: createMutableWheelTupleScratch(),
   };
   private readonly framingScratch = createPresentationFramingScratch();
   private readonly frameProfiler = new FrameProfiler();
+  private readonly profilerSummaryScratch: MutableFrameProfilerSummary = {
+    sampleCount: 0,
+    windowSize: 60,
+    avgFrameMs: 0,
+    maxFrameMs: 0,
+    avgSimMs: 0,
+    maxSimMs: 0,
+    avgRenderMs: 0,
+    maxRenderMs: 0,
+    avgDrawCalls: 0,
+    maxDrawCalls: 0,
+    lastDrawCalls: 0,
+    lastTriangles: 0,
+    activeCars: 1,
+    drawCallBudget: SINGLE_CAR_DRAW_CALL_BUDGET,
+    withinDrawCallBudget: true,
+    budgetUtilizationPct: 0,
+  };
+  private readonly dynamicScaler = new DynamicQualityScaler();
+  private hardwareCapabilities: HdHardwareCapabilities;
+  private hdQualitySettings: HdQualitySettings;
+  private resolvedHdQuality: ResolvedHdQualityConfig;
+  private readonly effectiveHdQualityScratch: MutableResolvedHdQualityConfig;
   private cachedTrackCourse: ResolvedTrackCourse | null = null;
   private cachedAiTrackProfile: AiTrackProfile | null = null;
   private opponentLoadGeneration = 0;
@@ -798,6 +848,17 @@ export class DriveSession {
     this.ps1Dithering = options.initialPs1Dithering ?? true;
     this.crtFilterEnabled = options.initialCrtFilterEnabled ?? false;
     this.hdAspectMode = options.initialHdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
+    this.hardwareCapabilities = probeHdHardwareCapabilities({ gl: this.gl });
+    this.hdQualitySettings = cloneHdQualitySettings(
+      options.initialHdQualitySettings ?? DEFAULT_HD_QUALITY_SETTINGS,
+    );
+    this.resolvedHdQuality = resolveHdQualityConfig(
+      this.hdQualitySettings,
+      this.hardwareCapabilities,
+    );
+    this.effectiveHdQualityScratch = createMutableResolvedHdQualityScratch(this.resolvedHdQuality);
+    this.dynamicScaler.configureFromResolved(this.resolvedHdQuality);
+    this.glContext.setMaxDevicePixelRatio?.(this.resolvedHdQuality.maxDpr);
     this.sessionMode = options.initialSessionMode ?? 'free-drive';
     this.targetLaps = options.targetLaps ?? DEFAULT_RACE_TARGET_LAPS;
     this.countdownSeconds = options.countdownSeconds ?? DEFAULT_RACE_COUNTDOWN_SECONDS;
@@ -1558,6 +1619,41 @@ export class DriveSession {
     this.emitDebugStats();
   }
 
+  public setHdQualitySettings(settings: HdQualitySettings): void {
+    if (this.disposed) {
+      return;
+    }
+    this.hdQualitySettings = cloneHdQualitySettings(settings);
+    this.resolvedHdQuality = resolveHdQualityConfig(
+      this.hdQualitySettings,
+      this.hardwareCapabilities,
+    );
+    this.dynamicScaler.configureFromResolved(this.resolvedHdQuality);
+    applyDynamicQualityStepDownInto(
+      this.resolvedHdQuality,
+      this.dynamicScaler.fillState(),
+      this.effectiveHdQualityScratch,
+    );
+    this.glContext.setMaxDevicePixelRatio?.(this.resolvedHdQuality.maxDpr);
+    this.renderCurrentFrame();
+    this.emitStateChange();
+    this.emitDebugStats();
+  }
+
+  public setHdQualityPreset(preset: HdQualityPresetId): void {
+    if (this.disposed) {
+      return;
+    }
+    this.setHdQualitySettings({
+      preset,
+      overrides: this.hdQualitySettings.overrides,
+    });
+  }
+
+  public getDynamicScaleState(): DynamicScaleState {
+    return this.dynamicScaler.getSnapshot();
+  }
+
   public setPs1VertexSnap(enabled: boolean): void {
     if (this.disposed || this.ps1VertexSnap === enabled) {
       return;
@@ -2013,6 +2109,15 @@ export class DriveSession {
       this.lastRenderStats.renderedTriangles,
       activeCars,
     );
+    if (this.renderMode === 'hd' && this.resolvedHdQuality.dynamicResolution) {
+      const summary = this.frameProfiler.fillSummary(this.profilerSummaryScratch);
+      const scaleState = this.dynamicScaler.update(summary, safeDt);
+      applyDynamicQualityStepDownInto(
+        this.resolvedHdQuality,
+        scaleState,
+        this.effectiveHdQualityScratch,
+      );
+    }
     if (phaseChanged) {
       this.emitStateChange();
     }
@@ -2091,6 +2196,8 @@ export class DriveSession {
     this.renderOptionsScratch.ps1Quantize15Bit = this.ps1Dithering;
     this.renderOptionsScratch.crtFilter = this.crtFilterEnabled;
     this.renderOptionsScratch.hdAspectMode = this.hdAspectMode;
+    this.renderOptionsScratch.hdRenderScale = this.dynamicScaler.getRenderScale();
+    this.renderOptionsScratch.msaaSamples = this.effectiveHdQualityScratch.msaaSamples;
     this.renderOptionsScratch.wheelStates = wheelStates;
     if (opponents !== undefined) {
       this.renderOptionsScratch.opponents = opponents;
@@ -2209,6 +2316,9 @@ export class DriveSession {
       ps1Dithering: this.ps1Dithering,
       crtFilterEnabled: this.crtFilterEnabled,
       hdAspectMode: this.hdAspectMode,
+      hdQualitySettings: this.hdQualitySettings,
+      resolvedHdQuality: this.resolvedHdQuality,
+      dynamicRenderScale: this.dynamicScaler.getRenderScale(),
       ps1VertexSnap: this.ps1VertexSnap,
       ps1AffineMapping: this.ps1AffineMapping,
       wireframe: this.wireframe,
@@ -2431,6 +2541,18 @@ export class DriveSession {
     }
     this.contextLost = false;
     this.restoredCount += 1;
+    this.hardwareCapabilities = probeHdHardwareCapabilities({ gl: this.gl, forceRefresh: true });
+    this.resolvedHdQuality = resolveHdQualityConfig(
+      this.hdQualitySettings,
+      this.hardwareCapabilities,
+    );
+    this.dynamicScaler.configureFromResolved(this.resolvedHdQuality);
+    applyDynamicQualityStepDownInto(
+      this.resolvedHdQuality,
+      this.dynamicScaler.fillState(),
+      this.effectiveHdQualityScratch,
+    );
+    this.glContext.setMaxDevicePixelRatio?.(this.resolvedHdQuality.maxDpr);
     this.lastGlError = {
       code: GL_NO_ERROR_CODE,
       name: 'NO_ERROR',

@@ -44,7 +44,7 @@ describe('M12.3 — Settings Schema Versioning & Migration (settingsSchema.ts + 
 
     const p = parsed.preferences;
     expect(p.schemaVersion).toBe(LOCAL_SETTINGS_SCHEMA_VERSION);
-    expect(p.schemaVersion).toBe(2);
+    expect(p.schemaVersion).toBe(3);
     expect(p.renderMode).toBe('ps1');
     expect(p.ps1Width).toBe(512);
     expect(p.ps1Height).toBe(240);
@@ -93,7 +93,7 @@ describe('M12.3 — Settings Schema Versioning & Migration (settingsSchema.ts + 
 
     const store = new LocalStore({ storage });
     const loaded = store.loadPreferences();
-    expect(loaded.schemaVersion).toBe(2);
+    expect(loaded.schemaVersion).toBe(3);
     expect(loaded.renderMode).toBe('ps1');
     expect(loaded.ps1Width).toBe(640);
     expect(loaded.ps1Height).toBe(480);
@@ -118,9 +118,9 @@ describe('M12.3 — Settings Schema Versioning & Migration (settingsSchema.ts + 
       '42',
       'null',
       JSON.stringify({ schemaVersion: 0, renderMode: 'ps1' }),
-      JSON.stringify({ schemaVersion: 3, renderMode: 'ps1', touchControlsMode: 'on' }),
+      JSON.stringify({ schemaVersion: 4, renderMode: 'ps1', touchControlsMode: 'on' }),
       JSON.stringify({ schemaVersion: 99, renderMode: 'ps1' }),
-      JSON.stringify({ schemaVersion: '2', renderMode: 'ps1' }),
+      JSON.stringify({ schemaVersion: '3', renderMode: 'ps1' }),
       JSON.stringify({ renderMode: 'ps1' }),
     ];
 

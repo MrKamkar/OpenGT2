@@ -78,6 +78,8 @@ export interface TrackRenderOptions {
   readonly ps1DisplayAspect?: number;
   readonly crtFilter?: boolean;
   readonly hdAspectMode?: HdAspectMode;
+  readonly hdRenderScale?: number;
+  readonly msaaSamples?: number;
 }
 
 const HD_TRACK_VERTEX_SHADER = `#version 300 es
@@ -332,6 +334,7 @@ export class TrackRenderer {
 
   private hdWidth = 0;
   private hdHeight = 0;
+  private hdActiveSamples = 0;
   private hdResolveFbo: WebGLFramebuffer | null = null;
   private hdResolveColorTex: WebGLTexture | null = null;
   private hdResolveDepthRb: WebGLRenderbuffer | null = null;
@@ -546,10 +549,12 @@ export class TrackRenderer {
       safeW,
       safeH,
       hdAspectMode,
+      undefined,
+      options.hdRenderScale ?? 1,
     );
     const rtW = framing.renderTargetWidth;
     const rtH = framing.renderTargetHeight;
-    this.ensureHdFramebuffers(rtW, rtH);
+    this.ensureHdFramebuffers(rtW, rtH, options.msaaSamples);
     const gl = this.gl;
     const mesh = this.mesh!;
 
@@ -739,20 +744,36 @@ export class TrackRenderer {
     return this.lastStats;
   }
 
-  private ensureHdFramebuffers(width: number, height: number): void {
-    if (width === this.hdWidth && height === this.hdHeight && this.hdResolveFbo !== null) {
-      return;
-    }
-
-    this.releaseHdFramebuffers();
+  private ensureHdFramebuffers(
+    width: number,
+    height: number,
+    requestedSamplesOverride?: number,
+  ): void {
     const gl = this.gl;
     const maxSamplesRaw: unknown = gl.getParameter(gl.MAX_SAMPLES);
     const maxDriverSamples =
       typeof maxSamplesRaw === 'number' && Number.isFinite(maxSamplesRaw) ? maxSamplesRaw : 0;
+    const requestedSamples =
+      requestedSamplesOverride !== undefined
+        ? Math.max(0, Math.floor(requestedSamplesOverride))
+        : this.msaaRequested
+          ? this.maxRequestedSamples
+          : 0;
     const samples =
-      this.msaaRequested && maxDriverSamples >= 2
-        ? Math.min(this.maxRequestedSamples, maxDriverSamples)
+      requestedSamples >= 2 && maxDriverSamples >= 2
+        ? Math.min(requestedSamples, maxDriverSamples)
         : 0;
+
+    if (
+      width === this.hdWidth &&
+      height === this.hdHeight &&
+      samples === this.hdActiveSamples &&
+      this.hdResolveFbo !== null
+    ) {
+      return;
+    }
+
+    this.releaseHdFramebuffers();
 
     const resolveFbo = gl.createFramebuffer();
     const resolveColorTex = gl.createTexture();
@@ -862,6 +883,7 @@ export class TrackRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.hdWidth = width;
     this.hdHeight = height;
+    this.hdActiveSamples = samples;
     this.hdResolveFbo = resolveFbo;
     this.hdResolveColorTex = resolveColorTex;
     this.hdResolveDepthRb = resolveDepthRb;
@@ -948,6 +970,7 @@ export class TrackRenderer {
     }
     this.hdWidth = 0;
     this.hdHeight = 0;
+    this.hdActiveSamples = 0;
   }
 
   private releasePs1Framebuffer(): void {
@@ -1032,6 +1055,7 @@ export class TrackRenderer {
     this.ps1DepthRb = null;
     this.hdWidth = 0;
     this.hdHeight = 0;
+    this.hdActiveSamples = 0;
     this.lastStats = EMPTY_TRACK_RENDER_STATS;
   }
 
