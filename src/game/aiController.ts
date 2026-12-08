@@ -6,13 +6,14 @@ import {
   type CarPhysicsSpec,
   type CollisionIndex,
   GRAVITY_MPS2,
+  type MutablePhysicsVec3,
   type PhysicsQuat,
   type PhysicsVec3,
   VEC3_FORWARD,
   VEC3_RIGHT,
   type VehicleControls,
   clamp,
-  quatRotateVec3,
+  quatRotateVec3Into,
 } from '../physics';
 import { type ResolvedTrackCourse, sampleClosedPolylineAtDistance } from './trackCourse';
 
@@ -619,7 +620,9 @@ export class AiController {
   private lastRecoverySampleIndex = -1;
   private prevWallCollisionCount = 0;
 
-  // Reusable output struct to avoid per-tick garbage collection across 5 AI cars at 120 Hz.
+  // Reusable output & orientation scratch structs to avoid per-tick garbage collection across 5 AI cars at 120 Hz.
+  private readonly chassisForwardScratch: MutablePhysicsVec3 = { x: 0, y: 0, z: -1 };
+  private readonly chassisRightScratch: MutablePhysicsVec3 = { x: 1, y: 0, z: 0 };
   private readonly outControls: {
     throttle: number;
     brake: number;
@@ -700,11 +703,11 @@ export class AiController {
     self: AiVehicleState,
     nearbyCars: readonly AiNearbyCar[],
     dtSeconds: number,
-    options: { readonly launchLocked?: boolean; readonly finished?: boolean } = {},
+    options?: { readonly launchLocked?: boolean; readonly finished?: boolean },
   ): VehicleControls {
     const dt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? dtSeconds : 0;
 
-    if (options.launchLocked === true) {
+    if (options?.launchLocked === true) {
       this.prevWallCollisionCount = self.wallCollisionCount;
       this.stuckTimerSec = 0;
       this.recoveryTimerSec = 0;
@@ -731,15 +734,23 @@ export class AiController {
     const rz = p.rightZ[idx]!;
     const latOffset = this.computeLateralOffsetAtSample(idx, pos.x, pos.z);
 
-    const chassisForward = quatRotateVec3(self.orientation, VEC3_FORWARD);
-    const chassisRight = quatRotateVec3(self.orientation, VEC3_RIGHT);
+    const chassisForward = quatRotateVec3Into(
+      self.orientation,
+      VEC3_FORWARD,
+      this.chassisForwardScratch,
+    );
+    const chassisRight = quatRotateVec3Into(
+      self.orientation,
+      VEC3_RIGHT,
+      this.chassisRightScratch,
+    );
     const forwardSpeed = self.forwardSpeedMps;
     const progressSpeed = self.linearVelocity.x * tx + self.linearVelocity.z * tz;
     const headingDotTrack = chassisForward.x * tx + chassisForward.z * tz;
     const wallHitThisTick = self.wallCollisionCount > this.prevWallCollisionCount;
     this.prevWallCollisionCount = self.wallCollisionCount;
 
-    if (options.finished === true) {
+    if (options?.finished === true) {
       this.mode = 'post-finish';
     } else if (this.mode === 'post-finish') {
       this.mode = 'driving';
@@ -764,7 +775,7 @@ export class AiController {
       this.recoveryTimerSec -= dt;
       // Exit early if we reversed cleanly away and are mostly aligned again.
       if (this.recoveryTimerSec <= 0) {
-        this.mode = options.finished === true ? 'post-finish' : 'driving';
+        this.mode = options?.finished === true ? 'post-finish' : 'driving';
         this.stuckTimerSec = 0;
         this.recoveryCooldownSec = AI_RECOVERY_COOLDOWN_SECONDS;
         this.currentLaneOffsetMeters = 0;

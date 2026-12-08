@@ -126,6 +126,39 @@ export function quatMultiply(a: PhysicsQuat, b: PhysicsQuat): PhysicsQuat {
   };
 }
 
+/** Mutable 3D vector target for zero-allocation hot-loop math. */
+export interface MutablePhysicsVec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+/** Mutable quaternion target for zero-allocation hot-loop math. */
+export interface MutablePhysicsQuat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+/**
+ * Rotates a 3D vector `v` by unit quaternion `q` into `out` (zero allocations, bit-identical to `quatRotateVec3`).
+ */
+export function quatRotateVec3Into(
+  q: PhysicsQuat,
+  v: PhysicsVec3,
+  out: MutablePhysicsVec3,
+): MutablePhysicsVec3 {
+  const tx = 2 * (q.y * v.z - q.z * v.y);
+  const ty = 2 * (q.z * v.x - q.x * v.z);
+  const tz = 2 * (q.x * v.y - q.y * v.x);
+
+  out.x = v.x + q.w * tx + (q.y * tz - q.z * ty);
+  out.y = v.y + q.w * ty + (q.z * tx - q.x * tz);
+  out.z = v.z + q.w * tz + (q.x * ty - q.y * tx);
+  return out;
+}
+
 /**
  * Rotates a 3D vector `v` by unit quaternion `q`: `q * (v, 0) * conj(q)`.
  */
@@ -142,43 +175,110 @@ export function quatRotateVec3(q: PhysicsQuat, v: PhysicsVec3): PhysicsVec3 {
 }
 
 /**
- * Shortest-path spherical linear interpolation between two unit quaternions.
+ * Shortest-path spherical linear interpolation between two unit quaternions written into `out` (zero allocations).
  */
-export function quatSlerp(a: PhysicsQuat, b: PhysicsQuat, t: number): PhysicsQuat {
+export function quatSlerpInto(
+  a: PhysicsQuat,
+  b: PhysicsQuat,
+  t: number,
+  out: MutablePhysicsQuat,
+): MutablePhysicsQuat {
   const alpha = clamp(t, 0, 1);
-  const qa = quatNormalize(a);
-  let qb = quatNormalize(b);
 
-  let dot = qa.x * qb.x + qa.y * qb.y + qa.z * qb.z + qa.w * qb.w;
+  const aLenSq = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+  let qax: number;
+  let qay: number;
+  let qaz: number;
+  let qaw: number;
+  if (!Number.isFinite(aLenSq) || aLenSq <= MATH_EPSILON_SQ) {
+    qax = 0;
+    qay = 0;
+    qaz = 0;
+    qaw = 1;
+  } else {
+    const invA = 1 / Math.sqrt(aLenSq);
+    qax = a.x * invA;
+    qay = a.y * invA;
+    qaz = a.z * invA;
+    qaw = a.w * invA;
+  }
+
+  const bLenSq = b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+  let qbx: number;
+  let qby: number;
+  let qbz: number;
+  let qbw: number;
+  if (!Number.isFinite(bLenSq) || bLenSq <= MATH_EPSILON_SQ) {
+    qbx = 0;
+    qby = 0;
+    qbz = 0;
+    qbw = 1;
+  } else {
+    const invB = 1 / Math.sqrt(bLenSq);
+    qbx = b.x * invB;
+    qby = b.y * invB;
+    qbz = b.z * invB;
+    qbw = b.w * invB;
+  }
+
+  let dot = qax * qbx + qay * qby + qaz * qbz + qaw * qbw;
   if (dot < 0) {
-    qb = { x: -qb.x, y: -qb.y, z: -qb.z, w: -qb.w };
+    qbx = -qbx;
+    qby = -qby;
+    qbz = -qbz;
+    qbw = -qbw;
     dot = -dot;
   }
 
+  let rx: number;
+  let ry: number;
+  let rz: number;
+  let rw: number;
   if (dot > QUAT_SLERP_DOT_THRESHOLD) {
-    return quatNormalize({
-      x: lerp(qa.x, qb.x, alpha),
-      y: lerp(qa.y, qb.y, alpha),
-      z: lerp(qa.z, qb.z, alpha),
-      w: lerp(qa.w, qb.w, alpha),
-    });
+    rx = lerp(qax, qbx, alpha);
+    ry = lerp(qay, qby, alpha);
+    rz = lerp(qaz, qbz, alpha);
+    rw = lerp(qaw, qbw, alpha);
+  } else {
+    const theta0 = Math.acos(clamp(dot, -1, 1));
+    const sinTheta0 = Math.sin(theta0);
+    if (sinTheta0 <= 1e-8) {
+      out.x = qax;
+      out.y = qay;
+      out.z = qaz;
+      out.w = qaw;
+      return out;
+    }
+    const theta = theta0 * alpha;
+    const sinTheta = Math.sin(theta);
+    const s0 = Math.cos(theta) - (dot * sinTheta) / sinTheta0;
+    const s1 = sinTheta / sinTheta0;
+    rx = s0 * qax + s1 * qbx;
+    ry = s0 * qay + s1 * qby;
+    rz = s0 * qaz + s1 * qbz;
+    rw = s0 * qaw + s1 * qbw;
   }
 
-  const theta0 = Math.acos(clamp(dot, -1, 1));
-  const sinTheta0 = Math.sin(theta0);
-  if (sinTheta0 <= 1e-8) {
-    return qa;
+  const rLenSq = rx * rx + ry * ry + rz * rz + rw * rw;
+  if (!Number.isFinite(rLenSq) || rLenSq <= MATH_EPSILON_SQ) {
+    out.x = 0;
+    out.y = 0;
+    out.z = 0;
+    out.w = 1;
+  } else {
+    const invR = 1 / Math.sqrt(rLenSq);
+    out.x = rx * invR;
+    out.y = ry * invR;
+    out.z = rz * invR;
+    out.w = rw * invR;
   }
+  return out;
+}
 
-  const theta = theta0 * alpha;
-  const sinTheta = Math.sin(theta);
-  const s0 = Math.cos(theta) - (dot * sinTheta) / sinTheta0;
-  const s1 = sinTheta / sinTheta0;
-
-  return quatNormalize({
-    x: s0 * qa.x + s1 * qb.x,
-    y: s0 * qa.y + s1 * qb.y,
-    z: s0 * qa.z + s1 * qb.z,
-    w: s0 * qa.w + s1 * qb.w,
-  });
+/**
+ * Shortest-path spherical linear interpolation between two unit quaternions.
+ */
+export function quatSlerp(a: PhysicsQuat, b: PhysicsQuat, t: number): PhysicsQuat {
+  const out: MutablePhysicsQuat = { x: 0, y: 0, z: 0, w: 1 };
+  return quatSlerpInto(a, b, t, out);
 }

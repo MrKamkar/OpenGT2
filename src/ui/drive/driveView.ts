@@ -706,9 +706,11 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     return dd;
   };
   const dbgFps = addDebugRow('FPS', 'drive-debug-fps');
+  const dbgFrameMs = addDebugRow('Frame (avg/max)', 'drive-debug-frame-ms', '0.0 / 0.0 ms');
+  const dbgSimMs = addDebugRow('Sim / Render', 'drive-debug-sim-ms', '0.0 / 0.0 ms');
   const dbgGrounded = addDebugRow('Wheels', 'drive-debug-grounded', '0/4');
   const dbgSlip = addDebugRow('Max Slip', 'drive-debug-slip', '0.00 / 0.0°');
-  const dbgDrawCalls = addDebugRow('Draws', 'drive-debug-draws');
+  const dbgDrawCalls = addDebugRow('Draws / Budget', 'drive-debug-draws', '0 / 48');
   const dbgTris = addDebugRow('Triangles', 'drive-debug-tris');
   const dbgSegments = addDebugRow('Segments', 'drive-debug-segments', '0 / 0');
   const dbgGl = addDebugRow('gl.getError', 'drive-debug-gl-error', 'NO_ERROR');
@@ -1474,8 +1476,16 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     if (disposed || !debugMode) {
       return;
     }
+    const p = stats.profiler;
     dbgFps.textContent = String(stats.fps);
-    dbgDrawCalls.textContent = String(stats.renderStats.drawCalls);
+    dbgFrameMs.textContent = `${p.avgFrameMs.toFixed(2)} / ${p.maxFrameMs.toFixed(2)} ms`;
+    dbgSimMs.textContent = `${p.avgSimMs.toFixed(2)} / ${p.avgRenderMs.toFixed(2)} ms`;
+    const instSuffix =
+      stats.renderStats.instancedDrawCalls !== undefined && stats.renderStats.instancedDrawCalls > 0
+        ? ` (${String(stats.renderStats.instancedDrawCalls)} inst)`
+        : '';
+    dbgDrawCalls.textContent = `${String(stats.renderStats.drawCalls)} / ${String(p.drawCallBudget)}${instSuffix}`;
+    dbgDrawCalls.classList.toggle('is-error', !p.withinDrawCallBudget);
     dbgTris.textContent = String(stats.renderStats.renderedTriangles);
     dbgSegments.textContent = `${String(stats.renderStats.visibleSegments)} / ${String(stats.renderStats.totalSegments)}`;
     dbgGl.textContent = stats.glError.name;

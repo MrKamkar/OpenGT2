@@ -64,6 +64,13 @@ export interface WebGL2MeshContext {
   frontFace(mode: number): void;
   polygonOffset?(factor: number, units: number): void;
   drawElements(mode: number, count: number, type: number, offset: number): void;
+  drawElementsInstanced?(
+    mode: number,
+    count: number,
+    type: number,
+    offset: number,
+    instanceCount: number,
+  ): void;
 }
 
 export function applyPolygonOffset(gl: WebGL2MeshContext, factor: number, units: number): void {
@@ -258,6 +265,60 @@ export class CarRenderMesh {
     }
     clearPolygonOffset(this.gl);
     this.gl.bindVertexArray(null);
+  }
+
+  /**
+   * Draws the mesh using WebGL2 instancing (`gl.drawElementsInstanced`) when supported by the context.
+   * Returns `true` when instanced draw calls were issued, or `false` if the context lacks
+   * `drawElementsInstanced` (e.g., minimal unit-test mocks) so callers can fall back cleanly.
+   */
+  public drawBatchesInstanced(instanceCount: number): boolean {
+    if (this.disposed) {
+      throw new Error('Cannot draw a disposed CarRenderMesh.');
+    }
+    if (instanceCount <= 0 || this.data.batches.length === 0) {
+      return true;
+    }
+    const drawInstanced = this.gl.drawElementsInstanced;
+    if (typeof drawInstanced !== 'function') {
+      return false;
+    }
+
+    this.gl.bindVertexArray(this.vao);
+    this.gl.bindBuffer(this.gl.ELEMENT_ARRAY_BUFFER, this.indexIbo);
+    for (let i = 0; i < this.data.batches.length; i += 1) {
+      const batch = this.data.batches[i]!;
+      if (batch.indexCount <= 0) {
+        continue;
+      }
+      applyBatchCullState(this.gl, batch.singleSided);
+      if (batch.depthBiasLayer === 1) {
+        applyPolygonOffset(
+          this.gl,
+          CAR_DECAL_POLYGON_OFFSET_BASE[0],
+          CAR_DECAL_POLYGON_OFFSET_BASE[1],
+        );
+      } else if (batch.depthBiasLayer === 2) {
+        applyPolygonOffset(
+          this.gl,
+          CAR_DECAL_POLYGON_OFFSET_OVERLAY[0],
+          CAR_DECAL_POLYGON_OFFSET_OVERLAY[1],
+        );
+      } else {
+        clearPolygonOffset(this.gl);
+      }
+      drawInstanced.call(
+        this.gl,
+        this.gl.TRIANGLES,
+        batch.indexCount,
+        this.gl.UNSIGNED_SHORT,
+        batch.indexOffset * UNSIGNED_SHORT_BYTE_SIZE,
+        instanceCount,
+      );
+    }
+    clearPolygonOffset(this.gl);
+    this.gl.bindVertexArray(null);
+    return true;
   }
 
   /**

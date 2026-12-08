@@ -98,6 +98,17 @@ interface PolylineSegment {
   readonly startDistanceMeters: number;
 }
 
+interface MutablePolylineProjection {
+  segmentIndex: number;
+  segmentT: number;
+  lapProgressMeters: number;
+  lateralOffsetMeters: number;
+  distanceToCenterlineMeters: number;
+  readonly closestPoint: { x: number; y: number; z: number };
+  readonly tangent: { x: number; y: number; z: number };
+  usedLocalWindow: boolean;
+}
+
 interface MutableRacerProgress {
   readonly racerId: string;
   readonly gridOrder: number;
@@ -106,7 +117,33 @@ interface MutableRacerProgress {
   totalProgressMeters: number;
   finished: boolean;
   finishTimeSec: number | null;
-  projection: PolylineProjection;
+  readonly projection: MutablePolylineProjection;
+}
+
+function createMutableProjection(): MutablePolylineProjection {
+  return {
+    segmentIndex: 0,
+    segmentT: 0,
+    lapProgressMeters: 0,
+    lateralOffsetMeters: 0,
+    distanceToCenterlineMeters: 0,
+    closestPoint: { x: 0, y: 0, z: 0 },
+    tangent: { x: 0, y: 0, z: -1 },
+    usedLocalWindow: false,
+  };
+}
+
+function cloneProjection(src: PolylineProjection): PolylineProjection {
+  return {
+    segmentIndex: src.segmentIndex,
+    segmentT: src.segmentT,
+    lapProgressMeters: src.lapProgressMeters,
+    lateralOffsetMeters: src.lateralOffsetMeters,
+    distanceToCenterlineMeters: src.distanceToCenterlineMeters,
+    closestPoint: { x: src.closestPoint.x, y: src.closestPoint.y, z: src.closestPoint.z },
+    tangent: { x: src.tangent.x, y: src.tangent.y, z: src.tangent.z },
+    usedLocalWindow: src.usedLocalWindow,
+  };
 }
 
 function wrapMod(value: number, modulus: number): number {
@@ -240,67 +277,86 @@ export class ClosedTrackPolyline {
   }
 
   /**
-   * Projects world position `pos` onto the closed-loop polyline.
-   * When `hintSegmentIndex` is provided, searches a local wrap-around window first to stay immune
-   * to figure-8 crossovers, hairpins, and parallel pit lanes; falls back to global search if far away.
+   * Zero-allocation projection of `pos` onto the closed-loop polyline, writing directly into `out`.
    */
-  public projectPoint(
+  public projectPointInto(
     pos: Vec3,
-    options: PolylineProjectionOptions = {},
-  ): PolylineProjection {
+    out: MutablePolylineProjection,
+    hintSegmentIndex?: number,
+    backwardWindowSegments = DEFAULT_SEARCH_BACKWARD_SEGMENTS,
+    forwardWindowSegments = DEFAULT_SEARCH_FORWARD_SEGMENTS,
+    maxLocalSnapDistanceMeters = DEFAULT_LOCAL_SNAP_FALLBACK_METERS,
+    verticalToleranceMeters = DEFAULT_POLYLINE_VERTICAL_TOLERANCE_METERS,
+  ): void {
     const n = this.segments.length;
-    const verticalTol =
-      options.verticalToleranceMeters ?? DEFAULT_POLYLINE_VERTICAL_TOLERANCE_METERS;
-    const maxLocalDist =
-      options.maxLocalSnapDistanceMeters ?? DEFAULT_LOCAL_SNAP_FALLBACK_METERS;
-    const maxLocalDistSq = maxLocalDist * maxLocalDist;
+    const maxLocalDistSq = maxLocalSnapDistanceMeters * maxLocalSnapDistanceMeters;
 
-    if (options.hintSegmentIndex !== undefined && Number.isInteger(options.hintSegmentIndex)) {
-      const hint = wrapIndex(options.hintSegmentIndex, n);
-      const backWin = Math.min(
-        n - 1,
-        Math.max(1, options.backwardWindowSegments ?? DEFAULT_SEARCH_BACKWARD_SEGMENTS),
-      );
-      const fwdWin = Math.min(
-        n - 1,
-        Math.max(1, options.forwardWindowSegments ?? DEFAULT_SEARCH_FORWARD_SEGMENTS),
-      );
+    if (hintSegmentIndex !== undefined && Number.isInteger(hintSegmentIndex)) {
+      const hint = wrapIndex(hintSegmentIndex, n);
+      const backWin = Math.min(n - 1, Math.max(1, backwardWindowSegments));
+      const fwdWin = Math.min(n - 1, Math.max(1, forwardWindowSegments));
+      const totalWindow = Math.min(n, backWin + fwdWin + 1);
+      const startOffset = -backWin;
 
-      const candidateIndices: number[] = [];
-      const seen = new Set<number>();
-      for (let offset = -backWin; offset <= fwdWin; offset += 1) {
-        const idx = wrapIndex(hint + offset, n);
-        if (!seen.has(idx)) {
-          seen.add(idx);
-          candidateIndices.push(idx);
+      let bestInVertSeg = -1;
+      let bestInVertT = 0;
+      let bestInVertDistSq = Number.POSITIVE_INFINITY;
+      let bestAnySeg = -1;
+      let bestAnyT = 0;
+      let bestAnyDistSq = Number.POSITIVE_INFINITY;
+      let bestAnyScore = Number.POSITIVE_INFINITY;
+
+      for (let step = 0; step < totalWindow; step += 1) {
+        const segIndex = wrapIndex(hint + startOffset + step, n);
+        const seg = this.segments[segIndex]!;
+        const px = pos.x - seg.ax;
+        const pz = pos.z - seg.az;
+        const t =
+          seg.lenSqXZ > 1e-10
+            ? Math.max(0, Math.min(1, (px * seg.dx + pz * seg.dz) / seg.lenSqXZ))
+            : 0;
+
+        const cx = seg.ax + seg.dx * t;
+        const cy = seg.ay + (seg.by - seg.ay) * t;
+        const cz = seg.az + seg.dz * t;
+
+        const ex = pos.x - cx;
+        const ez = pos.z - cz;
+        const distSqXZ = ex * ex + ez * ez;
+        const dy = Math.abs(pos.y - cy);
+
+        if (dy <= verticalToleranceMeters && distSqXZ < bestInVertDistSq) {
+          bestInVertSeg = segIndex;
+          bestInVertT = t;
+          bestInVertDistSq = distSqXZ;
+        }
+
+        const score = distSqXZ + dy * dy * 4;
+        if (score < bestAnyScore) {
+          bestAnySeg = segIndex;
+          bestAnyT = t;
+          bestAnyDistSq = distSqXZ;
+          bestAnyScore = score;
         }
       }
 
-      const localHit = this.findBestAmongSegments(pos, candidateIndices, verticalTol);
-      if (localHit !== null && localHit.distSqXZ <= maxLocalDistSq) {
-        return this.buildProjectionResult(localHit.segIndex, localHit.t, pos, true);
+      const hitSeg = bestInVertSeg >= 0 ? bestInVertSeg : bestAnySeg;
+      const hitT = bestInVertSeg >= 0 ? bestInVertT : bestAnyT;
+      const hitDistSq = bestInVertSeg >= 0 ? bestInVertDistSq : bestAnyDistSq;
+      if (hitSeg >= 0 && hitDistSq <= maxLocalDistSq) {
+        this.writeProjectionResult(hitSeg, hitT, pos, true, out);
+        return;
       }
     }
 
-    const allIndices: number[] = [];
-    for (let i = 0; i < n; i += 1) {
-      allIndices.push(i);
-    }
-    const globalHit = this.findBestAmongSegments(pos, allIndices, verticalTol);
-    const segIndex = globalHit?.segIndex ?? 0;
-    const t = globalHit?.t ?? 0;
-    return this.buildProjectionResult(segIndex, t, pos, false);
-  }
+    let bestInVertSeg = -1;
+    let bestInVertT = 0;
+    let bestInVertDistSq = Number.POSITIVE_INFINITY;
+    let bestAnySeg = 0;
+    let bestAnyT = 0;
+    let bestAnyScore = Number.POSITIVE_INFINITY;
 
-  private findBestAmongSegments(
-    pos: Vec3,
-    indices: readonly number[],
-    verticalToleranceMeters: number,
-  ): { readonly segIndex: number; readonly t: number; readonly distSqXZ: number } | null {
-    let bestInVert: { segIndex: number; t: number; distSqXZ: number } | null = null;
-    let bestAny: { segIndex: number; t: number; distSqXZ: number; score: number } | null = null;
-
-    for (const segIndex of indices) {
+    for (let segIndex = 0; segIndex < n; segIndex += 1) {
       const seg = this.segments[segIndex]!;
       const px = pos.x - seg.ax;
       const pz = pos.z - seg.az;
@@ -318,32 +374,54 @@ export class ClosedTrackPolyline {
       const distSqXZ = ex * ex + ez * ez;
       const dy = Math.abs(pos.y - cy);
 
-      if (dy <= verticalToleranceMeters) {
-        if (bestInVert === null || distSqXZ < bestInVert.distSqXZ) {
-          bestInVert = { segIndex, t, distSqXZ };
-        }
+      if (dy <= verticalToleranceMeters && distSqXZ < bestInVertDistSq) {
+        bestInVertSeg = segIndex;
+        bestInVertT = t;
+        bestInVertDistSq = distSqXZ;
       }
 
       const score = distSqXZ + dy * dy * 4;
-      if (bestAny === null || score < bestAny.score) {
-        bestAny = { segIndex, t, distSqXZ, score };
+      if (score < bestAnyScore) {
+        bestAnySeg = segIndex;
+        bestAnyT = t;
+        bestAnyScore = score;
       }
     }
 
-    if (bestInVert !== null) {
-      return bestInVert;
-    }
-    return bestAny !== null
-      ? { segIndex: bestAny.segIndex, t: bestAny.t, distSqXZ: bestAny.distSqXZ }
-      : null;
+    const segIndex = bestInVertSeg >= 0 ? bestInVertSeg : bestAnySeg;
+    const t = bestInVertSeg >= 0 ? bestInVertT : bestAnyT;
+    this.writeProjectionResult(segIndex, t, pos, false, out);
   }
 
-  private buildProjectionResult(
+  /**
+   * Projects world position `pos` onto the closed-loop polyline.
+   * When `hintSegmentIndex` is provided, searches a local wrap-around window first to stay immune
+   * to figure-8 crossovers, hairpins, and parallel pit lanes; falls back to global search if far away.
+   */
+  public projectPoint(
+    pos: Vec3,
+    options: PolylineProjectionOptions = {},
+  ): PolylineProjection {
+    const out = createMutableProjection();
+    this.projectPointInto(
+      pos,
+      out,
+      options.hintSegmentIndex,
+      options.backwardWindowSegments ?? DEFAULT_SEARCH_BACKWARD_SEGMENTS,
+      options.forwardWindowSegments ?? DEFAULT_SEARCH_FORWARD_SEGMENTS,
+      options.maxLocalSnapDistanceMeters ?? DEFAULT_LOCAL_SNAP_FALLBACK_METERS,
+      options.verticalToleranceMeters ?? DEFAULT_POLYLINE_VERTICAL_TOLERANCE_METERS,
+    );
+    return out;
+  }
+
+  private writeProjectionResult(
     segmentIndex: number,
     segmentT: number,
     pos: Vec3,
     usedLocalWindow: boolean,
-  ): PolylineProjection {
+    out: MutablePolylineProjection,
+  ): void {
     const seg = this.segments[segmentIndex]!;
     const cx = seg.ax + seg.dx * segmentT;
     const cy = seg.ay + (seg.by - seg.ay) * segmentT;
@@ -351,23 +429,21 @@ export class ClosedTrackPolyline {
 
     const ex = pos.x - cx;
     const ez = pos.z - cz;
-    const lateralOffsetMeters = ex * seg.rx + ez * seg.rz;
-    const distanceToCenterlineMeters = Math.hypot(ex, ez);
-    const lapProgressMeters = wrapMod(
+    out.segmentIndex = segmentIndex;
+    out.segmentT = segmentT;
+    out.lapProgressMeters = wrapMod(
       seg.startDistanceMeters + segmentT * seg.len3D,
       this.totalLengthMeters,
     );
-
-    return {
-      segmentIndex,
-      segmentT,
-      lapProgressMeters,
-      lateralOffsetMeters,
-      distanceToCenterlineMeters,
-      closestPoint: { x: cx, y: cy, z: cz },
-      tangent: { x: seg.tx, y: 0, z: seg.tz },
-      usedLocalWindow,
-    };
+    out.lateralOffsetMeters = ex * seg.rx + ez * seg.rz;
+    out.distanceToCenterlineMeters = Math.hypot(ex, ez);
+    out.closestPoint.x = cx;
+    out.closestPoint.y = cy;
+    out.closestPoint.z = cz;
+    out.tangent.x = seg.tx;
+    out.tangent.y = 0;
+    out.tangent.z = seg.tz;
+    out.usedLocalWindow = usedLocalWindow;
   }
 }
 
@@ -425,9 +501,16 @@ export class RaceStandings {
   ): PolylineProjection {
     const existing = this.racers.get(racerId);
     const gridOrder = options.gridOrder ?? existing?.gridOrder ?? this.nextGridOrder++;
-    const projection = this.polyline.projectPoint(initialPosition, {
-      verticalToleranceMeters: this.verticalToleranceMeters,
-    });
+    const projection = createMutableProjection();
+    this.polyline.projectPointInto(
+      initialPosition,
+      projection,
+      undefined,
+      this.backwardWindowSegments,
+      this.forwardWindowSegments,
+      this.maxLocalSnapDistanceMeters,
+      this.verticalToleranceMeters,
+    );
     const trackLen = this.polyline.getTotalLengthMeters();
     const lapStarted = options.lapStarted ?? true;
     const totalProgress = this.computeTotalProgress(
@@ -447,7 +530,7 @@ export class RaceStandings {
       finishTimeSec: null,
       projection,
     });
-    return projection;
+    return cloneProjection(projection);
   }
 
   public removeRacer(racerId: string): boolean {
@@ -467,45 +550,62 @@ export class RaceStandings {
   }
 
   /**
-   * Projects a racer's current position using its windowed segment hint and updates continuous
-   * `lapProgressMeters` and `totalProgressMeters`.
+   * Zero-allocation in-place racer progress update for the 120 Hz fixed-step loop.
    */
-  public updateRacer(racerId: string, input: RacerStandingInput): PolylineProjection {
+  public updateRacerValues(
+    racerId: string,
+    position: Vec3,
+    completedLapsInput: number,
+    lapStarted = true,
+    finished = false,
+    finishTimeSecInput: number | null = null,
+  ): PolylineProjection {
     const racer = this.racers.get(racerId);
     if (racer === undefined) {
       throw new RangeError(`Racer "${racerId}" is not registered in RaceStandings.`);
     }
 
-    const projection = this.polyline.projectPoint(input.position, {
-      hintSegmentIndex: racer.projection.segmentIndex,
-      backwardWindowSegments: this.backwardWindowSegments,
-      forwardWindowSegments: this.forwardWindowSegments,
-      maxLocalSnapDistanceMeters: this.maxLocalSnapDistanceMeters,
-      verticalToleranceMeters: this.verticalToleranceMeters,
-    });
+    this.polyline.projectPointInto(
+      position,
+      racer.projection,
+      racer.projection.segmentIndex,
+      this.backwardWindowSegments,
+      this.forwardWindowSegments,
+      this.maxLocalSnapDistanceMeters,
+      this.verticalToleranceMeters,
+    );
 
     const trackLen = this.polyline.getTotalLengthMeters();
-    const lapStarted = input.lapStarted ?? true;
-    const completedLaps = Math.max(0, Math.floor(input.completedLaps));
-    const finished = input.finished === true;
+    const completedLaps = Math.max(0, Math.floor(completedLapsInput));
     const finishTimeSec =
-      finished &&
-      input.finishTimeSec !== undefined &&
-      input.finishTimeSec !== null &&
-      Number.isFinite(input.finishTimeSec)
-        ? input.finishTimeSec
+      finished && finishTimeSecInput !== null && Number.isFinite(finishTimeSecInput)
+        ? finishTimeSecInput
         : null;
 
-    racer.projection = projection;
     racer.completedLaps = completedLaps;
-    racer.lapProgressMeters = projection.lapProgressMeters;
+    racer.lapProgressMeters = racer.projection.lapProgressMeters;
     racer.finished = finished;
     racer.finishTimeSec = finishTimeSec;
     racer.totalProgressMeters = finished
       ? completedLaps * trackLen
-      : this.computeTotalProgress(completedLaps, projection.lapProgressMeters, lapStarted, trackLen);
+      : this.computeTotalProgress(completedLaps, racer.projection.lapProgressMeters, lapStarted, trackLen);
 
-    return projection;
+    return racer.projection;
+  }
+
+  /**
+   * Projects a racer's current position using its windowed segment hint and updates continuous
+   * `lapProgressMeters` and `totalProgressMeters`.
+   */
+  public updateRacer(racerId: string, input: RacerStandingInput): PolylineProjection {
+    return this.updateRacerValues(
+      racerId,
+      input.position,
+      input.completedLaps,
+      input.lapStarted ?? true,
+      input.finished === true,
+      input.finishTimeSec ?? null,
+    );
   }
 
   public getRacerProjection(racerId: string): PolylineProjection {

@@ -25,6 +25,7 @@ import {
   GhostRecorder,
   type GhostRecording,
   LapTracker,
+  type MutableRacerLapMeta,
   type RaceCountdownCue,
   type RaceOpponentCandidate,
   type RacePhase,
@@ -46,6 +47,11 @@ import {
   DriveControlAdapter,
   FIXED_DT,
   FixedTimestepLoop,
+  type MutableInterpolatedWheelRenderState,
+  type MutableMultiCarCollisionSummary,
+  type MutablePhysicsVec3,
+  type MutableVehicleAiState,
+  type MutableVehiclePose,
   type PhysicsVec3,
   type TransmissionMode,
   VEC3_FORWARD,
@@ -53,7 +59,7 @@ import {
   type VehiclePose,
   VehicleSimulation,
   buildCarPhysicsSpec,
-  quatRotateVec3,
+  quatRotateVec3Into,
   resolveMultiCarCollisions,
 } from '../physics';
 import type { RenderMode } from './carRenderer';
@@ -66,6 +72,10 @@ import type {
   CarViewerWheelEventLike,
 } from './carViewerSession';
 import { ChaseCamera, type ChaseCameraPresetId } from './chaseCamera';
+import {
+  FrameProfiler,
+  type FrameProfilerSummary,
+} from './frameProfiler';
 import { FreeCamera } from './freecam';
 import {
   type DriveGhostCarAsset,
@@ -186,6 +196,7 @@ export interface DriveTelemetrySnapshot {
 export interface DriveDebugStats {
   readonly fps: number;
   readonly renderStats: DriveRenderStats;
+  readonly profiler: FrameProfilerSummary;
   readonly gpuResources: GpuResourceCounts;
   readonly audioActiveNodes: number;
   readonly glError: GlErrorStatus;
@@ -270,6 +281,50 @@ const FPS_WINDOW_MS = 250;
 const RAD_TO_DEG = 180 / Math.PI;
 const DEFAULT_RACE_OPPONENT_COUNT = 5;
 const CAR_IMPACT_SFX_COOLDOWN_SECONDS = 0.12;
+
+interface MutableOpponentRenderSlot {
+  id: string;
+  readonly pose: MutableVehiclePose;
+  comHeightMeters: number;
+  readonly wheelStates: readonly [
+    MutableInterpolatedWheelRenderState,
+    MutableInterpolatedWheelRenderState,
+    MutableInterpolatedWheelRenderState,
+    MutableInterpolatedWheelRenderState,
+  ];
+}
+
+interface MutableGhostRenderSlot {
+  readonly pose: MutableVehiclePose;
+  comHeightMeters: number;
+  readonly wheelStates: readonly [
+    MutableInterpolatedWheelRenderState,
+    MutableInterpolatedWheelRenderState,
+    MutableInterpolatedWheelRenderState,
+    MutableInterpolatedWheelRenderState,
+  ];
+}
+
+function createMutablePoseScratch(): MutableVehiclePose {
+  return {
+    position: { x: 0, y: 0, z: 0 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+  };
+}
+
+function createMutableWheelTupleScratch(): readonly [
+  MutableInterpolatedWheelRenderState,
+  MutableInterpolatedWheelRenderState,
+  MutableInterpolatedWheelRenderState,
+  MutableInterpolatedWheelRenderState,
+] {
+  return [
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
+    { suspensionDeltaMeters: 0, steerAngleRad: 0, spinAngleRad: 0 },
+  ];
+}
 
 interface MutableNearbyCarScratch {
   id: string;
@@ -521,7 +576,67 @@ export class DriveSession {
   private aiRacers: AiRacerRuntime[] = [];
   private collisionBodies: CarCollisionBody[] = [];
   private nearbyScratch: MutableNearbyCarScratch[] = [];
-  private renderOpponentsScratch: DriveOpponentCarRenderInstance[] = [];
+  private renderOpponentsScratch: MutableOpponentRenderSlot[] = [];
+  // Reusable hot-loop scratch structs eliminating per-tick/per-frame allocations (M12.1).
+  private readonly playerPoseScratch: MutableVehiclePose = createMutablePoseScratch();
+  private readonly playerWheelsScratch = createMutableWheelTupleScratch();
+  private readonly ghostRenderScratch: MutableGhostRenderSlot = {
+    pose: createMutablePoseScratch(),
+    comHeightMeters: 0.45,
+    wheelStates: createMutableWheelTupleScratch(),
+  };
+  private readonly aiStateScratch: MutableVehicleAiState = {
+    position: { x: 0, y: 0, z: 0 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+    linearVelocity: { x: 0, y: 0, z: 0 },
+    angularVelocity: { x: 0, y: 0, z: 0 },
+    forwardSpeedMps: 0,
+    gear: 1,
+    wallCollisionCount: 0,
+  };
+  private readonly aiStepOptsScratch: { launchLocked: boolean; finished: boolean } = {
+    launchLocked: false,
+    finished: false,
+  };
+  private readonly collisionSummaryScratch: MutableMultiCarCollisionSummary = {
+    pairCollisionCount: 0,
+    maxClosingSpeedMps: 0,
+    playerMaxClosingSpeedMps: 0,
+  };
+  private readonly fwdDirScratch: MutablePhysicsVec3 = { x: 0, y: 0, z: -1 };
+  private readonly lapInputScratch: {
+    position: PhysicsVec3;
+    forwardDir: PhysicsVec3;
+    trackForwardDir: PhysicsVec3;
+  } = {
+    position: { x: 0, y: 0, z: 0 },
+    forwardDir: { x: 0, y: 0, z: -1 },
+    trackForwardDir: { x: 0, y: 0, z: -1 },
+  };
+  private readonly lapMetaScratch: MutableRacerLapMeta = {
+    completedLaps: 0,
+    lapStarted: false,
+    finished: false,
+    finishTimeSec: null,
+  };
+  private readonly renderOptionsScratch: {
+    wireframe: boolean;
+    ps1VertexSnap: boolean;
+    ps1AffineMapping: boolean;
+    ps1Dithering: boolean;
+    ps1Quantize15Bit: boolean;
+    wheelStates: DriveWheelRenderTuple;
+    opponents?: readonly DriveOpponentCarRenderInstance[];
+    ghost?: DriveGhostCarRenderInstance;
+  } = {
+    wireframe: false,
+    ps1VertexSnap: true,
+    ps1AffineMapping: true,
+    ps1Dithering: true,
+    ps1Quantize15Bit: true,
+    wheelStates: createMutableWheelTupleScratch(),
+  };
+  private readonly frameProfiler = new FrameProfiler();
   private cachedTrackCourse: ResolvedTrackCourse | null = null;
   private cachedAiTrackProfile: AiTrackProfile | null = null;
   private opponentLoadGeneration = 0;
@@ -1674,7 +1789,8 @@ export class DriveSession {
       return;
     }
 
-    const currentSpeedMps = this.simulation?.getSnapshot().speedMps ?? 0;
+    const frameStartMs = this.now();
+    const currentSpeedMps = this.simulation?.getLiveSpeedMps() ?? 0;
     const frameInput = this.controlsAdapter.step(safeDt, currentSpeedMps);
     this.gamepadConnected = frameInput.gamepadConnected;
 
@@ -1697,8 +1813,10 @@ export class DriveSession {
     let renderOpponents: readonly DriveOpponentCarRenderInstance[] | undefined;
     let renderGhost: DriveGhostCarRenderInstance | undefined;
     let phaseChanged = false;
+    let simStepMs = 0;
     if (this.simulation !== null && !this.loading) {
       if (!this.paused) {
+        const simStartMs = this.now();
         const sim = this.simulation;
         const prevPhase = this.raceStateMachine.getPhase();
         let lastPlayerThrottle = 0;
@@ -1720,30 +1838,21 @@ export class DriveSession {
             this.raceStateMachine.step(dt);
           }
 
-          // 1. Step AI controllers & vehicles in lockstep with player at 120 Hz (zero per-tick array allocs).
+          // 1. Step AI controllers & vehicles in lockstep with player at 120 Hz (zero per-tick allocs).
           const aiCount = this.aiRacers.length;
           if (aiCount > 0) {
             this.syncNearbyCarsScratch();
+            this.aiStepOptsScratch.launchLocked = launchLocked;
             for (let i = 0; i < aiCount; i += 1) {
               const ai = this.aiRacers[i]!;
-              const aiSnap = ai.simulation.getSnapshot();
-              const aiLapFinished =
-                this.lapTracker !== null &&
-                this.lapTracker.hasRacer(ai.id) &&
-                this.lapTracker.getRacerSnapshot(ai.id).finished;
+              ai.simulation.fillAiVehicleState(this.aiStateScratch);
+              this.aiStepOptsScratch.finished =
+                this.lapTracker !== null && this.lapTracker.isRacerFinished(ai.id);
               const aiControls = ai.controller.step(
-                {
-                  position: aiSnap.pose.position,
-                  orientation: aiSnap.pose.orientation,
-                  linearVelocity: aiSnap.linearVelocity,
-                  angularVelocity: aiSnap.angularVelocity,
-                  forwardSpeedMps: aiSnap.forwardSpeedMps,
-                  gear: aiSnap.gear,
-                  wallCollisionCount: aiSnap.wallCollisionCount,
-                },
+                this.aiStateScratch,
                 this.nearbyScratch,
                 dt,
-                { launchLocked, finished: aiLapFinished },
+                this.aiStepOptsScratch,
               );
               ai.simulation.stepFixed(aiControls, dt);
             }
@@ -1772,7 +1881,11 @@ export class DriveSession {
               const ai = this.aiRacers[i]!;
               ai.simulation.syncCarCollisionBody(ai.collisionBody);
             }
-            const colSummary = resolveMultiCarCollisions(this.collisionBodies, 2);
+            const colSummary = resolveMultiCarCollisions(
+              this.collisionBodies,
+              2,
+              this.collisionSummaryScratch,
+            );
             if (colSummary.pairCollisionCount > 0) {
               if (this.playerCollisionBody.collided) {
                 sim.applyExternalCarCollisionResponse(
@@ -1801,14 +1914,21 @@ export class DriveSession {
             }
           }
 
-          // 3. Per-tick lap & standings tracking for player + all AI opponents.
-          this.stepAllRacersTracking(sim.getPose(), dt, isRacingTick);
+          // 3. Per-tick lap & standings tracking for player + all AI opponents (zero alloc steady-state).
+          this.stepAllRacersTracking(
+            sim.getLivePosePosition(),
+            sim.getLivePoseOrientation(),
+            dt,
+            isRacingTick,
+          );
         });
 
+        simStepMs = Math.max(0, this.now() - simStartMs);
         this.elapsedSeconds += safeDt;
         const alpha = stepResult.alpha;
-        renderPose = sim.getInterpolatedPose(alpha);
-        renderWheels = sim.getInterpolatedWheelStates(alpha);
+        renderPose = sim.fillInterpolatedPose(alpha, this.playerPoseScratch);
+        sim.fillInterpolatedWheelStates(alpha, this.playerWheelsScratch);
+        renderWheels = this.playerWheelsScratch;
         renderOpponents = this.buildInterpolatedOpponentRenderList(alpha);
         renderGhost = this.buildInterpolatedGhostRenderInstance(alpha);
         const simSnap = sim.getSnapshot();
@@ -1818,8 +1938,9 @@ export class DriveSession {
         this.updateAudioFromSimulation(simSnap, lastPlayerThrottle, maxPlayerCarImpactClosing);
       } else {
         this.silenceAudio();
-        renderPose = this.simulation.getPose();
-        renderWheels = this.simulation.getInterpolatedWheelStates(1);
+        renderPose = this.simulation.fillInterpolatedPose(1, this.playerPoseScratch);
+        this.simulation.fillInterpolatedWheelStates(1, this.playerWheelsScratch);
+        renderWheels = this.playerWheelsScratch;
         renderOpponents = this.buildInterpolatedOpponentRenderList(1);
         renderGhost = this.buildInterpolatedGhostRenderInstance(1);
       }
@@ -1827,11 +1948,25 @@ export class DriveSession {
       this.silenceAudio();
     }
 
+    const renderStartMs = this.now();
     this.renderCurrentFrame(
       renderPose ?? undefined,
       renderWheels ?? undefined,
       renderOpponents,
       renderGhost,
+    );
+    const renderEndMs = this.now();
+    const renderMs = Math.max(0, renderEndMs - renderStartMs);
+    const totalFrameMs = Math.max(0, renderEndMs - frameStartMs);
+    const activeCars =
+      1 + this.aiRacers.length + (renderGhost !== undefined ? 1 : 0);
+    this.frameProfiler.recordFrame(
+      totalFrameMs,
+      simStepMs,
+      renderMs,
+      this.lastRenderStats.drawCalls,
+      this.lastRenderStats.renderedTriangles,
+      activeCars,
     );
     if (phaseChanged) {
       this.emitStateChange();
@@ -1881,51 +2016,45 @@ export class DriveSession {
     this.camera.setAspect(aspect);
     this.freeCamera.setAspect(aspect);
 
-    const simSnapshot = this.simulation.getSnapshot();
-    const wheelStates: DriveWheelRenderTuple = wheelStatesOverride ?? [
-      {
-        suspensionDeltaMeters: simSnapshot.wheels[0].suspensionDeltaMeters,
-        steerAngleRad: simSnapshot.wheels[0].steerAngleRad,
-        spinAngleRad: simSnapshot.wheels[0].spinAngleRad,
-      },
-      {
-        suspensionDeltaMeters: simSnapshot.wheels[1].suspensionDeltaMeters,
-        steerAngleRad: simSnapshot.wheels[1].steerAngleRad,
-        spinAngleRad: simSnapshot.wheels[1].spinAngleRad,
-      },
-      {
-        suspensionDeltaMeters: simSnapshot.wheels[2].suspensionDeltaMeters,
-        steerAngleRad: simSnapshot.wheels[2].steerAngleRad,
-        spinAngleRad: simSnapshot.wheels[2].spinAngleRad,
-      },
-      {
-        suspensionDeltaMeters: simSnapshot.wheels[3].suspensionDeltaMeters,
-        steerAngleRad: simSnapshot.wheels[3].steerAngleRad,
-        spinAngleRad: simSnapshot.wheels[3].spinAngleRad,
-      },
-    ];
-    const pose = poseOverride ?? simSnapshot.pose;
+    let wheelStates: DriveWheelRenderTuple;
+    if (wheelStatesOverride !== undefined) {
+      wheelStates = wheelStatesOverride;
+    } else {
+      this.simulation.fillInterpolatedWheelStates(1, this.playerWheelsScratch);
+      wheelStates = this.playerWheelsScratch;
+    }
+    const pose =
+      poseOverride ?? this.simulation.fillInterpolatedPose(1, this.playerPoseScratch);
     const opponents =
       opponentsOverride ??
       (this.aiRacers.length > 0 ? this.buildInterpolatedOpponentRenderList(1) : undefined);
     const ghost = ghostOverride ?? this.buildInterpolatedGhostRenderInstance(1);
     const activeCamera = this.debugFreeCamActive ? this.freeCamera : this.camera;
+
+    this.renderOptionsScratch.wireframe = this.wireframe;
+    this.renderOptionsScratch.ps1VertexSnap = this.ps1VertexSnap;
+    this.renderOptionsScratch.ps1AffineMapping = this.ps1AffineMapping;
+    this.renderOptionsScratch.ps1Dithering = this.ps1Dithering;
+    this.renderOptionsScratch.ps1Quantize15Bit = this.ps1Dithering;
+    this.renderOptionsScratch.wheelStates = wheelStates;
+    if (opponents !== undefined) {
+      this.renderOptionsScratch.opponents = opponents;
+    } else {
+      delete this.renderOptionsScratch.opponents;
+    }
+    if (ghost !== undefined) {
+      this.renderOptionsScratch.ghost = ghost;
+    } else {
+      delete this.renderOptionsScratch.ghost;
+    }
+
     this.lastRenderStats = renderer.render(
       activeCamera,
       pose,
       this.activePhysicsSpec.comHeightMeters,
       safeW,
       safeH,
-      {
-        wireframe: this.wireframe,
-        ps1VertexSnap: this.ps1VertexSnap,
-        ps1AffineMapping: this.ps1AffineMapping,
-        ps1Dithering: this.ps1Dithering,
-        ps1Quantize15Bit: this.ps1Dithering,
-        wheelStates,
-        ...(opponents !== undefined ? { opponents } : {}),
-        ...(ghost !== undefined ? { ghost } : {}),
-      },
+      this.renderOptionsScratch,
     );
 
     const polledError = renderer.pollGlError();
@@ -2061,7 +2190,8 @@ export class DriveSession {
   public getDebugStats(): DriveDebugStats {
     return {
       fps: this.currentFps,
-      renderStats: this.lastRenderStats,
+      renderStats: { ...this.lastRenderStats },
+      profiler: this.frameProfiler.getSnapshot(),
       gpuResources: this.getGpuResourceCounts(),
       audioActiveNodes: this.getAudioActiveNodeCount(),
       glError: this.lastGlError,
@@ -2798,7 +2928,16 @@ export class DriveSession {
     }
     this.collisionBodies = bodies;
     this.nearbyScratch = nearby;
-    this.renderOpponentsScratch = new Array<DriveOpponentCarRenderInstance>(this.aiRacers.length);
+    const renderPool: MutableOpponentRenderSlot[] = [];
+    for (const ai of this.aiRacers) {
+      renderPool.push({
+        id: ai.id,
+        pose: createMutablePoseScratch(),
+        comHeightMeters: ai.spec.comHeightMeters,
+        wheelStates: createMutableWheelTupleScratch(),
+      });
+    }
+    this.renderOpponentsScratch = renderPool;
   }
 
   private syncNearbyCarsScratch(): void {
@@ -2807,17 +2946,8 @@ export class DriveSession {
     }
     const pSlot = this.nearbyScratch[0];
     if (pSlot !== undefined) {
-      const pSnap = this.simulation.getSnapshot();
-      pSlot.position.x = pSnap.pose.position.x;
-      pSlot.position.y = pSnap.pose.position.y;
-      pSlot.position.z = pSnap.pose.position.z;
-      pSlot.linearVelocity.x = pSnap.linearVelocity.x;
-      pSlot.linearVelocity.y = pSnap.linearVelocity.y;
-      pSlot.linearVelocity.z = pSnap.linearVelocity.z;
-      pSlot.finished =
-        this.lapTracker !== null &&
-        this.lapTracker.hasRacer('player') &&
-        this.lapTracker.getRacerSnapshot('player').finished;
+      this.simulation.fillNearbyCarState(pSlot.position, pSlot.linearVelocity);
+      pSlot.finished = this.lapTracker !== null && this.lapTracker.isRacerFinished('player');
     }
     for (let i = 0; i < this.aiRacers.length; i += 1) {
       const ai = this.aiRacers[i]!;
@@ -2825,17 +2955,8 @@ export class DriveSession {
       if (slot === undefined) {
         continue;
       }
-      const snap = ai.simulation.getSnapshot();
-      slot.position.x = snap.pose.position.x;
-      slot.position.y = snap.pose.position.y;
-      slot.position.z = snap.pose.position.z;
-      slot.linearVelocity.x = snap.linearVelocity.x;
-      slot.linearVelocity.y = snap.linearVelocity.y;
-      slot.linearVelocity.z = snap.linearVelocity.z;
-      slot.finished =
-        this.lapTracker !== null &&
-        this.lapTracker.hasRacer(ai.id) &&
-        this.lapTracker.getRacerSnapshot(ai.id).finished;
+      ai.simulation.fillNearbyCarState(slot.position, slot.linearVelocity);
+      slot.finished = this.lapTracker !== null && this.lapTracker.isRacerFinished(ai.id);
     }
   }
 
@@ -2847,16 +2968,25 @@ export class DriveSession {
       return undefined;
     }
     if (this.renderOpponentsScratch.length !== count) {
-      this.renderOpponentsScratch = new Array<DriveOpponentCarRenderInstance>(count);
+      const nextPool: MutableOpponentRenderSlot[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const ai = this.aiRacers[i]!;
+        nextPool.push({
+          id: ai.id,
+          pose: createMutablePoseScratch(),
+          comHeightMeters: ai.spec.comHeightMeters,
+          wheelStates: createMutableWheelTupleScratch(),
+        });
+      }
+      this.renderOpponentsScratch = nextPool;
     }
     for (let i = 0; i < count; i += 1) {
       const ai = this.aiRacers[i]!;
-      this.renderOpponentsScratch[i] = {
-        id: ai.id,
-        pose: ai.simulation.getInterpolatedPose(alpha),
-        comHeightMeters: ai.spec.comHeightMeters,
-        wheelStates: ai.simulation.getInterpolatedWheelStates(alpha),
-      };
+      const slot = this.renderOpponentsScratch[i]!;
+      slot.id = ai.id;
+      slot.comHeightMeters = ai.spec.comHeightMeters;
+      ai.simulation.fillInterpolatedPose(alpha, slot.pose);
+      ai.simulation.fillInterpolatedWheelStates(alpha, slot.wheelStates);
     }
     return this.renderOpponentsScratch;
   }
@@ -2946,7 +3076,8 @@ export class DriveSession {
   }
 
   private stepAllRacersTracking(
-    playerPose: VehiclePose,
+    playerPosition: PhysicsVec3,
+    playerOrientation: { readonly x: number; readonly y: number; readonly z: number; readonly w: number },
     dtSeconds: number,
     isRacingTick: boolean,
   ): void {
@@ -2954,21 +3085,17 @@ export class DriveSession {
       return;
     }
 
-    // Update player tracking
+    // Update player tracking (zero steady-state allocations via reusable scratch inputs).
     let completedLapTimeSec: number | null = null;
     if (isRacingTick) {
       const prevProj = this.raceStandings.getRacerProjection('player');
-      const forwardDir = quatRotateVec3(playerPose.orientation, VEC3_FORWARD);
-      const events = this.lapTracker.updateRacer(
-        'player',
-        {
-          position: playerPose.position,
-          forwardDir,
-          trackForwardDir: prevProj.tangent,
-        },
-        dtSeconds,
-      );
-      for (const ev of events) {
+      quatRotateVec3Into(playerOrientation, VEC3_FORWARD, this.fwdDirScratch);
+      this.lapInputScratch.position = playerPosition;
+      this.lapInputScratch.forwardDir = this.fwdDirScratch;
+      this.lapInputScratch.trackForwardDir = prevProj.tangent;
+      const events = this.lapTracker.updateRacer('player', this.lapInputScratch, dtSeconds);
+      for (let e = 0; e < events.length; e += 1) {
+        const ev = events[e]!;
         if (ev.kind === 'lap-completed') {
           completedLapTimeSec = ev.lapTimeSec;
         } else if (ev.kind === 'shortcut-detected') {
@@ -2977,55 +3104,53 @@ export class DriveSession {
         }
       }
     }
-    const playerLap = this.lapTracker.getRacerSnapshot('player');
-    this.raceStandings.updateRacer('player', {
-      position: playerPose.position,
-      completedLaps: playerLap.completedLaps,
-      lapStarted: playerLap.lapStarted,
-      finished: playerLap.finished,
-      finishTimeSec: playerLap.finishTimeSec,
-    });
+    this.lapTracker.fillRacerProgressMeta('player', this.lapMetaScratch);
+    this.raceStandings.updateRacerValues(
+      'player',
+      playerPosition,
+      this.lapMetaScratch.completedLaps,
+      this.lapMetaScratch.lapStarted,
+      this.lapMetaScratch.finished,
+      this.lapMetaScratch.finishTimeSec,
+    );
 
     if (
       this.sessionMode === 'race' &&
-      playerLap.finished &&
+      this.lapMetaScratch.finished &&
       this.raceStateMachine.getPhase() === 'racing'
     ) {
-      this.raceStateMachine.finishRace(playerLap.finishTimeSec ?? undefined);
+      this.raceStateMachine.finishRace(this.lapMetaScratch.finishTimeSec ?? undefined);
     }
 
     if (completedLapTimeSec !== null) {
+      const playerLap = this.lapTracker.getRacerSnapshot('player');
       this.handlePlayerLapCompleted(completedLapTimeSec, playerLap);
     }
 
-    // Update every AI racer's lap timing and standings
+    // Update every AI racer's lap timing and standings (zero allocations on steady-state ticks).
     for (let i = 0; i < this.aiRacers.length; i += 1) {
       const ai = this.aiRacers[i]!;
       if (!this.lapTracker.hasRacer(ai.id)) {
         continue;
       }
-      const aiPose = ai.simulation.getPose();
+      const aiPos = ai.simulation.getLivePosePosition();
       if (isRacingTick) {
         const prevProj = this.raceStandings.getRacerProjection(ai.id);
-        const forwardDir = quatRotateVec3(aiPose.orientation, VEC3_FORWARD);
-        this.lapTracker.updateRacer(
-          ai.id,
-          {
-            position: aiPose.position,
-            forwardDir,
-            trackForwardDir: prevProj.tangent,
-          },
-          dtSeconds,
-        );
+        quatRotateVec3Into(ai.simulation.getLivePoseOrientation(), VEC3_FORWARD, this.fwdDirScratch);
+        this.lapInputScratch.position = aiPos;
+        this.lapInputScratch.forwardDir = this.fwdDirScratch;
+        this.lapInputScratch.trackForwardDir = prevProj.tangent;
+        this.lapTracker.updateRacer(ai.id, this.lapInputScratch, dtSeconds);
       }
-      const aiLap = this.lapTracker.getRacerSnapshot(ai.id);
-      this.raceStandings.updateRacer(ai.id, {
-        position: aiPose.position,
-        completedLaps: aiLap.completedLaps,
-        lapStarted: aiLap.lapStarted,
-        finished: aiLap.finished,
-        finishTimeSec: aiLap.finishTimeSec,
-      });
+      this.lapTracker.fillRacerProgressMeta(ai.id, this.lapMetaScratch);
+      this.raceStandings.updateRacerValues(
+        ai.id,
+        aiPos,
+        this.lapMetaScratch.completedLaps,
+        this.lapMetaScratch.lapStarted,
+        this.lapMetaScratch.finished,
+        this.lapMetaScratch.finishTimeSec,
+      );
     }
   }
 
@@ -3216,11 +3341,13 @@ export class DriveSession {
     if (this.sessionMode === 'race' || !this.ghostEnabled || this.ghostRuntime === null) {
       return undefined;
     }
-    return {
-      pose: this.ghostRuntime.simulation.getInterpolatedPose(alpha),
-      comHeightMeters: this.ghostRuntime.spec.comHeightMeters,
-      wheelStates: this.ghostRuntime.simulation.getInterpolatedWheelStates(alpha),
-    };
+    this.ghostRenderScratch.comHeightMeters = this.ghostRuntime.spec.comHeightMeters;
+    this.ghostRuntime.simulation.fillInterpolatedPose(alpha, this.ghostRenderScratch.pose);
+    this.ghostRuntime.simulation.fillInterpolatedWheelStates(
+      alpha,
+      this.ghostRenderScratch.wheelStates,
+    );
+    return this.ghostRenderScratch;
   }
 
   private handlePlayerLapCompleted(

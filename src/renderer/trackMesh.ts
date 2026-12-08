@@ -573,6 +573,10 @@ export class TrackRenderMesh {
   private readonly materialVbo: WebGLBuffer;
   private readonly indexIbo: WebGLBuffer;
   private readonly wireframeIbo: WebGLBuffer;
+  private readonly lastDrawResult = {
+    drawCalls: 0,
+    renderedTriangles: 0,
+  };
   private disposed = false;
 
   public constructor(gl: WebGL2TrackMeshContext, data: TrackMeshBufferData) {
@@ -649,7 +653,8 @@ export class TrackRenderMesh {
 
   /**
    * Draws visible segments coalesced by render layer (`base` then `overlay` with polygon offset)
-   * and culling mode (`ccw` then `none`), returning draw-call and rendered-triangle counts.
+   * and culling mode (`ccw` then `none`), returning draw-call and rendered-triangle counts
+   * without per-frame range-array allocations (`M12.1`).
    */
   public drawVisibleSegments(visibleMask: Uint8Array): {
     readonly drawCalls: number;
@@ -659,97 +664,203 @@ export class TrackRenderMesh {
       throw new Error('Cannot draw a disposed TrackRenderMesh.');
     }
     if (this.data.indicesUint32.length === 0) {
-      return { drawCalls: 0, renderedTriangles: 0 };
+      this.lastDrawResult.drawCalls = 0;
+      this.lastDrawResult.renderedTriangles = 0;
+      return this.lastDrawResult;
     }
 
-    const baseCcwRanges = coalesceVisibleDrawRanges(
-      this.data.segmentDraws,
-      visibleMask,
-      'ccw',
-      false,
-      'base',
-    );
-    const baseDsRanges = coalesceVisibleDrawRanges(
-      this.data.segmentDraws,
-      visibleMask,
-      'none',
-      false,
-      'base',
-    );
-    const overlayCcwRanges = coalesceVisibleDrawRanges(
-      this.data.segmentDraws,
-      visibleMask,
-      'ccw',
-      false,
-      'overlay',
-    );
-    const overlayDsRanges = coalesceVisibleDrawRanges(
-      this.data.segmentDraws,
-      visibleMask,
-      'none',
-      false,
-      'overlay',
-    );
-
-    if (
-      baseCcwRanges.length === 0 &&
-      baseDsRanges.length === 0 &&
-      overlayCcwRanges.length === 0 &&
-      overlayDsRanges.length === 0
-    ) {
-      return { drawCalls: 0, renderedTriangles: 0 };
-    }
-
-    let drawCalls = 0;
-    let renderedIndices = 0;
     const gl = this.gl;
-
-    const drawRanges = (ranges: readonly TrackDrawRange[], cullCcw: boolean): void => {
-      if (ranges.length === 0) {
-        return;
-      }
-      if (cullCcw) {
-        gl.enable(gl.CULL_FACE);
-        gl.cullFace(gl.BACK);
-        gl.frontFace(gl.CCW);
-      } else {
-        gl.disable(gl.CULL_FACE);
-      }
-      for (const range of ranges) {
-        gl.drawElements(
-          gl.TRIANGLES,
-          range.indexCount,
-          gl.UNSIGNED_INT,
-          range.indexStart * UNSIGNED_INT_BYTE_SIZE,
-        );
-        drawCalls += 1;
-        renderedIndices += range.indexCount;
-      }
-    };
-
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexIbo);
 
     clearPolygonOffset(gl);
-    drawRanges(baseCcwRanges, true);
-    drawRanges(baseDsRanges, false);
+    let drawCalls = 0;
+    let renderedIndices = 0;
 
-    if (overlayCcwRanges.length > 0 || overlayDsRanges.length > 0) {
-      applyPolygonOffset(
-        gl,
-        TRACK_OVERLAY_POLYGON_OFFSET_FACTOR,
-        TRACK_OVERLAY_POLYGON_OFFSET_UNITS,
-      );
-      drawRanges(overlayCcwRanges, true);
-      drawRanges(overlayDsRanges, false);
+    // Base CCW
+    {
+      const segments = this.data.segmentDraws;
+      let activeStart = -1;
+      let activeCount = 0;
+      let bound = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (visibleMask[i] !== 1) continue;
+        const seg = segments[i]!;
+        const count = seg.ccwIndexCount;
+        if (count <= 0) continue;
+        const start = seg.ccwIndexStart;
+        if (activeStart >= 0 && start === activeStart + activeCount) {
+          activeCount += count;
+        } else {
+          if (activeStart >= 0) {
+            if (!bound) {
+              gl.enable(gl.CULL_FACE);
+              gl.cullFace(gl.BACK);
+              gl.frontFace(gl.CCW);
+              bound = true;
+            }
+            gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+            drawCalls += 1;
+            renderedIndices += activeCount;
+          }
+          activeStart = start;
+          activeCount = count;
+        }
+      }
+      if (activeStart >= 0) {
+        if (!bound) {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+          gl.frontFace(gl.CCW);
+        }
+        gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+        drawCalls += 1;
+        renderedIndices += activeCount;
+      }
+    }
+
+    // Base double-sided
+    {
+      const segments = this.data.segmentDraws;
+      let activeStart = -1;
+      let activeCount = 0;
+      let bound = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (visibleMask[i] !== 1) continue;
+        const seg = segments[i]!;
+        const count = seg.doubleSidedIndexCount;
+        if (count <= 0) continue;
+        const start = seg.doubleSidedIndexStart;
+        if (activeStart >= 0 && start === activeStart + activeCount) {
+          activeCount += count;
+        } else {
+          if (activeStart >= 0) {
+            if (!bound) {
+              gl.disable(gl.CULL_FACE);
+              bound = true;
+            }
+            gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+            drawCalls += 1;
+            renderedIndices += activeCount;
+          }
+          activeStart = start;
+          activeCount = count;
+        }
+      }
+      if (activeStart >= 0) {
+        if (!bound) {
+          gl.disable(gl.CULL_FACE);
+        }
+        gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+        drawCalls += 1;
+        renderedIndices += activeCount;
+      }
+    }
+
+    // Overlay CCW + double-sided (with polygon offset applied only when overlay indices exist)
+    let overlayApplied = false;
+    {
+      const segments = this.data.segmentDraws;
+      let activeStart = -1;
+      let activeCount = 0;
+      let bound = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (visibleMask[i] !== 1) continue;
+        const seg = segments[i]!;
+        const count = seg.overlayCcwIndexCount;
+        if (count <= 0) continue;
+        const start = seg.overlayCcwIndexStart;
+        if (activeStart >= 0 && start === activeStart + activeCount) {
+          activeCount += count;
+        } else {
+          if (activeStart >= 0) {
+            if (!overlayApplied) {
+              applyPolygonOffset(gl, TRACK_OVERLAY_POLYGON_OFFSET_FACTOR, TRACK_OVERLAY_POLYGON_OFFSET_UNITS);
+              overlayApplied = true;
+            }
+            if (!bound) {
+              gl.enable(gl.CULL_FACE);
+              gl.cullFace(gl.BACK);
+              gl.frontFace(gl.CCW);
+              bound = true;
+            }
+            gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+            drawCalls += 1;
+            renderedIndices += activeCount;
+          }
+          activeStart = start;
+          activeCount = count;
+        }
+      }
+      if (activeStart >= 0) {
+        if (!overlayApplied) {
+          applyPolygonOffset(gl, TRACK_OVERLAY_POLYGON_OFFSET_FACTOR, TRACK_OVERLAY_POLYGON_OFFSET_UNITS);
+          overlayApplied = true;
+        }
+        if (!bound) {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+          gl.frontFace(gl.CCW);
+        }
+        gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+        drawCalls += 1;
+        renderedIndices += activeCount;
+      }
+    }
+
+    {
+      const segments = this.data.segmentDraws;
+      let activeStart = -1;
+      let activeCount = 0;
+      let bound = false;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (visibleMask[i] !== 1) continue;
+        const seg = segments[i]!;
+        const count = seg.overlayDoubleSidedIndexCount;
+        if (count <= 0) continue;
+        const start = seg.overlayDoubleSidedIndexStart;
+        if (activeStart >= 0 && start === activeStart + activeCount) {
+          activeCount += count;
+        } else {
+          if (activeStart >= 0) {
+            if (!overlayApplied) {
+              applyPolygonOffset(gl, TRACK_OVERLAY_POLYGON_OFFSET_FACTOR, TRACK_OVERLAY_POLYGON_OFFSET_UNITS);
+              overlayApplied = true;
+            }
+            if (!bound) {
+              gl.disable(gl.CULL_FACE);
+              bound = true;
+            }
+            gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+            drawCalls += 1;
+            renderedIndices += activeCount;
+          }
+          activeStart = start;
+          activeCount = count;
+        }
+      }
+      if (activeStart >= 0) {
+        if (!overlayApplied) {
+          applyPolygonOffset(gl, TRACK_OVERLAY_POLYGON_OFFSET_FACTOR, TRACK_OVERLAY_POLYGON_OFFSET_UNITS);
+          overlayApplied = true;
+        }
+        if (!bound) {
+          gl.disable(gl.CULL_FACE);
+        }
+        gl.drawElements(gl.TRIANGLES, activeCount, gl.UNSIGNED_INT, activeStart * UNSIGNED_INT_BYTE_SIZE);
+        drawCalls += 1;
+        renderedIndices += activeCount;
+      }
+    }
+
+    if (overlayApplied) {
       clearPolygonOffset(gl);
     }
 
     gl.bindVertexArray(null);
-    return {
-      drawCalls,
-      renderedTriangles: Math.floor(renderedIndices / 3),
-    };
+    this.lastDrawResult.drawCalls = drawCalls;
+    this.lastDrawResult.renderedTriangles = Math.floor(renderedIndices / 3);
+    return this.lastDrawResult;
   }
 
   public drawVisibleWireframe(visibleMask: Uint8Array): number {
@@ -760,39 +871,68 @@ export class TrackRenderMesh {
       return 0;
     }
 
-    const ccwRanges = coalesceVisibleDrawRanges(this.data.segmentDraws, visibleMask, 'ccw', true);
-    const dsRanges = coalesceVisibleDrawRanges(this.data.segmentDraws, visibleMask, 'none', true);
-    if (ccwRanges.length === 0 && dsRanges.length === 0) {
-      return 0;
-    }
-
     let drawCalls = 0;
     const gl = this.gl;
-    gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.wireframeIbo);
-    gl.disable(gl.CULL_FACE);
+    const segments = this.data.segmentDraws;
+    let vaoBound = false;
 
-    for (const range of ccwRanges) {
-      gl.drawElements(
-        gl.LINES,
-        range.indexCount,
-        gl.UNSIGNED_INT,
-        range.indexStart * UNSIGNED_INT_BYTE_SIZE,
-      );
+    const emitLines = (start: number, count: number): void => {
+      if (!vaoBound) {
+        gl.bindVertexArray(this.vao);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.wireframeIbo);
+        gl.disable(gl.CULL_FACE);
+        vaoBound = true;
+      }
+      gl.drawElements(gl.LINES, count, gl.UNSIGNED_INT, start * UNSIGNED_INT_BYTE_SIZE);
       drawCalls += 1;
-    }
-    for (const range of dsRanges) {
-      gl.drawElements(
-        gl.LINES,
-        range.indexCount,
-        gl.UNSIGNED_INT,
-        range.indexStart * UNSIGNED_INT_BYTE_SIZE,
-      );
-      drawCalls += 1;
+    };
+
+    // Wireframe CCW
+    {
+      let activeStart = -1;
+      let activeCount = 0;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (visibleMask[i] !== 1) continue;
+        const seg = segments[i]!;
+        const count = seg.wireCcwIndexCount;
+        if (count <= 0) continue;
+        const start = seg.wireCcwIndexStart;
+        if (activeStart >= 0 && start === activeStart + activeCount) {
+          activeCount += count;
+        } else {
+          if (activeStart >= 0) emitLines(activeStart, activeCount);
+          activeStart = start;
+          activeCount = count;
+        }
+      }
+      if (activeStart >= 0) emitLines(activeStart, activeCount);
     }
 
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexIbo);
-    gl.bindVertexArray(null);
+    // Wireframe double-sided
+    {
+      let activeStart = -1;
+      let activeCount = 0;
+      for (let i = 0; i < segments.length; i += 1) {
+        if (visibleMask[i] !== 1) continue;
+        const seg = segments[i]!;
+        const count = seg.wireDoubleSidedIndexCount;
+        if (count <= 0) continue;
+        const start = seg.wireDoubleSidedIndexStart;
+        if (activeStart >= 0 && start === activeStart + activeCount) {
+          activeCount += count;
+        } else {
+          if (activeStart >= 0) emitLines(activeStart, activeCount);
+          activeStart = start;
+          activeCount = count;
+        }
+      }
+      if (activeStart >= 0) emitLines(activeStart, activeCount);
+    }
+
+    if (vaoBound) {
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexIbo);
+      gl.bindVertexArray(null);
+    }
     return drawCalls;
   }
 

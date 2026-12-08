@@ -1,4 +1,11 @@
-import { clamp, quatSlerp, vec3Lerp } from './math';
+import {
+  type MutablePhysicsQuat,
+  type MutablePhysicsVec3,
+  clamp,
+  quatSlerp,
+  quatSlerpInto,
+  vec3Lerp,
+} from './math';
 import type { FixedStepResult, VehiclePose } from './types';
 
 /** Physics simulation tick frequency (120 Hz, ROADMAP M9.1). */
@@ -112,6 +119,28 @@ export class FixedTimestepLoop {
       stepCount: this.stepCount,
     };
   }
+}
+
+export interface MutableVehiclePose {
+  readonly position: MutablePhysicsVec3;
+  readonly orientation: MutablePhysicsQuat;
+}
+
+/**
+ * Interpolates between previous and current physics poses into `out` (zero allocations).
+ */
+export function interpolateVehiclePoseInto(
+  previous: VehiclePose,
+  current: VehiclePose,
+  alpha: number,
+  out: MutableVehiclePose,
+): MutableVehiclePose {
+  const t = clamp(alpha, 0, 1);
+  out.position.x = previous.position.x + (current.position.x - previous.position.x) * t;
+  out.position.y = previous.position.y + (current.position.y - previous.position.y) * t;
+  out.position.z = previous.position.z + (current.position.z - previous.position.z) * t;
+  quatSlerpInto(previous.orientation, current.orientation, t, out.orientation);
+  return out;
 }
 
 /**

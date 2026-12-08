@@ -107,9 +107,15 @@ interface NormalizedPlane {
   readonly halfWidth: number;
 }
 
+interface MutableVec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
 interface MutableRacerLapState {
   readonly racerId: string;
-  lastPosition: Vec3;
+  readonly lastPosition: MutableVec3;
   completedLaps: number;
   currentLapTimeSec: number;
   lastLapTimeSec: number | null;
@@ -126,10 +132,19 @@ interface MutableRacerLapState {
   finishTimeSec: number | null;
 }
 
-interface PlaneCrossingHit {
-  readonly checkpointIndex: number;
-  readonly t: number;
+interface MutablePlaneCrossingHit {
+  checkpointIndex: number;
+  t: number;
 }
+
+export interface MutableRacerLapMeta {
+  completedLaps: number;
+  lapStarted: boolean;
+  finished: boolean;
+  finishTimeSec: number | null;
+}
+
+const EMPTY_LAP_EVENTS: readonly LapTrackerEvent[] = Object.freeze([]);
 
 function normalizePlane(plane: TrackPlane, defaultWidth: number): NormalizedPlane {
   const len = Math.hypot(plane.normal.x, plane.normal.z);
@@ -212,6 +227,8 @@ export class LapTracker {
   private readonly wrongWayHoldSeconds: number;
   private readonly startBehindToleranceMeters: number;
   private readonly racers = new Map<string, MutableRacerLapState>();
+  // Pre-allocated crossing scratch pool eliminating per-tick allocations across 6 cars at 120 Hz.
+  private readonly hitsScratch: MutablePlaneCrossingHit[];
 
   public constructor(config: LapTrackerConfig) {
     if (config.checkpoints.length < 2) {
@@ -239,6 +256,10 @@ export class LapTracker {
     this.wrongWayHoldSeconds = config.wrongWayHoldSeconds ?? DEFAULT_WRONG_WAY_HOLD_SECONDS;
     this.startBehindToleranceMeters =
       config.startBehindFinishToleranceMeters ?? DEFAULT_START_BEHIND_TOLERANCE_METERS;
+    this.hitsScratch = new Array<MutablePlaneCrossingHit>(this.planes.length);
+    for (let i = 0; i < this.planes.length; i += 1) {
+      this.hitsScratch[i] = { checkpointIndex: 0, t: 0 };
+    }
   }
 
   /**
@@ -316,6 +337,24 @@ export class LapTracker {
     return this.racers.has(racerId);
   }
 
+  /** Zero-allocation finish check for 120 Hz AI & standings hot loops. */
+  public isRacerFinished(racerId: string): boolean {
+    return this.racers.get(racerId)?.finished === true;
+  }
+
+  /** Copies core lap progress fields into a reusable scratch object without allocating a snapshot. */
+  public fillRacerProgressMeta(racerId: string, out: MutableRacerLapMeta): boolean {
+    const racer = this.racers.get(racerId);
+    if (racer === undefined) {
+      return false;
+    }
+    out.completedLaps = racer.completedLaps;
+    out.lapStarted = racer.lapStarted;
+    out.finished = racer.finished;
+    out.finishTimeSec = racer.finishTimeSec;
+    return true;
+  }
+
   /**
    * Resets a single racer cleanly to `initialPosition` (identical to `registerRacer`).
    */
@@ -354,41 +393,59 @@ export class LapTracker {
     const currPos = input.position;
     const prevPos = input.prevPosition ?? racer.lastPosition;
     if (!Number.isFinite(dtSeconds) || dtSeconds <= 0) {
-      racer.lastPosition = { x: currPos.x, y: currPos.y, z: currPos.z };
-      return [];
+      racer.lastPosition.x = currPos.x;
+      racer.lastPosition.y = currPos.y;
+      racer.lastPosition.z = currPos.z;
+      return EMPTY_LAP_EVENTS;
     }
 
     if (racer.finished) {
-      racer.lastPosition = { x: currPos.x, y: currPos.y, z: currPos.z };
+      racer.lastPosition.x = currPos.x;
+      racer.lastPosition.y = currPos.y;
+      racer.lastPosition.z = currPos.z;
       racer.wrongWay = false;
       racer.wrongWayTimerSec = 0;
-      return [];
+      return EMPTY_LAP_EVENTS;
     }
 
     const lapTimeStart = racer.currentLapTimeSec;
     const totalTimeStart = racer.totalRaceTimeSec;
-    const events: LapTrackerEvent[] = [];
+    let events: LapTrackerEvent[] | null = null;
 
-    // 1. Collect all forward crossings during prevPos -> currPos and sort chronologically by fraction t.
-    const hits: PlaneCrossingHit[] = [];
+    // 1. Collect all forward crossings during prevPos -> currPos into scratch pool (zero alloc on steady ticks).
+    let hitCount = 0;
     for (let idx = 0; idx < this.planes.length; idx += 1) {
       const t = testDirectedPlaneCrossing(prevPos, currPos, this.planes[idx]!, this.maxVerticalOffset);
       if (t !== null) {
-        hits.push({ checkpointIndex: idx, t });
+        const slot = this.hitsScratch[hitCount]!;
+        slot.checkpointIndex = idx;
+        slot.t = t;
+        hitCount += 1;
       }
     }
-    if (hits.length > 1) {
-      hits.sort((a, b) => a.t - b.t);
+    // Insertion sort on tiny hitCount (typically 0 or 1, rarely 2) avoids allocating comparators/arrays.
+    for (let i = 1; i < hitCount; i += 1) {
+      const curIdx = this.hitsScratch[i]!.checkpointIndex;
+      const curT = this.hitsScratch[i]!.t;
+      let j = i - 1;
+      while (j >= 0 && this.hitsScratch[j]!.t > curT) {
+        this.hitsScratch[j + 1]!.checkpointIndex = this.hitsScratch[j]!.checkpointIndex;
+        this.hitsScratch[j + 1]!.t = this.hitsScratch[j]!.t;
+        j -= 1;
+      }
+      this.hitsScratch[j + 1]!.checkpointIndex = curIdx;
+      this.hitsScratch[j + 1]!.t = curT;
     }
 
     let lapCompletedInStep = false;
     let lastLapResetFrac = 0;
 
-    for (const hit of hits) {
+    for (let h = 0; h < hitCount; h += 1) {
       if (racer.finished) {
         break;
       }
 
+      const hit = this.hitsScratch[h]!;
       const cpIdx = hit.checkpointIndex;
       const crossTotalTime = totalTimeStart + hit.t * dtSeconds;
       const crossLapTime = lapCompletedInStep
@@ -399,6 +456,7 @@ export class LapTracker {
         if (!racer.lapStarted) {
           racer.lapStarted = true;
           racer.nextCheckpointIndex = 1;
+          events ??= [];
           events.push({ kind: 'lap-armed', racerId, checkpointIndex: 0 });
         } else if (racer.nextCheckpointIndex >= this.planes.length && !racer.currentLapInvalid) {
           racer.completedLaps += 1;
@@ -422,6 +480,7 @@ export class LapTracker {
             lastLapResetFrac = hit.t;
           }
 
+          events ??= [];
           events.push({
             kind: 'lap-completed',
             racerId,
@@ -436,6 +495,7 @@ export class LapTracker {
           racer.currentLapInvalid = true;
           racer.shortcutCount += 1;
           racer.nextCheckpointIndex = 1;
+          events ??= [];
           events.push({
             kind: 'shortcut-detected',
             racerId,
@@ -449,6 +509,7 @@ export class LapTracker {
           racer.currentLapInvalid = false;
         }
         racer.nextCheckpointIndex += 1;
+        events ??= [];
         events.push({
           kind: 'checkpoint-cleared',
           racerId,
@@ -461,6 +522,7 @@ export class LapTracker {
         const expected = racer.nextCheckpointIndex;
         racer.currentLapInvalid = true;
         racer.shortcutCount += 1;
+        events ??= [];
         events.push({
           kind: 'shortcut-detected',
           racerId,
@@ -487,8 +549,10 @@ export class LapTracker {
       racer.wrongWayTimerSec = 0;
     }
 
-    racer.lastPosition = { x: currPos.x, y: currPos.y, z: currPos.z };
-    return events;
+    racer.lastPosition.x = currPos.x;
+    racer.lastPosition.y = currPos.y;
+    racer.lastPosition.z = currPos.z;
+    return events ?? EMPTY_LAP_EVENTS;
   }
 
   public getRacerSnapshot(racerId: string): RacerLapSnapshot {

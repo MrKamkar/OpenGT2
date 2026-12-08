@@ -4,6 +4,9 @@ import type { Mat4, Vec3 } from './math';
 /** Normalized plane equation `a*x + b*y + c*z + d = 0` facing inward toward the frustum interior. */
 export type FrustumPlane = readonly [number, number, number, number];
 
+/** Mutable frustum plane target for zero-allocation per-frame extraction. */
+export type MutableFrustumPlane = [number, number, number, number];
+
 /** Six frustum clipping planes in `[left, right, bottom, top, near, far]` order. */
 export type FrustumPlanes = readonly [
   FrustumPlane,
@@ -14,20 +17,56 @@ export type FrustumPlanes = readonly [
   FrustumPlane,
 ];
 
-function normalizePlane(a: number, b: number, c: number, d: number): FrustumPlane {
+/** Mutable 6-plane frustum scratch buffer for zero-allocation per-frame extraction. */
+export type MutableFrustumPlanes = [
+  MutableFrustumPlane,
+  MutableFrustumPlane,
+  MutableFrustumPlane,
+  MutableFrustumPlane,
+  MutableFrustumPlane,
+  MutableFrustumPlane,
+];
+
+export function createFrustumPlanesScratch(): MutableFrustumPlanes {
+  return [
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+  ];
+}
+
+function normalizePlaneInto(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  out: MutableFrustumPlane,
+): void {
   const len = Math.hypot(a, b, c);
   if (len <= 1e-12 || !Number.isFinite(len)) {
-    return [0, 0, 0, 0];
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    return;
   }
   const inv = 1 / len;
-  return [a * inv, b * inv, c * inv, d * inv];
+  out[0] = a * inv;
+  out[1] = b * inv;
+  out[2] = c * inv;
+  out[3] = d * inv;
 }
 
 /**
- * Extracts six normalized Gribb–Hartmann frustum planes from a column-major 4×4
- * view-projection matrix (`M8.7`).
+ * Extracts six normalized Gribb–Hartmann frustum planes into pre-allocated `out` (zero allocations).
  */
-export function extractFrustumPlanes(viewProj: Mat4): FrustumPlanes {
+export function extractFrustumPlanesInto(
+  viewProj: Mat4,
+  out: MutableFrustumPlanes,
+): FrustumPlanes {
   const m00 = viewProj[0] ?? 0;
   const m10 = viewProj[1] ?? 0;
   const m20 = viewProj[2] ?? 0;
@@ -48,14 +87,22 @@ export function extractFrustumPlanes(viewProj: Mat4): FrustumPlanes {
   const m23 = viewProj[14] ?? 0;
   const m33 = viewProj[15] ?? 0;
 
-  const left = normalizePlane(m30 + m00, m31 + m01, m32 + m02, m33 + m03);
-  const right = normalizePlane(m30 - m00, m31 - m01, m32 - m02, m33 - m03);
-  const bottom = normalizePlane(m30 + m10, m31 + m11, m32 + m12, m33 + m13);
-  const top = normalizePlane(m30 - m10, m31 - m11, m32 - m12, m33 - m13);
-  const near = normalizePlane(m30 + m20, m31 + m21, m32 + m22, m33 + m23);
-  const far = normalizePlane(m30 - m20, m31 - m21, m32 - m22, m33 - m23);
+  normalizePlaneInto(m30 + m00, m31 + m01, m32 + m02, m33 + m03, out[0]);
+  normalizePlaneInto(m30 - m00, m31 - m01, m32 - m02, m33 - m03, out[1]);
+  normalizePlaneInto(m30 + m10, m31 + m11, m32 + m12, m33 + m13, out[2]);
+  normalizePlaneInto(m30 - m10, m31 - m11, m32 - m12, m33 - m13, out[3]);
+  normalizePlaneInto(m30 + m20, m31 + m21, m32 + m22, m33 + m23, out[4]);
+  normalizePlaneInto(m30 - m20, m31 - m21, m32 - m22, m33 - m23, out[5]);
 
-  return [left, right, bottom, top, near, far];
+  return out;
+}
+
+/**
+ * Extracts six normalized Gribb–Hartmann frustum planes from a column-major 4×4
+ * view-projection matrix (`M8.7`).
+ */
+export function extractFrustumPlanes(viewProj: Mat4): FrustumPlanes {
+  return extractFrustumPlanesInto(viewProj, createFrustumPlanesScratch());
 }
 
 function isBoxOutsidePlane(

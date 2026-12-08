@@ -235,6 +235,7 @@ export {
   DriveRenderer,
   EMPTY_DRIVE_RENDER_STATS,
   buildCarWorldModelMatrix,
+  buildCarWorldModelMatrixInto,
   computeCarVisualBottomY,
   type DriveRenderOptions,
   type DriveRenderStats,
@@ -266,8 +267,19 @@ export {
   type DriveWheelRenderState,
   type DriveWheelRenderTuple,
   buildWheelLocalMatrix,
+  buildWheelLocalMatrixInto,
   buildWheelMeshData,
   computeWheelArchMaxUpJounce,
   computeWheelCenterLateralX,
   hasCdpWheelPalette,
 } from './wheelMesh';
+export {
+  DEFAULT_PROFILER_WINDOW_SIZE,
+  EMPTY_FRAME_PROFILER_SUMMARY,
+  FrameProfiler,
+  type FrameProfilerSummary,
+  type MutableFrameProfilerSummary,
+  SINGLE_CAR_DRAW_CALL_BUDGET,
+  SIX_CAR_RACE_DRAW_CALL_BUDGET,
+  resolveDrawCallBudget,
+} from './frameProfiler';

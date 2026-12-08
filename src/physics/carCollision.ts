@@ -1,4 +1,11 @@
-import { VEC3_FORWARD, VEC3_RIGHT, clamp, quatRotateVec3 } from './math';
+import {
+  type MutablePhysicsVec3,
+  VEC3_FORWARD,
+  VEC3_RIGHT,
+  clamp,
+  quatRotateVec3,
+  quatRotateVec3Into,
+} from './math';
 import type { PhysicsQuat, PhysicsVec3 } from './types';
 
 /** Penetration slop (meters) absorbed without jittery positional separation. */
@@ -101,6 +108,67 @@ export interface MultiCarCollisionSummary {
   readonly playerMaxClosingSpeedMps: number;
 }
 
+export interface MutableMultiCarCollisionSummary {
+  pairCollisionCount: number;
+  maxClosingSpeedMps: number;
+  playerMaxClosingSpeedMps: number;
+}
+
+interface MutableCarObbContact {
+  collided: boolean;
+  penetration: number;
+  normalX: number;
+  normalZ: number;
+  contactX: number;
+  contactZ: number;
+}
+
+interface MutableCarPairResolution {
+  collided: boolean;
+  penetration: number;
+  closingSpeedMps: number;
+  normalX: number;
+  normalZ: number;
+  sepAX: number;
+  sepAZ: number;
+  sepBX: number;
+  sepBZ: number;
+  dVelAX: number;
+  dVelAZ: number;
+  dYawA: number;
+  dVelBX: number;
+  dVelBZ: number;
+  dYawB: number;
+}
+
+const SCRATCH_RIGHT_VEC: MutablePhysicsVec3 = { x: 1, y: 0, z: 0 };
+const SCRATCH_FWD_VEC: MutablePhysicsVec3 = { x: 0, y: 0, z: -1 };
+const SCRATCH_CONTACT: MutableCarObbContact = {
+  collided: false,
+  penetration: 0,
+  normalX: 0,
+  normalZ: 0,
+  contactX: 0,
+  contactZ: 0,
+};
+const SCRATCH_PAIR_RES: MutableCarPairResolution = {
+  collided: false,
+  penetration: 0,
+  closingSpeedMps: 0,
+  normalX: 0,
+  normalZ: 0,
+  sepAX: 0,
+  sepAZ: 0,
+  sepBX: 0,
+  sepBZ: 0,
+  dVelAX: 0,
+  dVelAZ: 0,
+  dYawA: 0,
+  dVelBX: 0,
+  dVelBZ: 0,
+  dYawB: 0,
+};
+
 const NO_CONTACT: CarObbContact = Object.freeze({
   collided: false,
   penetration: 0,
@@ -192,18 +260,18 @@ export function syncCarCollisionBodyInPlace(
   linearVelocity: PhysicsVec3,
   angularVelocity: PhysicsVec3,
 ): void {
-  const right = quatRotateVec3(orientation, VEC3_RIGHT);
-  const fwd = quatRotateVec3(orientation, VEC3_FORWARD);
-  const rLen = Math.hypot(right.x, right.z);
-  const fLen = Math.hypot(fwd.x, fwd.z);
+  quatRotateVec3Into(orientation, VEC3_RIGHT, SCRATCH_RIGHT_VEC);
+  quatRotateVec3Into(orientation, VEC3_FORWARD, SCRATCH_FWD_VEC);
+  const rLen = Math.hypot(SCRATCH_RIGHT_VEC.x, SCRATCH_RIGHT_VEC.z);
+  const fLen = Math.hypot(SCRATCH_FWD_VEC.x, SCRATCH_FWD_VEC.z);
 
   body.posX = position.x;
   body.posY = position.y;
   body.posZ = position.z;
-  body.rightX = rLen > 1e-6 ? right.x / rLen : 1;
-  body.rightZ = rLen > 1e-6 ? right.z / rLen : 0;
-  body.fwdX = fLen > 1e-6 ? fwd.x / fLen : 0;
-  body.fwdZ = fLen > 1e-6 ? fwd.z / fLen : -1;
+  body.rightX = rLen > 1e-6 ? SCRATCH_RIGHT_VEC.x / rLen : 1;
+  body.rightZ = rLen > 1e-6 ? SCRATCH_RIGHT_VEC.z / rLen : 0;
+  body.fwdX = fLen > 1e-6 ? SCRATCH_FWD_VEC.x / fLen : 0;
+  body.fwdZ = fLen > 1e-6 ? SCRATCH_FWD_VEC.z / fLen : -1;
   body.velX = linearVelocity.x;
   body.velZ = linearVelocity.z;
   body.yawRate = angularVelocity.y;
@@ -226,35 +294,15 @@ function projectObbRadius(b: CarCollisionBody, ax: number, az: number): number {
   );
 }
 
-/**
- * Computes the deepest vertex of OBB `b` along unit direction `(dirX, dirZ)`.
- * When two corners tie along `dir` (parallel face-to-face contact), averages them to the face midpoint
- * so flush side-by-side rubs produce zero artificial lever-arm spin.
- */
-function computeSupportPointXZ(
+function detectCarObbCollisionInto(
+  a: CarCollisionBody,
   b: CarCollisionBody,
-  dirX: number,
-  dirZ: number,
-): readonly [number, number] {
-  const dotR = b.rightX * dirX + b.rightZ * dirZ;
-  const dotF = b.fwdX * dirX + b.fwdZ * dirZ;
-  const eps = 0.08;
-  const signR = Math.abs(dotR) <= eps ? 0 : dotR > 0 ? 1 : -1;
-  const signF = Math.abs(dotF) <= eps ? 0 : dotF > 0 ? 1 : -1;
-  return [
-    b.posX + signR * b.halfWidth * b.rightX + signF * b.halfLength * b.fwdX,
-    b.posZ + signR * b.halfWidth * b.rightZ + signF * b.halfLength * b.fwdZ,
-  ];
-}
-
-/**
- * Broadphase (Y-overlap + XZ bounding circle) + exact 2D Separating Axis Theorem (SAT) narrowphase
- * between two vehicle OBBs. Returns contact normal oriented strictly from A toward B (`ny = 0`).
- */
-export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody): CarObbContact {
+  out: MutableCarObbContact,
+): boolean {
   // 1. Vertical Y overlap broadphase (allows bridges/overpasses without phantom collisions).
   if (Math.abs(b.posY - a.posY) >= a.halfHeight + b.halfHeight) {
-    return NO_CONTACT;
+    out.collided = false;
+    return false;
   }
 
   // 2. Horizontal XZ bounding-circle broadphase.
@@ -262,7 +310,8 @@ export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody):
   const dz = b.posZ - a.posZ;
   const maxRad = a.boundingRadius + b.boundingRadius;
   if (dx * dx + dz * dz >= maxRad * maxRad) {
-    return NO_CONTACT;
+    out.collided = false;
+    return false;
   }
 
   // 3. 2D SAT across the 4 candidate axes (rightA, fwdA, rightB, fwdB).
@@ -277,7 +326,10 @@ export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody):
     const az = a.rightZ;
     const dist = Math.abs(dx * ax + dz * az);
     const overlap = a.halfWidth + projectObbRadius(b, ax, az) - dist;
-    if (overlap <= 0) return NO_CONTACT;
+    if (overlap <= 0) {
+      out.collided = false;
+      return false;
+    }
     if (overlap < minOverlap) {
       minOverlap = overlap;
       bestAxisX = ax;
@@ -291,7 +343,10 @@ export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody):
     const az = a.fwdZ;
     const dist = Math.abs(dx * ax + dz * az);
     const overlap = a.halfLength + projectObbRadius(b, ax, az) - dist;
-    if (overlap <= 0) return NO_CONTACT;
+    if (overlap <= 0) {
+      out.collided = false;
+      return false;
+    }
     if (overlap < minOverlap) {
       minOverlap = overlap;
       bestAxisX = ax;
@@ -305,7 +360,10 @@ export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody):
     const az = b.rightZ;
     const dist = Math.abs(dx * ax + dz * az);
     const overlap = projectObbRadius(a, ax, az) + b.halfWidth - dist;
-    if (overlap <= 0) return NO_CONTACT;
+    if (overlap <= 0) {
+      out.collided = false;
+      return false;
+    }
     if (overlap < minOverlap) {
       minOverlap = overlap;
       bestAxisX = ax;
@@ -319,7 +377,10 @@ export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody):
     const az = b.fwdZ;
     const dist = Math.abs(dx * ax + dz * az);
     const overlap = projectObbRadius(a, ax, az) + b.halfLength - dist;
-    if (overlap <= 0) return NO_CONTACT;
+    if (overlap <= 0) {
+      out.collided = false;
+      return false;
+    }
     if (overlap < minOverlap) {
       minOverlap = overlap;
       bestAxisX = ax;
@@ -336,30 +397,51 @@ export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody):
     nz = -nz;
   }
 
-  // Contact point from incident body's deepest support feature along normal.
-  const [contactX, contactZ] = referenceIsA
-    ? computeSupportPointXZ(b, -nx, -nz)
-    : computeSupportPointXZ(a, nx, nz);
+  // Contact point from incident body's deepest support feature along normal (inline, zero tuple alloc).
+  const inc = referenceIsA ? b : a;
+  const dirX = referenceIsA ? -nx : nx;
+  const dirZ = referenceIsA ? -nz : nz;
+  const dotR = inc.rightX * dirX + inc.rightZ * dirZ;
+  const dotF = inc.fwdX * dirX + inc.fwdZ * dirZ;
+  const eps = 0.08;
+  const signR = Math.abs(dotR) <= eps ? 0 : dotR > 0 ? 1 : -1;
+  const signF = Math.abs(dotF) <= eps ? 0 : dotF > 0 ? 1 : -1;
 
-  return {
-    collided: true,
-    penetration: minOverlap,
-    normalX: nx,
-    normalZ: nz,
-    contactX,
-    contactZ,
-  };
+  out.collided = true;
+  out.penetration = minOverlap;
+  out.normalX = nx;
+  out.normalZ = nz;
+  out.contactX = inc.posX + signR * inc.halfWidth * inc.rightX + signF * inc.halfLength * inc.fwdX;
+  out.contactZ = inc.posZ + signR * inc.halfWidth * inc.rightZ + signF * inc.halfLength * inc.fwdZ;
+  return true;
 }
 
 /**
- * Resolves a single pair of overlapping vehicle OBBs into horizontal positional separation,
- * 2D rigid-body normal + Coulomb friction impulses, and bounded yaw angular velocity deltas.
- * Pure function (does not mutate inputs).
+ * Broadphase (Y-overlap + XZ bounding circle) + exact 2D Separating Axis Theorem (SAT) narrowphase
+ * between two vehicle OBBs. Returns contact normal oriented strictly from A toward B (`ny = 0`).
  */
-export function resolveCarPairCollision(a: CarCollisionBody, b: CarCollisionBody): CarPairResolution {
-  const contact = detectCarObbCollision(a, b);
-  if (!contact.collided) {
-    return NO_PAIR_RESOLUTION;
+export function detectCarObbCollision(a: CarCollisionBody, b: CarCollisionBody): CarObbContact {
+  if (!detectCarObbCollisionInto(a, b, SCRATCH_CONTACT)) {
+    return NO_CONTACT;
+  }
+  return {
+    collided: true,
+    penetration: SCRATCH_CONTACT.penetration,
+    normalX: SCRATCH_CONTACT.normalX,
+    normalZ: SCRATCH_CONTACT.normalZ,
+    contactX: SCRATCH_CONTACT.contactX,
+    contactZ: SCRATCH_CONTACT.contactZ,
+  };
+}
+
+function resolveCarPairCollisionInto(
+  a: CarCollisionBody,
+  b: CarCollisionBody,
+  out: MutableCarPairResolution,
+): boolean {
+  if (!detectCarObbCollisionInto(a, b, SCRATCH_CONTACT)) {
+    out.collided = false;
+    return false;
   }
 
   const invMassA = 1 / a.massKg;
@@ -368,11 +450,11 @@ export function resolveCarPairCollision(a: CarCollisionBody, b: CarCollisionBody
   const invInertiaA = 1 / a.inertiaY;
   const invInertiaB = 1 / b.inertiaY;
 
-  const nx = contact.normalX;
-  const nz = contact.normalZ;
+  const nx = SCRATCH_CONTACT.normalX;
+  const nz = SCRATCH_CONTACT.normalZ;
 
   // 1. Clamped inverse-mass-weighted horizontal positional separation
-  const rawSep = Math.max(0, contact.penetration - CAR_COLLISION_SLOP_METERS) * CAR_COLLISION_POSITION_BIAS;
+  const rawSep = Math.max(0, SCRATCH_CONTACT.penetration - CAR_COLLISION_SLOP_METERS) * CAR_COLLISION_POSITION_BIAS;
   const totalSep = Math.min(rawSep, CAR_COLLISION_MAX_SEPARATION_METERS);
   const shareA = invMassA / invMassSum;
   const shareB = invMassB / invMassSum;
@@ -382,10 +464,10 @@ export function resolveCarPairCollision(a: CarCollisionBody, b: CarCollisionBody
   const sepBZ = nz * totalSep * shareB;
 
   // 2. Contact-point relative velocity (v_contact = v_com + omega × r; in +Y up: (0, wy, 0) × (rx, 0, rz) = (wy*rz, 0, -wy*rx))
-  const rAx = contact.contactX - a.posX;
-  const rAz = contact.contactZ - a.posZ;
-  const rBx = contact.contactX - b.posX;
-  const rBz = contact.contactZ - b.posZ;
+  const rAx = SCRATCH_CONTACT.contactX - a.posX;
+  const rAz = SCRATCH_CONTACT.contactZ - a.posZ;
+  const rBx = SCRATCH_CONTACT.contactX - b.posX;
+  const rBz = SCRATCH_CONTACT.contactZ - b.posZ;
 
   const vAx = a.velX + a.yawRate * rAz;
   const vAz = a.velZ - a.yawRate * rAx;
@@ -397,24 +479,24 @@ export function resolveCarPairCollision(a: CarCollisionBody, b: CarCollisionBody
   const relVz = vBz - vAz;
   const vn = relVx * nx + relVz * nz;
 
+  out.collided = true;
+  out.penetration = SCRATCH_CONTACT.penetration;
+  out.normalX = nx;
+  out.normalZ = nz;
+  out.sepAX = sepAX;
+  out.sepAZ = sepAZ;
+  out.sepBX = sepBX;
+  out.sepBZ = sepBZ;
+
   if (vn >= 0) {
-    return {
-      collided: true,
-      penetration: contact.penetration,
-      closingSpeedMps: 0,
-      normalX: nx,
-      normalZ: nz,
-      sepAX,
-      sepAZ,
-      sepBX,
-      sepBZ,
-      dVelAX: 0,
-      dVelAZ: 0,
-      dYawA: 0,
-      dVelBX: 0,
-      dVelBZ: 0,
-      dYawB: 0,
-    };
+    out.closingSpeedMps = 0;
+    out.dVelAX = 0;
+    out.dVelAZ = 0;
+    out.dYawA = 0;
+    out.dVelBX = 0;
+    out.dVelBZ = 0;
+    out.dYawB = 0;
+    return true;
   }
 
   const closingSpeed = -vn;
@@ -460,37 +542,54 @@ export function resolveCarPairCollision(a: CarCollisionBody, b: CarCollisionBody
   // Yaw torque impulse: (r × J)_y = r_z * J_x - r_x * J_z (damped slightly to keep bumper rubs controllable)
   const rawDYawA = -(rAz * impX - rAx * impZ) * invInertiaA * 0.65;
   const rawDYawB = (rBz * impX - rBx * impZ) * invInertiaB * 0.65;
-  const dYawA = clamp(rawDYawA, -CAR_COLLISION_MAX_YAW_DELTA_RAD_S, CAR_COLLISION_MAX_YAW_DELTA_RAD_S);
-  const dYawB = clamp(rawDYawB, -CAR_COLLISION_MAX_YAW_DELTA_RAD_S, CAR_COLLISION_MAX_YAW_DELTA_RAD_S);
+  out.closingSpeedMps = closingSpeed;
+  out.dVelAX = dVelAX;
+  out.dVelAZ = dVelAZ;
+  out.dYawA = clamp(rawDYawA, -CAR_COLLISION_MAX_YAW_DELTA_RAD_S, CAR_COLLISION_MAX_YAW_DELTA_RAD_S);
+  out.dVelBX = dVelBX;
+  out.dVelBZ = dVelBZ;
+  out.dYawB = clamp(rawDYawB, -CAR_COLLISION_MAX_YAW_DELTA_RAD_S, CAR_COLLISION_MAX_YAW_DELTA_RAD_S);
+  return true;
+}
 
+/**
+ * Resolves a single pair of overlapping vehicle OBBs into horizontal positional separation,
+ * 2D rigid-body normal + Coulomb friction impulses, and bounded yaw angular velocity deltas.
+ * Pure function (does not mutate inputs).
+ */
+export function resolveCarPairCollision(a: CarCollisionBody, b: CarCollisionBody): CarPairResolution {
+  if (!resolveCarPairCollisionInto(a, b, SCRATCH_PAIR_RES)) {
+    return NO_PAIR_RESOLUTION;
+  }
   return {
     collided: true,
-    penetration: contact.penetration,
-    closingSpeedMps: closingSpeed,
-    normalX: nx,
-    normalZ: nz,
-    sepAX,
-    sepAZ,
-    sepBX,
-    sepBZ,
-    dVelAX,
-    dVelAZ,
-    dYawA,
-    dVelBX,
-    dVelBZ,
-    dYawB,
+    penetration: SCRATCH_PAIR_RES.penetration,
+    closingSpeedMps: SCRATCH_PAIR_RES.closingSpeedMps,
+    normalX: SCRATCH_PAIR_RES.normalX,
+    normalZ: SCRATCH_PAIR_RES.normalZ,
+    sepAX: SCRATCH_PAIR_RES.sepAX,
+    sepAZ: SCRATCH_PAIR_RES.sepAZ,
+    sepBX: SCRATCH_PAIR_RES.sepBX,
+    sepBZ: SCRATCH_PAIR_RES.sepBZ,
+    dVelAX: SCRATCH_PAIR_RES.dVelAX,
+    dVelAZ: SCRATCH_PAIR_RES.dVelAZ,
+    dYawA: SCRATCH_PAIR_RES.dYawA,
+    dVelBX: SCRATCH_PAIR_RES.dVelBX,
+    dVelBZ: SCRATCH_PAIR_RES.dVelBZ,
+    dYawB: SCRATCH_PAIR_RES.dYawB,
   };
 }
 
 /**
  * Resolves all overlapping pairs among `bodies` in-place (deterministic index order `i < j`,
- * `O(N^2)` = only `15` pair checks for 6 cars, zero per-tick allocations).
+ * `O(N^2)` = only `15` pair checks for 6 cars, zero per-tick allocations when `outSummary` is supplied).
  * Accumulates net position/velocity/yaw deltas on each `CarCollisionBody` for clean application
  * to `VehicleSimulation` followed by per-car wall-barrier safety clamping.
  */
 export function resolveMultiCarCollisions(
   bodies: readonly CarCollisionBody[],
   iterations = 2,
+  outSummary?: MutableMultiCarCollisionSummary,
 ): MultiCarCollisionSummary {
   const count = bodies.length;
   for (let i = 0; i < count; i += 1) {
@@ -515,8 +614,7 @@ export function resolveMultiCarCollisions(
       const a = bodies[i]!;
       for (let j = i + 1; j < count; j += 1) {
         const b = bodies[j]!;
-        const res = resolveCarPairCollision(a, b);
-        if (!res.collided) {
+        if (!resolveCarPairCollisionInto(a, b, SCRATCH_PAIR_RES)) {
           continue;
         }
         anyHit = true;
@@ -524,6 +622,7 @@ export function resolveMultiCarCollisions(
           pairCollisionCount += 1;
         }
 
+        const res = SCRATCH_PAIR_RES;
         a.posX += res.sepAX;
         a.posZ += res.sepAZ;
         a.velX += res.dVelAX;
@@ -565,6 +664,13 @@ export function resolveMultiCarCollisions(
     if (!anyHit) {
       break;
     }
+  }
+
+  if (outSummary !== undefined) {
+    outSummary.pairCollisionCount = pairCollisionCount;
+    outSummary.maxClosingSpeedMps = maxClosingSpeedMps;
+    outSummary.playerMaxClosingSpeedMps = playerMaxClosingSpeedMps;
+    return outSummary;
   }
 
   return {

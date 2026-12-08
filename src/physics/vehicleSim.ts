@@ -20,9 +20,12 @@ import {
   FIXED_DT,
   FixedTimestepLoop,
   MAX_FRAME_DT,
+  type MutableVehiclePose,
   interpolateVehiclePose,
+  interpolateVehiclePoseInto,
 } from './fixedStep';
 import {
+  type MutablePhysicsVec3,
   VEC3_FORWARD,
   VEC3_RIGHT,
   VEC3_UP,
@@ -32,6 +35,7 @@ import {
   quatFromAxisAngle,
   quatMultiply,
   quatRotateVec3,
+  quatRotateVec3Into,
   vec3Add,
   vec3Cross,
   vec3Dot,
@@ -68,8 +72,6 @@ import {
   type WheelSlotTuple,
 } from './types';
 import {
-  type GroundedWheelSpinAbsConfig,
-  type GroundedWheelSpinRevLimiterConfig,
   computeTyreForces,
   stepWheelSpin,
   stepWheelSpinGrounded,
@@ -231,6 +233,22 @@ export interface InterpolatedWheelRenderState {
   readonly spinAngleRad: number;
 }
 
+export interface MutableInterpolatedWheelRenderState {
+  suspensionDeltaMeters: number;
+  steerAngleRad: number;
+  spinAngleRad: number;
+}
+
+export interface MutableVehicleAiState {
+  readonly position: MutablePhysicsVec3;
+  readonly orientation: { x: number; y: number; z: number; w: number };
+  readonly linearVelocity: MutablePhysicsVec3;
+  readonly angularVelocity: MutablePhysicsVec3;
+  forwardSpeedMps: number;
+  gear: number;
+  wallCollisionCount: number;
+}
+
 export interface WheelSimulationSnapshot {
   readonly grounded: boolean;
   readonly compression: number;
@@ -289,8 +307,8 @@ export class VehicleSimulation {
   private readonly loop: FixedTimestepLoop;
 
   private body: RigidBodyState;
-  private prevPose: VehiclePose;
-  private lastValidOnTrackPose: VehiclePose;
+  private prevPose: MutableVehiclePose;
+  private lastValidOnTrackPose: MutableVehiclePose;
   private suspension: WheelSlotTuple<WheelSuspensionState>;
   private drivetrain: DrivetrainState;
 
@@ -307,6 +325,228 @@ export class VehicleSimulation {
   private prevSteerAngleRad = 0;
   private absEnabled: boolean;
   private wallCollisionCount = 0;
+
+  // Reusable per-instance scratch objects to eliminate GC churn inside 120 Hz stepFixed().
+  private readonly liveForwardScratch: MutablePhysicsVec3 = { x: 0, y: 0, z: -1 };
+  private readonly liveRightScratch: MutablePhysicsVec3 = { x: 1, y: 0, z: 0 };
+  private readonly liveUpScratch: MutablePhysicsVec3 = { x: 0, y: 1, z: 0 };
+  private readonly steeredFwdLocalScratch: MutablePhysicsVec3 = { x: 0, y: 0, z: -1 };
+  private readonly steeredRightLocalScratch: MutablePhysicsVec3 = { x: 1, y: 0, z: 0 };
+  private readonly yawTorqueScratch: MutablePhysicsVec3 = { x: 0, y: 0, z: 0 };
+  private readonly rayOriginScratch: MutablePhysicsVec3 = { x: 0, y: 0, z: 0 };
+  private readonly rayDirDown: PhysicsVec3 = { x: 0, y: -1, z: 0 };
+  private readonly underbodyPointsScratch: readonly [
+    MutablePhysicsVec3,
+    MutablePhysicsVec3,
+    MutablePhysicsVec3,
+    MutablePhysicsVec3,
+    MutablePhysicsVec3,
+  ] = [
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+    { x: 0, y: 0, z: 0 },
+  ];
+  private readonly wheelSpinStepPool: readonly [
+    {
+      grounded: boolean;
+      driveTorque: number;
+      appliedBrakeTorque: number;
+      effectiveWheelInertia: number;
+      contactForward: PhysicsVec3;
+      lateralForceN: number;
+      hasAbs: boolean;
+      absConfig: {
+        baseFootBrakeTorqueNm: number;
+        handbrakeTorqueNm: number;
+        targetSlipRatio: number;
+        releaseBand: number;
+        minTorqueScale: number;
+        gripTorqueCapMultiplier: number;
+        minSpeedMps: number;
+      };
+      hasRevLimiter: boolean;
+      revLimiterConfig: {
+        softStartOmegaRadS: number;
+        hardCutOmegaRadS: number;
+        unscaledDriveTorqueNm: number;
+      };
+    },
+    {
+      grounded: boolean;
+      driveTorque: number;
+      appliedBrakeTorque: number;
+      effectiveWheelInertia: number;
+      contactForward: PhysicsVec3;
+      lateralForceN: number;
+      hasAbs: boolean;
+      absConfig: {
+        baseFootBrakeTorqueNm: number;
+        handbrakeTorqueNm: number;
+        targetSlipRatio: number;
+        releaseBand: number;
+        minTorqueScale: number;
+        gripTorqueCapMultiplier: number;
+        minSpeedMps: number;
+      };
+      hasRevLimiter: boolean;
+      revLimiterConfig: {
+        softStartOmegaRadS: number;
+        hardCutOmegaRadS: number;
+        unscaledDriveTorqueNm: number;
+      };
+    },
+    {
+      grounded: boolean;
+      driveTorque: number;
+      appliedBrakeTorque: number;
+      effectiveWheelInertia: number;
+      contactForward: PhysicsVec3;
+      lateralForceN: number;
+      hasAbs: boolean;
+      absConfig: {
+        baseFootBrakeTorqueNm: number;
+        handbrakeTorqueNm: number;
+        targetSlipRatio: number;
+        releaseBand: number;
+        minTorqueScale: number;
+        gripTorqueCapMultiplier: number;
+        minSpeedMps: number;
+      };
+      hasRevLimiter: boolean;
+      revLimiterConfig: {
+        softStartOmegaRadS: number;
+        hardCutOmegaRadS: number;
+        unscaledDriveTorqueNm: number;
+      };
+    },
+    {
+      grounded: boolean;
+      driveTorque: number;
+      appliedBrakeTorque: number;
+      effectiveWheelInertia: number;
+      contactForward: PhysicsVec3;
+      lateralForceN: number;
+      hasAbs: boolean;
+      absConfig: {
+        baseFootBrakeTorqueNm: number;
+        handbrakeTorqueNm: number;
+        targetSlipRatio: number;
+        releaseBand: number;
+        minTorqueScale: number;
+        gripTorqueCapMultiplier: number;
+        minSpeedMps: number;
+      };
+      hasRevLimiter: boolean;
+      revLimiterConfig: {
+        softStartOmegaRadS: number;
+        hardCutOmegaRadS: number;
+        unscaledDriveTorqueNm: number;
+      };
+    },
+  ] = [
+    {
+      grounded: false,
+      driveTorque: 0,
+      appliedBrakeTorque: 0,
+      effectiveWheelInertia: 1,
+      contactForward: VEC3_FORWARD,
+      lateralForceN: 0,
+      hasAbs: false,
+      absConfig: {
+        baseFootBrakeTorqueNm: 0,
+        handbrakeTorqueNm: 0,
+        targetSlipRatio: 0,
+        releaseBand: 0,
+        minTorqueScale: 0,
+        gripTorqueCapMultiplier: 0,
+        minSpeedMps: 0,
+      },
+      hasRevLimiter: false,
+      revLimiterConfig: {
+        softStartOmegaRadS: 0,
+        hardCutOmegaRadS: 0,
+        unscaledDriveTorqueNm: 0,
+      },
+    },
+    {
+      grounded: false,
+      driveTorque: 0,
+      appliedBrakeTorque: 0,
+      effectiveWheelInertia: 1,
+      contactForward: VEC3_FORWARD,
+      lateralForceN: 0,
+      hasAbs: false,
+      absConfig: {
+        baseFootBrakeTorqueNm: 0,
+        handbrakeTorqueNm: 0,
+        targetSlipRatio: 0,
+        releaseBand: 0,
+        minTorqueScale: 0,
+        gripTorqueCapMultiplier: 0,
+        minSpeedMps: 0,
+      },
+      hasRevLimiter: false,
+      revLimiterConfig: {
+        softStartOmegaRadS: 0,
+        hardCutOmegaRadS: 0,
+        unscaledDriveTorqueNm: 0,
+      },
+    },
+    {
+      grounded: false,
+      driveTorque: 0,
+      appliedBrakeTorque: 0,
+      effectiveWheelInertia: 1,
+      contactForward: VEC3_FORWARD,
+      lateralForceN: 0,
+      hasAbs: false,
+      absConfig: {
+        baseFootBrakeTorqueNm: 0,
+        handbrakeTorqueNm: 0,
+        targetSlipRatio: 0,
+        releaseBand: 0,
+        minTorqueScale: 0,
+        gripTorqueCapMultiplier: 0,
+        minSpeedMps: 0,
+      },
+      hasRevLimiter: false,
+      revLimiterConfig: {
+        softStartOmegaRadS: 0,
+        hardCutOmegaRadS: 0,
+        unscaledDriveTorqueNm: 0,
+      },
+    },
+    {
+      grounded: false,
+      driveTorque: 0,
+      appliedBrakeTorque: 0,
+      effectiveWheelInertia: 1,
+      contactForward: VEC3_FORWARD,
+      lateralForceN: 0,
+      hasAbs: false,
+      absConfig: {
+        baseFootBrakeTorqueNm: 0,
+        handbrakeTorqueNm: 0,
+        targetSlipRatio: 0,
+        releaseBand: 0,
+        minTorqueScale: 0,
+        gripTorqueCapMultiplier: 0,
+        minSpeedMps: 0,
+      },
+      hasRevLimiter: false,
+      revLimiterConfig: {
+        softStartOmegaRadS: 0,
+        hardCutOmegaRadS: 0,
+        unscaledDriveTorqueNm: 0,
+      },
+    },
+  ];
+  private readonly livePoseView: VehiclePose = {
+    position: { x: 0, y: 0, z: 0 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+  };
 
   constructor(
     spec: CarPhysicsSpec,
@@ -456,6 +696,94 @@ export class VehicleSimulation {
     };
   }
 
+  /** Returns live position reference without allocating (do not mutate). */
+  getLivePosePosition(): PhysicsVec3 {
+    return this.body.position;
+  }
+
+  /** Returns live orientation reference without allocating (do not mutate). */
+  getLivePoseOrientation(): PhysicsQuat {
+    return this.body.orientation;
+  }
+
+  /** Returns live scalar speed (m/s) without allocating a full snapshot. */
+  getLiveSpeedMps(): number {
+    return vec3Length(this.body.linearVelocity);
+  }
+
+  /** Copies live position & linear velocity into scratch vectors (zero allocations). */
+  fillNearbyCarState(outPosition: MutablePhysicsVec3, outLinearVelocity: MutablePhysicsVec3): void {
+    const p = this.body.position;
+    const v = this.body.linearVelocity;
+    outPosition.x = p.x;
+    outPosition.y = p.y;
+    outPosition.z = p.z;
+    outLinearVelocity.x = v.x;
+    outLinearVelocity.y = v.y;
+    outLinearVelocity.z = v.z;
+  }
+
+  /** Copies live AI driver inputs into a reusable scratch struct (zero allocations). */
+  fillAiVehicleState(out: MutableVehicleAiState): void {
+    const p = this.body.position;
+    const o = this.body.orientation;
+    const v = this.body.linearVelocity;
+    const w = this.body.angularVelocity;
+    out.position.x = p.x;
+    out.position.y = p.y;
+    out.position.z = p.z;
+    out.orientation.x = o.x;
+    out.orientation.y = o.y;
+    out.orientation.z = o.z;
+    out.orientation.w = o.w;
+    out.linearVelocity.x = v.x;
+    out.linearVelocity.y = v.y;
+    out.linearVelocity.z = v.z;
+    out.angularVelocity.x = w.x;
+    out.angularVelocity.y = w.y;
+    out.angularVelocity.z = w.z;
+    quatRotateVec3Into(o, VEC3_FORWARD, this.liveForwardScratch);
+    out.forwardSpeedMps =
+      v.x * this.liveForwardScratch.x +
+      v.y * this.liveForwardScratch.y +
+      v.z * this.liveForwardScratch.z;
+    out.gear = this.drivetrain.gear;
+    out.wallCollisionCount = this.wallCollisionCount;
+  }
+
+  /** Interpolates chassis pose into a reusable `MutableVehiclePose` (zero allocations). */
+  fillInterpolatedPose(alpha: number, out: MutableVehiclePose): MutableVehiclePose {
+    const p = this.body.position;
+    const o = this.body.orientation;
+    (this.livePoseView as { position: PhysicsVec3 }).position = p;
+    (this.livePoseView as { orientation: PhysicsQuat }).orientation = o;
+    return interpolateVehiclePoseInto(this.prevPose, this.livePoseView, alpha, out);
+  }
+
+  /** Interpolates 4-wheel render transforms into a reusable scratch tuple (zero allocations). */
+  fillInterpolatedWheelStates(
+    alpha: number,
+    out: readonly [
+      MutableInterpolatedWheelRenderState,
+      MutableInterpolatedWheelRenderState,
+      MutableInterpolatedWheelRenderState,
+      MutableInterpolatedWheelRenderState,
+    ],
+  ): void {
+    const t = clamp(alpha, 0, 1);
+    const interpSteer =
+      this.prevSteerAngleRad + (this.currentSteerAngleRad - this.prevSteerAngleRad) * t;
+    for (let i = 0; i < 4; i += 1) {
+      const idx = i as 0 | 1 | 2 | 3;
+      const dst = out[idx];
+      const currSusp = this.computeWheelSuspensionDelta(idx);
+      const prevSusp = this.prevWheelSuspDeltas[idx];
+      dst.suspensionDeltaMeters = prevSusp + (currSusp - prevSusp) * t;
+      dst.steerAngleRad = this.spec.wheels[idx].steerable ? interpSteer : 0;
+      dst.spinAngleRad = this.prevWheelSpinAngles[idx] + this.lastWheelSpinDeltas[idx] * t;
+    }
+  }
+
   getInterpolatedPose(alpha: number): VehiclePose {
     return interpolateVehiclePose(this.prevPose, this.getPose(), alpha);
   }
@@ -557,24 +885,24 @@ export class VehicleSimulation {
       return;
     }
 
-    const safePoseBefore: VehiclePose = {
-      position: { ...this.body.position },
-      orientation: { ...this.body.orientation },
-    };
-    this.prevPose = safePoseBefore;
-    this.prevWheelSuspDeltas = [
-      this.computeWheelSuspensionDelta(0),
-      this.computeWheelSuspensionDelta(1),
-      this.computeWheelSuspensionDelta(2),
-      this.computeWheelSuspensionDelta(3),
-    ];
+    // Snapshot previous pose & wheel state in-place (zero per-tick allocations).
+    this.prevPose.position.x = this.body.position.x;
+    this.prevPose.position.y = this.body.position.y;
+    this.prevPose.position.z = this.body.position.z;
+    this.prevPose.orientation.x = this.body.orientation.x;
+    this.prevPose.orientation.y = this.body.orientation.y;
+    this.prevPose.orientation.z = this.body.orientation.z;
+    this.prevPose.orientation.w = this.body.orientation.w;
+
+    this.prevWheelSuspDeltas[0] = this.computeWheelSuspensionDelta(0);
+    this.prevWheelSuspDeltas[1] = this.computeWheelSuspensionDelta(1);
+    this.prevWheelSuspDeltas[2] = this.computeWheelSuspensionDelta(2);
+    this.prevWheelSuspDeltas[3] = this.computeWheelSuspensionDelta(3);
     this.prevSteerAngleRad = this.currentSteerAngleRad;
-    this.prevWheelSpinAngles = [
-      this.wheelSpinAngles[0],
-      this.wheelSpinAngles[1],
-      this.wheelSpinAngles[2],
-      this.wheelSpinAngles[3],
-    ];
+    this.prevWheelSpinAngles[0] = this.wheelSpinAngles[0];
+    this.prevWheelSpinAngles[1] = this.wheelSpinAngles[1];
+    this.prevWheelSpinAngles[2] = this.wheelSpinAngles[2];
+    this.prevWheelSpinAngles[3] = this.wheelSpinAngles[3];
 
     const throttle = clamp(controls.throttle, 0, 1);
     const brake = clamp(controls.brake, 0, 1);
@@ -586,8 +914,16 @@ export class VehicleSimulation {
     this.suspension = solveSuspension(this.body, this.spec, hits, this.suspension, dt);
 
     // 2. Compute chassis velocities & shape steering (slip-aware peak grip + GT Sport countersteer assist)
-    const chassisForward = quatRotateVec3(this.body.orientation, VEC3_FORWARD);
-    const chassisRight = quatRotateVec3(this.body.orientation, VEC3_RIGHT);
+    const chassisForward = quatRotateVec3Into(
+      this.body.orientation,
+      VEC3_FORWARD,
+      this.liveForwardScratch,
+    );
+    const chassisRight = quatRotateVec3Into(
+      this.body.orientation,
+      VEC3_RIGHT,
+      this.liveRightScratch,
+    );
     const forwardSpeedMps = vec3Dot(this.body.linearVelocity, chassisForward);
     const rightSpeedMps = vec3Dot(this.body.linearVelocity, chassisRight);
     const refForwardMps = Math.max(4.0, Math.abs(forwardSpeedMps));
@@ -707,12 +1043,7 @@ export class VehicleSimulation {
         ...(controls.shiftUp !== undefined ? { shiftUp: controls.shiftUp } : {}),
         ...(controls.shiftDown !== undefined ? { shiftDown: controls.shiftDown } : {}),
       },
-      [
-        this.wheelAngularSpeeds[0],
-        this.wheelAngularSpeeds[1],
-        this.wheelAngularSpeeds[2],
-        this.wheelAngularSpeeds[3],
-      ],
+      this.wheelAngularSpeeds,
       forwardSpeedMps,
       dt,
       drivenSlipRatio,
@@ -736,8 +1067,14 @@ export class VehicleSimulation {
     const cosSteer = Math.cos(steerAngleRad);
     const sinSteer = Math.sin(steerAngleRad);
     // Positive steer (+Y CCW) turns local forward (0,0,-1) toward (-sin, 0, -cos)
-    const steeredForwardLocal: PhysicsVec3 = { x: -sinSteer, y: 0, z: -cosSteer };
-    const steeredRightLocal: PhysicsVec3 = { x: cosSteer, y: 0, z: -sinSteer };
+    this.steeredFwdLocalScratch.x = -sinSteer;
+    this.steeredFwdLocalScratch.y = 0;
+    this.steeredFwdLocalScratch.z = -cosSteer;
+    this.steeredRightLocalScratch.x = cosSteer;
+    this.steeredRightLocalScratch.y = 0;
+    this.steeredRightLocalScratch.z = -sinSteer;
+    const steeredForwardLocal: PhysicsVec3 = this.steeredFwdLocalScratch;
+    const steeredRightLocal: PhysicsVec3 = this.steeredRightLocalScratch;
 
     // Cornering Brake Control (CBC) & steering-aware ABS scalars (only active when absEnabled === true)
     const steerDemand = clamp((Math.abs(steer) - 0.05) / 0.55, 0, 1);
@@ -751,23 +1088,6 @@ export class VehicleSimulation {
         : 1.0;
     const outerFrontCbcScale = 1 - steerDemand * 0.85 * (1 - rawCbcRatio);
     const frontCornerPressureScale = 1 - steerDemand * 0.28;
-
-    interface WheelSpinStepData {
-      readonly grounded: boolean;
-      readonly driveTorque: number;
-      readonly appliedBrakeTorque: number;
-      readonly effectiveWheelInertia: number;
-      readonly contactForward: PhysicsVec3;
-      readonly lateralForceN: number;
-      readonly absConfig?: GroundedWheelSpinAbsConfig;
-      readonly revLimiterConfig?: GroundedWheelSpinRevLimiterConfig;
-    }
-    const wheelSpinSteps: [
-      WheelSpinStepData | null,
-      WheelSpinStepData | null,
-      WheelSpinStepData | null,
-      WheelSpinStepData | null,
-    ] = [null, null, null, null];
 
     const activeTotalRatio =
       this.drivetrain.gear >= 1 && this.drivetrain.clutchEngagement >= 0.95
@@ -792,6 +1112,7 @@ export class VehicleSimulation {
     for (let i = 0; i < 4; i += 1) {
       const wheelSpec = this.spec.wheels[i]!;
       const susp = this.suspension[i]!;
+      const stepSlot = this.wheelSpinStepPool[i]!;
       const driveTorque = this.drivetrain.wheelDriveTorquesNm[i] ?? 0;
 
       const rawFootBrakeTorque =
@@ -818,14 +1139,14 @@ export class VehicleSimulation {
         this.wheelLongForces[i] = 0;
         this.wheelLatForces[i] = 0;
 
-        wheelSpinSteps[i] = {
-          grounded: false,
-          driveTorque,
-          appliedBrakeTorque: Math.max(rawFootBrakeTorque, handbrakeTorque),
-          effectiveWheelInertia,
-          contactForward: worldWheelFwd,
-          lateralForceN: 0,
-        };
+        stepSlot.grounded = false;
+        stepSlot.driveTorque = driveTorque;
+        stepSlot.appliedBrakeTorque = Math.max(rawFootBrakeTorque, handbrakeTorque);
+        stepSlot.effectiveWheelInertia = effectiveWheelInertia;
+        stepSlot.contactForward = worldWheelFwd;
+        stepSlot.lateralForceN = 0;
+        stepSlot.hasAbs = false;
+        stepSlot.hasRevLimiter = false;
         continue;
       }
 
@@ -886,7 +1207,7 @@ export class VehicleSimulation {
       // When ABS is On, pass steering-aware slip targets and floored CBC into the 960 Hz wheel-spin
       // substep loop so low-speed ABS modulation never suffers 120 Hz Nyquist slip reversal.
       // When ABS is Off, apply raw unmodulated footbrake torque. Rear handbrake stays strictly unmodulated.
-      let absConfig: GroundedWheelSpinAbsConfig | undefined;
+      stepSlot.hasAbs = false;
       if (
         this.absEnabled &&
         rawFootBrakeTorque > 0 &&
@@ -904,18 +1225,17 @@ export class VehicleSimulation {
             (ABS_CORNER_FRONT_TARGET_SLIP_RATIO - ABS_STRAIGHT_TARGET_SLIP_RATIO) * steerDemand
           : ABS_STRAIGHT_TARGET_SLIP_RATIO;
 
-        absConfig = {
-          baseFootBrakeTorqueNm: rawFootBrakeTorque * cornerScale,
-          handbrakeTorqueNm: handbrakeTorque,
-          targetSlipRatio: targetSlip,
-          releaseBand: ABS_RELEASE_BAND,
-          minTorqueScale: ABS_MIN_TORQUE_SCALE,
-          gripTorqueCapMultiplier: ABS_GRIP_TORQUE_CAP_MULTIPLIER * cornerScale,
-          minSpeedMps: ABS_MIN_SPEED_MPS,
-        };
+        stepSlot.hasAbs = true;
+        stepSlot.absConfig.baseFootBrakeTorqueNm = rawFootBrakeTorque * cornerScale;
+        stepSlot.absConfig.handbrakeTorqueNm = handbrakeTorque;
+        stepSlot.absConfig.targetSlipRatio = targetSlip;
+        stepSlot.absConfig.releaseBand = ABS_RELEASE_BAND;
+        stepSlot.absConfig.minTorqueScale = ABS_MIN_TORQUE_SCALE;
+        stepSlot.absConfig.gripTorqueCapMultiplier = ABS_GRIP_TORQUE_CAP_MULTIPLIER * cornerScale;
+        stepSlot.absConfig.minSpeedMps = ABS_MIN_SPEED_MPS;
       }
       const appliedBrakeTorque = Math.max(rawFootBrakeTorque, handbrakeTorque);
-      let revLimiterConfig: GroundedWheelSpinRevLimiterConfig | undefined;
+      stepSlot.hasRevLimiter = false;
       const unscaledDriveTorqueNm = this.drivetrain.unscaledWheelDriveTorquesNm[i] ?? 0;
       if (isDrivenWheel && activeTotalRatio > 1e-4 && unscaledDriveTorqueNm > 0) {
         const curWheelOmega = this.wheelAngularSpeeds[i] ?? 0;
@@ -930,23 +1250,18 @@ export class VehicleSimulation {
         const maxPossibleOmegaDelta =
           (unscaledDriveTorqueNm / Math.max(0.05, effectiveWheelInertia)) * dt;
         if (curWheelOmega + maxPossibleOmegaDelta >= softStartOmegaRadS) {
-          revLimiterConfig = {
-            softStartOmegaRadS,
-            hardCutOmegaRadS,
-            unscaledDriveTorqueNm,
-          };
+          stepSlot.hasRevLimiter = true;
+          stepSlot.revLimiterConfig.softStartOmegaRadS = softStartOmegaRadS;
+          stepSlot.revLimiterConfig.hardCutOmegaRadS = hardCutOmegaRadS;
+          stepSlot.revLimiterConfig.unscaledDriveTorqueNm = unscaledDriveTorqueNm;
         }
       }
-      wheelSpinSteps[i] = {
-        grounded: true,
-        driveTorque,
-        appliedBrakeTorque,
-        effectiveWheelInertia,
-        contactForward,
-        lateralForceN: tyreOut.lateralForceN,
-        ...(absConfig !== undefined ? { absConfig } : {}),
-        ...(revLimiterConfig !== undefined ? { revLimiterConfig } : {}),
-      };
+      stepSlot.grounded = true;
+      stepSlot.driveTorque = driveTorque;
+      stepSlot.appliedBrakeTorque = appliedBrakeTorque;
+      stepSlot.effectiveWheelInertia = effectiveWheelInertia;
+      stepSlot.contactForward = contactForward;
+      stepSlot.lateralForceN = tyreOut.lateralForceN;
     }
 
     // 4. Gravity, aerodynamics, continuous oversteer/center yaw stability damping, and rigid-body integration
@@ -989,15 +1304,17 @@ export class VehicleSimulation {
           -maxAccel,
           maxAccel,
         );
-        applyWorldTorque(this.body, { x: 0, y: yawStabilityTorque, z: 0 });
+        this.yawTorqueScratch.x = 0;
+        this.yawTorqueScratch.y = yawStabilityTorque;
+        this.yawTorqueScratch.z = 0;
+        applyWorldTorque(this.body, this.yawTorqueScratch);
       }
     }
     integrateRigidBody(this.body, this.rbParams, dt);
 
     // 4b. Post-integration wheel spin update using updated rigid-body velocity so rolling wheels never lag behind dv
     for (let i = 0; i < 4; i += 1) {
-      const spinData = wheelSpinSteps[i];
-      if (spinData === undefined || spinData === null) continue;
+      const spinData = this.wheelSpinStepPool[i]!;
       const wheelSpec = this.spec.wheels[i]!;
       const susp = this.suspension[i]!;
       let nextOmega: number;
@@ -1027,10 +1344,8 @@ export class VehicleSimulation {
           compound: this.spec.tyres[wheelSpec.axle],
           surfaceType: susp.surfaceType,
           dt,
-          ...(spinData.absConfig !== undefined ? { absConfig: spinData.absConfig } : {}),
-          ...(spinData.revLimiterConfig !== undefined
-            ? { revLimiterConfig: spinData.revLimiterConfig }
-            : {}),
+          ...(spinData.hasAbs ? { absConfig: spinData.absConfig } : {}),
+          ...(spinData.hasRevLimiter ? { revLimiterConfig: spinData.revLimiterConfig } : {}),
         });
       }
       this.wheelAngularSpeeds[i] = nextOmega;
@@ -1063,7 +1378,7 @@ export class VehicleSimulation {
     // 6. Horizontal chassis wall barrier collision resolution (with swept prevPosition CCD)
     const wallRes = this.collisionIndex.resolveChassisWallCollisions({
       position: this.body.position,
-      prevPosition: safePoseBefore.position,
+      prevPosition: this.prevPose.position,
       orientation: this.body.orientation,
       linearVelocity: this.body.linearVelocity,
       angularVelocity: this.body.angularVelocity,
@@ -1103,54 +1418,68 @@ export class VehicleSimulation {
     );
 
     // 6b. Solid chassis underbody & sill ground clearance against actual 3D ground triangles
-    const underbodyRight = quatRotateVec3(this.body.orientation, VEC3_RIGHT);
-    const underbodyFwd = quatRotateVec3(this.body.orientation, VEC3_FORWARD);
-    const underbodyUp = quatRotateVec3(this.body.orientation, VEC3_UP);
+    const underbodyRight = quatRotateVec3Into(
+      this.body.orientation,
+      VEC3_RIGHT,
+      this.liveRightScratch,
+    );
+    const underbodyFwd = quatRotateVec3Into(
+      this.body.orientation,
+      VEC3_FORWARD,
+      this.liveForwardScratch,
+    );
+    const underbodyUp = quatRotateVec3Into(this.body.orientation, VEC3_UP, this.liveUpScratch);
     const sampleHalfW = this.spec.halfExtents.x * 0.82;
     const sampleHalfL = this.spec.halfExtents.z * 0.78;
     const sampleLocalY =
       -this.spec.comHeightMeters + CHASSIS_UNDERBODY_REST_CLEARANCE_METERS;
-    const underbodyPoints: readonly PhysicsVec3[] = [
-      vec3Add(this.body.position, vec3Scale(underbodyUp, sampleLocalY)),
-      vec3Add(
-        this.body.position,
-        vec3Add(
-          vec3Scale(underbodyUp, sampleLocalY),
-          vec3Add(vec3Scale(underbodyRight, -sampleHalfW), vec3Scale(underbodyFwd, sampleHalfL)),
-        ),
-      ),
-      vec3Add(
-        this.body.position,
-        vec3Add(
-          vec3Scale(underbodyUp, sampleLocalY),
-          vec3Add(vec3Scale(underbodyRight, sampleHalfW), vec3Scale(underbodyFwd, sampleHalfL)),
-        ),
-      ),
-      vec3Add(
-        this.body.position,
-        vec3Add(
-          vec3Scale(underbodyUp, sampleLocalY),
-          vec3Add(vec3Scale(underbodyRight, -sampleHalfW), vec3Scale(underbodyFwd, -sampleHalfL)),
-        ),
-      ),
-      vec3Add(
-        this.body.position,
-        vec3Add(
-          vec3Scale(underbodyUp, sampleLocalY),
-          vec3Add(vec3Scale(underbodyRight, sampleHalfW), vec3Scale(underbodyFwd, -sampleHalfL)),
-        ),
-      ),
-    ];
+    const bx = this.body.position.x;
+    const by = this.body.position.y;
+    const bz = this.body.position.z;
+    const uyx = underbodyUp.x * sampleLocalY;
+    const uyy = underbodyUp.y * sampleLocalY;
+    const uyz = underbodyUp.z * sampleLocalY;
+    const rwx = underbodyRight.x * sampleHalfW;
+    const rwy = underbodyRight.y * sampleHalfW;
+    const rwz = underbodyRight.z * sampleHalfW;
+    const flx = underbodyFwd.x * sampleHalfL;
+    const fly = underbodyFwd.y * sampleHalfL;
+    const flz = underbodyFwd.z * sampleHalfL;
+
+    const up0 = this.underbodyPointsScratch[0];
+    up0.x = bx + uyx;
+    up0.y = by + uyy;
+    up0.z = bz + uyz;
+
+    const up1 = this.underbodyPointsScratch[1];
+    up1.x = bx + (uyx + (-rwx + flx));
+    up1.y = by + (uyy + (-rwy + fly));
+    up1.z = bz + (uyz + (-rwz + flz));
+
+    const up2 = this.underbodyPointsScratch[2];
+    up2.x = bx + (uyx + (rwx + flx));
+    up2.y = by + (uyy + (rwy + fly));
+    up2.z = bz + (uyz + (rwz + flz));
+
+    const up3 = this.underbodyPointsScratch[3];
+    up3.x = bx + (uyx + (-rwx - flx));
+    up3.y = by + (uyy + (-rwy - fly));
+    up3.z = bz + (uyz + (-rwz - flz));
+
+    const up4 = this.underbodyPointsScratch[4];
+    up4.x = bx + (uyx + (rwx - flx));
+    up4.y = by + (uyy + (rwy - fly));
+    up4.z = bz + (uyz + (rwz - flz));
 
     let maxUnderbodyPen = 0;
     let deepestUnderbodyNormal: PhysicsVec3 = VEC3_UP;
     let deepestUnderbodySurface: PhysicsSurfaceType = 'asphalt';
-    for (const pt of underbodyPoints) {
-      const gHit = this.collisionIndex.raycastWheelDown(
-        { x: pt.x, y: pt.y + 0.85, z: pt.z },
-        { x: 0, y: -1, z: 0 },
-        1.6,
-      );
+    for (let u = 0; u < 5; u += 1) {
+      const pt = this.underbodyPointsScratch[u]!;
+      this.rayOriginScratch.x = pt.x;
+      this.rayOriginScratch.y = pt.y + 0.85;
+      this.rayOriginScratch.z = pt.z;
+      const gHit = this.collisionIndex.raycastWheelDown(this.rayOriginScratch, this.rayDirDown, 1.6);
       if (gHit === null || gHit.normal.y < 0.5) {
         continue;
       }
@@ -1237,10 +1566,13 @@ export class VehicleSimulation {
         }
       }
     } else if (groundedCount >= 3 && !wallRes.collided && maxUnderbodyPen <= 0) {
-      this.lastValidOnTrackPose = {
-        position: { ...this.body.position },
-        orientation: { ...this.body.orientation },
-      };
+      this.lastValidOnTrackPose.position.x = this.body.position.x;
+      this.lastValidOnTrackPose.position.y = this.body.position.y;
+      this.lastValidOnTrackPose.position.z = this.body.position.z;
+      this.lastValidOnTrackPose.orientation.x = this.body.orientation.x;
+      this.lastValidOnTrackPose.orientation.y = this.body.orientation.y;
+      this.lastValidOnTrackPose.orientation.z = this.body.orientation.z;
+      this.lastValidOnTrackPose.orientation.w = this.body.orientation.w;
     }
 
     // 7. Finite-state safety guard
@@ -1250,7 +1582,10 @@ export class VehicleSimulation {
       !isFiniteVec3(this.body.linearVelocity) ||
       !isFiniteVec3(this.body.angularVelocity)
     ) {
-      this.body = createRigidBodyState(safePoseBefore.position, safePoseBefore.orientation);
+      this.body = createRigidBodyState(
+        { ...this.prevPose.position },
+        { ...this.prevPose.orientation },
+      );
     }
   }
 

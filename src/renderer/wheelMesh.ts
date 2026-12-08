@@ -494,15 +494,17 @@ export function buildWheelMeshData(
 }
 
 /**
- * Builds column-major local matrix `T(x, y, z) * Ry(steer + (isLeft ? pi : 0)) * Rx(isLeft ? spin : -spin)`.
- * Determinant is strictly `+1` on both sides so `gl.CCW` winding is preserved everywhere while positive
- * `spinAngleRad` rolls the top edge toward `-Z` forward and positive `steerAngleRad` steers `+Y CCW`.
+ * Writes column-major local matrix `T(px, py, pz) * Ry(steer + (isLeft ? pi : 0)) * Rx(isLeft ? spin : -spin)`
+ * into pre-allocated `out` (zero allocations).
  */
-export function buildWheelLocalMatrix(
-  positionMeters: { readonly x: number; readonly y: number; readonly z: number },
+export function buildWheelLocalMatrixInto(
+  px: number,
+  py: number,
+  pz: number,
   isLeft: boolean,
   steerAngleRad: number,
   spinAngleRad: number,
+  out: Float32Array,
 ): Float32Array {
   const yaw = steerAngleRad + (isLeft ? Math.PI : 0);
   const spin = isLeft ? spinAngleRad : -spinAngleRad;
@@ -512,7 +514,6 @@ export function buildWheelLocalMatrix(
   const cx = Math.cos(spin);
   const sx = Math.sin(spin);
 
-  const out = new Float32Array(16);
   // col 0 = Ry * [1, 0, 0]^T = [cy, 0, -sy]
   out[0] = cy;
   out[1] = 0;
@@ -532,9 +533,31 @@ export function buildWheelLocalMatrix(
   out[11] = 0;
 
   // col 3 = translation
-  out[12] = positionMeters.x;
-  out[13] = positionMeters.y;
-  out[14] = positionMeters.z;
+  out[12] = px;
+  out[13] = py;
+  out[14] = pz;
   out[15] = 1;
   return out;
+}
+
+/**
+ * Builds column-major local matrix `T(x, y, z) * Ry(steer + (isLeft ? pi : 0)) * Rx(isLeft ? spin : -spin)`.
+ * Determinant is strictly `+1` on both sides so `gl.CCW` winding is preserved everywhere while positive
+ * `spinAngleRad` rolls the top edge toward `-Z` forward and positive `steerAngleRad` steers `+Y CCW`.
+ */
+export function buildWheelLocalMatrix(
+  positionMeters: { readonly x: number; readonly y: number; readonly z: number },
+  isLeft: boolean,
+  steerAngleRad: number,
+  spinAngleRad: number,
+): Float32Array {
+  return buildWheelLocalMatrixInto(
+    positionMeters.x,
+    positionMeters.y,
+    positionMeters.z,
+    isLeft,
+    steerAngleRad,
+    spinAngleRad,
+    new Float32Array(16),
+  );
 }
