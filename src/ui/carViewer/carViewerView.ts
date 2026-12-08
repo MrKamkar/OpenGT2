@@ -5,11 +5,13 @@ import {
   type GtdbRegionVariant,
   selectDefaultGtdbVariant,
 } from '../../formats/gtdb';
+import type { LocalStore } from '../../io';
 import type {
   CarLodSelection,
   CarViewerDebugStats,
   CarViewerSession,
   CarViewerSessionSnapshot,
+  HdAspectMode,
   RenderMode,
 } from '../../renderer';
 import { formatCarYear } from '../carCatalog/carCatalogModel';
@@ -31,6 +33,7 @@ export interface CarViewerMountOptions {
   readonly variants: readonly GtdbRegionVariant[];
   readonly loadCarCatalog: LoadCarCatalogFn;
   readonly assetRepository: AssetRepository;
+  readonly localStore?: LocalStore;
   readonly session: CarViewerSession;
   readonly debugMode: boolean;
   readonly hasTrackViewer?: boolean;
@@ -76,6 +79,7 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     variants,
     loadCarCatalog,
     assetRepository,
+    localStore,
     session,
     debugMode,
     hasTrackViewer = false,
@@ -340,6 +344,33 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
 
   ps1Options.append(ps1ResField, ditherRow, otRow);
 
+  // HD Aspect Mode (Widescreen / Classic 4:3)
+  const hdAspectField = el('div', 'ogt2-viewer-field');
+  hdAspectField.dataset['testid'] = 'viewer-hd-aspect-field';
+  hdAspectField.append(el('span', 'ogt2-viewer-label', 'HD Aspect'));
+  const hdAspectButtons = el('div', 'ogt2-viewer-seg');
+  const hdWideBtn = el('button', 'ogt2-button ogt2-button-subtle is-active', 'Widescreen');
+  hdWideBtn.type = 'button';
+  hdWideBtn.dataset['testid'] = 'viewer-hd-aspect-widescreen';
+  hdWideBtn.setAttribute('aria-pressed', 'true');
+  const hd43Btn = el('button', 'ogt2-button ogt2-button-subtle', 'Classic 4:3');
+  hd43Btn.type = 'button';
+  hd43Btn.dataset['testid'] = 'viewer-hd-aspect-4-3';
+  hd43Btn.setAttribute('aria-pressed', 'false');
+  hdAspectButtons.append(hdWideBtn, hd43Btn);
+  hdAspectField.append(hdAspectButtons);
+
+  // CRT Post-Process Filter (off by default, available in PS1 and HD)
+  const crtRow = el('label', 'ogt2-viewer-check');
+  crtRow.htmlFor = 'ogt2-viewer-crt-filter';
+  const crtCheck = el('input');
+  crtCheck.type = 'checkbox';
+  crtCheck.id = 'ogt2-viewer-crt-filter';
+  crtCheck.name = 'viewerCrtFilter';
+  crtCheck.dataset['testid'] = 'viewer-crt-filter';
+  crtCheck.checked = false;
+  crtRow.append(crtCheck, el('span', undefined, 'CRT Post-Process'));
+
   // LOD selector
   const lodField = el('div', 'ogt2-viewer-field');
   const lodLabel = el('label', 'ogt2-viewer-label', 'LOD Level');
@@ -387,6 +418,8 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     paintField,
     modeField,
     ps1Options,
+    hdAspectField,
+    crtRow,
     lodField,
     camField,
   );
@@ -611,12 +644,20 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
     ps1Btn.classList.toggle('is-active', isPs1);
     ps1Btn.setAttribute('aria-pressed', String(isPs1));
     ps1Options.hidden = !isPs1;
+    hdAspectField.hidden = isPs1;
+
+    const isWide = snap.hdAspectMode === 'widescreen';
+    hdWideBtn.classList.toggle('is-active', isWide);
+    hdWideBtn.setAttribute('aria-pressed', String(isWide));
+    hd43Btn.classList.toggle('is-active', !isWide);
+    hd43Btn.setAttribute('aria-pressed', String(!isWide));
 
     const resKey = `${String(snap.ps1Width)}x${String(snap.ps1Height)}`;
     if (ps1ResSelect.value !== resKey) {
       ps1ResSelect.value = resKey;
     }
     ditherCheck.checked = snap.ps1Dithering;
+    crtCheck.checked = snap.crtFilterEnabled;
     otCheck.checked = snap.ps1OrderingTable;
     lodSelect.value = String(snap.lodSelection);
     if (wireframeCheck !== null) {
@@ -835,21 +876,43 @@ export function mountCarViewer(options: CarViewerMountOptions): CarViewerHandle 
 
   const applyMode = (mode: RenderMode): void => {
     session.setRenderMode(mode);
+    localStore?.savePreferences({ renderMode: mode });
     canvas.focus({ preventScroll: true });
   };
 
   hdBtn.addEventListener('click', () => applyMode('hd'));
   ps1Btn.addEventListener('click', () => applyMode('ps1'));
 
+  const applyHdAspect = (mode: HdAspectMode): void => {
+    session.setHdAspectMode(mode);
+    localStore?.savePreferences({ hdAspectMode: mode });
+    canvas.focus({ preventScroll: true });
+  };
+
+  hdWideBtn.addEventListener('click', () => applyHdAspect('widescreen'));
+  hd43Btn.addEventListener('click', () => applyHdAspect('classic-4-3'));
+
   ps1ResSelect.addEventListener('change', () => {
     const preset = PS1_VIEWER_RESOLUTION_OPTIONS.find((p) => p.id === ps1ResSelect.value);
     if (preset !== undefined) {
       session.setPs1Resolution(preset.width, preset.height);
+      localStore?.savePreferences({ ps1Width: preset.width, ps1Height: preset.height });
     }
+    ps1ResSelect.blur();
+    canvas.focus({ preventScroll: true });
   });
 
   ditherCheck.addEventListener('change', () => {
     session.setPs1Dithering(ditherCheck.checked);
+    localStore?.savePreferences({ ps1Dithering: ditherCheck.checked });
+    ditherCheck.blur();
+    canvas.focus({ preventScroll: true });
+  });
+
+  crtCheck.addEventListener('change', () => {
+    session.setCrtFilterEnabled(crtCheck.checked);
+    localStore?.savePreferences({ crtFilterEnabled: crtCheck.checked });
+    crtCheck.blur();
     canvas.focus({ preventScroll: true });
   });
 

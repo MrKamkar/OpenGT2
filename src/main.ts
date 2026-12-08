@@ -192,8 +192,20 @@ export function initApp(): void {
       hasDrive: hasActiveDrive,
     };
 
+    const syncGraphicsPrefs = (
+      target: CarViewerSession | TrackViewerSession | DriveSession,
+    ): void => {
+      const prefs = localStore.loadPreferences();
+      target.setRenderMode(prefs.renderMode);
+      target.setPs1Resolution(prefs.ps1Width, prefs.ps1Height);
+      target.setPs1Dithering(prefs.ps1Dithering);
+      target.setCrtFilterEnabled(prefs.crtFilterEnabled);
+      target.setHdAspectMode(prefs.hdAspectMode);
+    };
+
     if (mode === 'viewer' && hasActiveViewer && carViewerSession !== null && carViewerHandle !== null) {
       screen.setAppViewMode('viewer', navState);
+      syncGraphicsPrefs(carViewerSession);
       carViewerHandle.setVisible(true);
       inputManager.setContext('viewer');
       carViewerSession.start();
@@ -204,6 +216,7 @@ export function initApp(): void {
 
     if (mode === 'tracks' && hasActiveTrackViewer && trackViewerSession !== null && trackViewerHandle !== null) {
       screen.setAppViewMode('tracks', navState);
+      syncGraphicsPrefs(trackViewerSession);
       trackViewerHandle.setVisible(true);
       inputManager.setContext('freecam');
       trackViewerSession.start();
@@ -215,6 +228,7 @@ export function initApp(): void {
 
     if (mode === 'drive' && hasActiveDrive && driveSession !== null && driveHandle !== null) {
       screen.setAppViewMode('drive', navState);
+      syncGraphicsPrefs(driveSession);
       driveHandle.setVisible(true);
       inputManager.setContext('race');
       driveSession.start();
@@ -424,6 +438,11 @@ export function initApp(): void {
             inputManager,
             assetRepository: repo,
             initialMode: currentPrefs.renderMode,
+            initialPs1Width: currentPrefs.ps1Width,
+            initialPs1Height: currentPrefs.ps1Height,
+            initialPs1Dithering: currentPrefs.ps1Dithering,
+            initialCrtFilterEnabled: currentPrefs.crtFilterEnabled,
+            initialHdAspectMode: currentPrefs.hdAspectMode,
             onStateChange(snapshot): void {
               viewerHandleRef?.updateState(snapshot);
             },
@@ -439,6 +458,7 @@ export function initApp(): void {
             loadCarCatalog: (params, signal) =>
               client.loadCarCatalog(params, signal !== undefined ? { signal } : undefined),
             assetRepository: repo,
+            localStore,
             session: viewerSession,
             debugMode,
             hasTrackViewer: canViewTracks,
@@ -474,6 +494,11 @@ export function initApp(): void {
             inputManager,
             assetRepository: repo,
             initialMode: currentPrefs.renderMode,
+            initialPs1Width: currentPrefs.ps1Width,
+            initialPs1Height: currentPrefs.ps1Height,
+            initialPs1Dithering: currentPrefs.ps1Dithering,
+            initialCrtFilterEnabled: currentPrefs.crtFilterEnabled,
+            initialHdAspectMode: currentPrefs.hdAspectMode,
             onStateChange(snapshot): void {
               trackHandleRef?.updateState(snapshot);
             },
@@ -486,6 +511,7 @@ export function initApp(): void {
             canvas,
             fileName: file.name,
             assetRepository: repo,
+            localStore,
             session: tSession,
             debugMode,
             hasCarViewer: hasActiveViewer,
@@ -526,6 +552,11 @@ export function initApp(): void {
             audioMixer,
             externalMuteControl: true,
             initialMode: currentPrefs.renderMode,
+            initialPs1Width: currentPrefs.ps1Width,
+            initialPs1Height: currentPrefs.ps1Height,
+            initialPs1Dithering: currentPrefs.ps1Dithering,
+            initialCrtFilterEnabled: currentPrefs.crtFilterEnabled,
+            initialHdAspectMode: currentPrefs.hdAspectMode,
             onStateChange(snapshot): void {
               driveHandleRef?.updateState(snapshot);
             },
@@ -688,6 +719,18 @@ export function initApp(): void {
       audioMixer.setMusicVolume(DEFAULT_USER_PREFERENCES.audioMusicVolume);
       audioMixer.setMuted(DEFAULT_USER_PREFERENCES.audioMuted);
       localStore.clearAll();
+      for (const sessionRef of [carViewerSession, trackViewerSession, driveSession]) {
+        if (sessionRef !== null) {
+          sessionRef.setRenderMode(DEFAULT_USER_PREFERENCES.renderMode);
+          sessionRef.setPs1Resolution(
+            DEFAULT_USER_PREFERENCES.ps1Width,
+            DEFAULT_USER_PREFERENCES.ps1Height,
+          );
+          sessionRef.setPs1Dithering(DEFAULT_USER_PREFERENCES.ps1Dithering);
+          sessionRef.setCrtFilterEnabled(DEFAULT_USER_PREFERENCES.crtFilterEnabled);
+          sessionRef.setHdAspectMode(DEFAULT_USER_PREFERENCES.hdAspectMode);
+        }
+      }
       driveHandle?.refreshTrackRecords();
       screen.setRememberedFile(null);
     },

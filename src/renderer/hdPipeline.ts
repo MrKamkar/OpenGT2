@@ -18,6 +18,15 @@ import {
   CAR_MESH_ATTR_POSITION,
   CAR_MESH_ATTR_UV,
 } from './meshData';
+import {
+  DEFAULT_HD_ASPECT_MODE,
+  type HdAspectMode,
+  SHARED_PRESENT_FRAGMENT_SHADER,
+  SHARED_PRESENT_VERTEX_SHADER,
+  applyPresentCrtUniforms,
+  computePresentationFramingInto,
+  createPresentationFramingScratch,
+} from './graphicsOptions';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { ShaderProgram, type WebGL2ShaderContext } from './shaderProgram';
 import { type GpuResourceCounts, addResourceCounts } from './types';
@@ -369,11 +378,15 @@ export class HdCarTextureArray {
 export interface HdPipelineOptions {
   readonly msaa?: boolean;
   readonly maxSamples?: number;
+  readonly crtFilter?: boolean;
+  readonly hdAspectMode?: HdAspectMode;
   readonly wireframe?: boolean;
   readonly clearColor?: readonly [number, number, number, number];
 }
 
 export interface HdRenderOptions {
+  readonly crtFilter?: boolean;
+  readonly hdAspectMode?: HdAspectMode;
   readonly wireframe?: boolean;
 }
 
@@ -479,32 +492,6 @@ void main() {
 }
 `;
 
-const HD_PRESENT_VERTEX_SHADER = `#version 300 es
-precision highp float;
-
-out vec2 v_uv;
-
-void main() {
-  float x = float((gl_VertexID & 1) << 2) - 1.0;
-  float y = float((gl_VertexID & 2) << 1) - 1.0;
-  v_uv = vec2(x, y) * 0.5 + 0.5;
-  gl_Position = vec4(x, y, 0.0, 1.0);
-}
-`;
-
-const HD_PRESENT_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp sampler2D;
-
-uniform sampler2D u_colorTex;
-in vec2 v_uv;
-out vec4 fragColor;
-
-void main() {
-  fragColor = texture(u_colorTex, v_uv);
-}
-`;
-
 const IDENTITY_MAT4 = new Float32Array([
   1, 0, 0, 0,
   0, 1, 0, 0,
@@ -529,8 +516,11 @@ export class HdPipeline {
 
   private readonly msaaRequested: boolean;
   private readonly maxRequestedSamples: number;
+  private readonly defaultCrtFilter: boolean;
+  private readonly defaultHdAspectMode: HdAspectMode;
   private readonly defaultWireframe: boolean;
   private readonly clearColor: readonly [number, number, number, number];
+  private readonly framingScratch = createPresentationFramingScratch();
 
   private fboWidth = 0;
   private fboHeight = 0;
@@ -550,6 +540,8 @@ export class HdPipeline {
     this.gl = gl;
     this.msaaRequested = options.msaa ?? true;
     this.maxRequestedSamples = Math.max(1, Math.floor(options.maxSamples ?? 4));
+    this.defaultCrtFilter = options.crtFilter ?? false;
+    this.defaultHdAspectMode = options.hdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
     this.defaultWireframe = options.wireframe ?? false;
     this.clearColor = options.clearColor ?? [12 / 255, 16 / 255, 24 / 255, 1];
 
@@ -573,8 +565,8 @@ export class HdPipeline {
       );
       presentProgram = new ShaderProgram(
         gl,
-        HD_PRESENT_VERTEX_SHADER,
-        HD_PRESENT_FRAGMENT_SHADER,
+        SHARED_PRESENT_VERTEX_SHADER,
+        SHARED_PRESENT_FRAGMENT_SHADER,
         'hd-present',
       );
 
@@ -788,7 +780,20 @@ export class HdPipeline {
 
     const safeW = Math.max(1, Math.floor(canvasWidth));
     const safeH = Math.max(1, Math.floor(canvasHeight));
-    this.ensureFramebuffers(safeW, safeH);
+    const hdAspectMode = options.hdAspectMode ?? this.defaultHdAspectMode;
+    const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
+      safeW,
+      safeH,
+      'hd',
+      safeW,
+      safeH,
+      hdAspectMode,
+    );
+    const rtW = framing.renderTargetWidth;
+    const rtH = framing.renderTargetHeight;
+    this.ensureFramebuffers(rtW, rtH);
 
     const gl = this.gl;
     const wireframe = options.wireframe ?? this.defaultWireframe;
@@ -796,7 +801,7 @@ export class HdPipeline {
     // 1. Render into MSAA FBO (if available) or directly into single-sample resolveFbo
     const renderTarget = this.msaaFbo ?? this.resolveFbo;
     gl.bindFramebuffer(gl.FRAMEBUFFER, renderTarget);
-    gl.viewport(0, 0, safeW, safeH);
+    gl.viewport(0, 0, rtW, rtH);
     gl.depthMask(true);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -841,19 +846,37 @@ export class HdPipeline {
     if (this.msaaFbo !== null && this.resolveFbo !== null) {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.msaaFbo);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.resolveFbo);
-      gl.blitFramebuffer(0, 0, safeW, safeH, 0, 0, safeW, safeH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.blitFramebuffer(0, 0, rtW, rtH, 0, 0, rtW, rtH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     }
 
     // 3. Present resolveColorTex onto default framebuffer via fullscreen triangle (gl_VertexID)
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
-    gl.viewport(0, 0, safeW, safeH);
+    if (framing.isLetterboxed) {
+      gl.viewport(0, 0, safeW, safeH);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    gl.viewport(
+      framing.presentRect.x,
+      framing.presentRect.y,
+      framing.presentRect.width,
+      framing.presentRect.height,
+    );
 
     this.presentProgram.use();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.resolveColorTex);
     this.presentProgram.setInt('u_colorTex', 0);
+    applyPresentCrtUniforms(
+      this.presentProgram,
+      crtFilter,
+      rtW,
+      rtH,
+      framing.presentRect.width,
+      framing.presentRect.height,
+    );
     gl.bindVertexArray(this.presentVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);

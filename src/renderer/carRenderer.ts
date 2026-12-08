@@ -1,7 +1,14 @@
 import type { CarModel } from '../formats/car';
 import type { OrbitCamera } from './camera';
 import type { DrawOrderMode, OrderingTableOptions } from './drawOrder';
-import { HdCarTextureArray, HdPipeline, type HdPipelineOptions, type WebGL2HdContext } from './hdPipeline';
+import type { HdAspectMode } from './graphicsOptions';
+import {
+  HdCarTextureArray,
+  HdPipeline,
+  type HdPipelineOptions,
+  type HdRenderOptions,
+  type WebGL2HdContext,
+} from './hdPipeline';
 import { type IndexedTextureHandle, type WebGL2IndexedTextureContext, uploadIndexedTexture } from './indexedTexture';
 import { CarRenderMesh } from './mesh';
 import { buildStackedCarPaletteImage, getPaletteRowOffsetForSlot } from './ps1Math';
@@ -251,7 +258,13 @@ export class CarRenderer {
     camera: OrbitCamera,
     viewportWidth: number,
     viewportHeight: number,
-    options: { readonly wireframe?: boolean; readonly ps1?: Ps1RenderOptions } = {},
+    options: {
+      readonly wireframe?: boolean;
+      readonly crtFilter?: boolean;
+      readonly hdAspectMode?: HdAspectMode;
+      readonly ps1?: Ps1RenderOptions;
+      readonly hd?: HdRenderOptions;
+    } = {},
   ): void {
     if (this.disposed) {
       throw new Error('Cannot render with a disposed CarRenderer.');
@@ -271,6 +284,7 @@ export class CarRenderer {
               this.carModel.texture.source.colorCount,
             )
           : 0;
+      const crtFilter = options.ps1?.crtFilter ?? options.crtFilter;
       const ps1RenderOptions: Ps1RenderOptions = {
         ...options.ps1,
         drawOrderMode: options.ps1?.drawOrderMode ?? this.drawOrderMode,
@@ -280,6 +294,7 @@ export class CarRenderer {
             ? { orderingTable: this.orderingTable }
             : {}),
         paletteRowOffset,
+        ...(crtFilter !== undefined ? { crtFilter } : {}),
         ...(options.wireframe !== undefined ? { wireframe: options.wireframe } : {}),
       };
       this.ps1Pipeline.render(
@@ -299,13 +314,22 @@ export class CarRenderer {
       }
     }
 
+    const hdCrtFilter = options.hd?.crtFilter ?? options.crtFilter;
+    const hdAspectMode = options.hd?.hdAspectMode ?? options.hdAspectMode;
+    const hdWireframe = options.hd?.wireframe ?? options.wireframe;
+    const hdRenderOptions: HdRenderOptions = {
+      ...(hdCrtFilter !== undefined ? { crtFilter: hdCrtFilter } : {}),
+      ...(hdAspectMode !== undefined ? { hdAspectMode } : {}),
+      ...(hdWireframe !== undefined ? { wireframe: hdWireframe } : {}),
+    };
+
     this.hdPipeline.render(
       this.mesh,
       this.hdTexture,
       camera,
       safeW,
       safeH,
-      options.wireframe !== undefined ? { wireframe: options.wireframe } : {},
+      hdRenderOptions,
     );
   }
 

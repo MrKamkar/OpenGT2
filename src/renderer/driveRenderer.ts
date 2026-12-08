@@ -14,6 +14,15 @@ import {
   extractFrustumPlanesInto,
   isTrackBoxInFrustum,
 } from './frustum';
+import {
+  DEFAULT_HD_ASPECT_MODE,
+  type HdAspectMode,
+  SHARED_PRESENT_FRAGMENT_SHADER,
+  SHARED_PRESENT_VERTEX_SHADER,
+  applyPresentCrtUniforms,
+  computePresentationFramingInto,
+  createPresentationFramingScratch,
+} from './graphicsOptions';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { CarRenderMesh } from './mesh';
 import {
@@ -30,7 +39,6 @@ import {
   DEFAULT_PS1_DISPLAY_ASPECT,
   DEFAULT_PS1_HEIGHT,
   DEFAULT_PS1_WIDTH,
-  computeLetterboxViewport,
   getPaletteRowOffsetForSlot,
 } from './ps1Math';
 import { ShaderProgram } from './shaderProgram';
@@ -117,6 +125,8 @@ export interface DriveRendererOptions {
   readonly ps1InternalWidth?: number;
   readonly ps1InternalHeight?: number;
   readonly ps1DisplayAspect?: number;
+  readonly crtFilter?: boolean;
+  readonly hdAspectMode?: HdAspectMode;
   readonly clearColor?: readonly [number, number, number, number];
 }
 
@@ -607,32 +617,6 @@ void main() {
 }
 `;
 
-const PRESENT_VERTEX_SHADER = `#version 300 es
-precision highp float;
-
-out vec2 v_uv;
-
-void main() {
-  float x = float((gl_VertexID & 1) << 2) - 1.0;
-  float y = float((gl_VertexID & 2) << 1) - 1.0;
-  v_uv = vec2(x, y) * 0.5 + 0.5;
-  gl_Position = vec4(x, y, 0.0, 1.0);
-}
-`;
-
-const PRESENT_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp sampler2D;
-
-uniform sampler2D u_colorTex;
-in vec2 v_uv;
-out vec4 fragColor;
-
-void main() {
-  fragColor = texture(u_colorTex, v_uv);
-}
-`;
-
 /** Bounding sphere radius (m) for fast frustum culling of opponent vehicles. */
 const OPPONENT_CULL_RADIUS_METERS = 3.5;
 /** Constant alpha used when blending the authentic translucent ghost car mesh (matches PS1 B.5 blend). */
@@ -788,7 +772,10 @@ export class DriveRenderer {
   private readonly msaaRequested: boolean;
   private readonly maxRequestedSamples: number;
   private readonly ps1DisplayAspect: number;
+  private readonly defaultCrtFilter: boolean;
+  private readonly defaultHdAspectMode: HdAspectMode;
   private readonly clearColor: readonly [number, number, number, number];
+  private readonly framingScratch = createPresentationFramingScratch();
 
   private ps1Width: number;
   private ps1Height: number;
@@ -862,6 +849,8 @@ export class DriveRenderer {
     this.ps1Width = Math.max(1, Math.floor(options.ps1InternalWidth ?? DEFAULT_PS1_WIDTH));
     this.ps1Height = Math.max(1, Math.floor(options.ps1InternalHeight ?? DEFAULT_PS1_HEIGHT));
     this.ps1DisplayAspect = options.ps1DisplayAspect ?? DEFAULT_PS1_DISPLAY_ASPECT;
+    this.defaultCrtFilter = options.crtFilter ?? false;
+    this.defaultHdAspectMode = options.hdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
     this.clearColor = options.clearColor ?? [12 / 255, 16 / 255, 24 / 255, 1];
 
     const vao = gl.createVertexArray();
@@ -900,7 +889,12 @@ export class DriveRenderer {
         WIREFRAME_FRAGMENT_SHADER,
         'drive-car-wire',
       );
-      present = new ShaderProgram(gl, PRESENT_VERTEX_SHADER, PRESENT_FRAGMENT_SHADER, 'drive-present');
+      present = new ShaderProgram(
+        gl,
+        SHARED_PRESENT_VERTEX_SHADER,
+        SHARED_PRESENT_FRAGMENT_SHADER,
+        'drive-present',
+      );
 
       this.hdTrackProgram = hdTrack;
       this.ps1TrackProgram = ps1Track;
@@ -1524,12 +1518,25 @@ export class DriveRenderer {
     totalSegments: number,
     options: DriveRenderOptions,
   ): DriveRenderStats {
-    this.ensureHdFramebuffers(safeW, safeH);
+    const hdAspectMode = options.hdAspectMode ?? this.defaultHdAspectMode;
+    const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
+      safeW,
+      safeH,
+      'hd',
+      safeW,
+      safeH,
+      hdAspectMode,
+    );
+    const rtW = framing.renderTargetWidth;
+    const rtH = framing.renderTargetHeight;
+    this.ensureHdFramebuffers(rtW, rtH);
     const gl = this.gl;
 
     const renderTarget = this.hdMsaaFbo ?? this.hdResolveFbo;
     gl.bindFramebuffer(gl.FRAMEBUFFER, renderTarget);
-    gl.viewport(0, 0, safeW, safeH);
+    gl.viewport(0, 0, rtW, rtH);
     gl.depthMask(true);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -1564,7 +1571,7 @@ export class DriveRenderer {
       if (wireframe) {
         this.trackWireframeProgram.use();
         this.trackWireframeProgram.setMat4('u_viewProj', viewProj);
-        this.trackWireframeProgram.setVec2('u_internalRes', safeW, safeH);
+        this.trackWireframeProgram.setVec2('u_internalRes', rtW, rtH);
         this.trackWireframeProgram.setInt('u_vertexSnap', 0);
         this.trackWireframeProgram.setVec4('u_wireColor', 0.15, 0.95, 0.65, 1.0);
         this.frameDrawCalls += this.trackMesh.drawVisibleWireframe(this.visibleMask);
@@ -1582,8 +1589,8 @@ export class DriveRenderer {
           carPose,
           comHeightMeters,
           options.wheelStates,
-          safeW,
-          safeH,
+          rtW,
+          rtH,
           wireframe,
         );
       }
@@ -1612,8 +1619,8 @@ export class DriveRenderer {
           opp.pose,
           opp.comHeightMeters,
           opp.wheelStates,
-          safeW,
-          safeH,
+          rtW,
+          rtH,
           wireframe,
         );
       }
@@ -1633,8 +1640,8 @@ export class DriveRenderer {
             options.ghost.pose,
             options.ghost.comHeightMeters,
             options.ghost.wheelStates,
-            safeW,
-            safeH,
+            rtW,
+            rtH,
             wireframe,
             true,
           );
@@ -1645,17 +1652,35 @@ export class DriveRenderer {
     if (this.hdMsaaFbo !== null) {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.hdMsaaFbo);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.hdResolveFbo);
-      gl.blitFramebuffer(0, 0, safeW, safeH, 0, 0, safeW, safeH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.blitFramebuffer(0, 0, rtW, rtH, 0, 0, rtW, rtH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
-    gl.viewport(0, 0, safeW, safeH);
+    if (framing.isLetterboxed) {
+      gl.viewport(0, 0, safeW, safeH);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    gl.viewport(
+      framing.presentRect.x,
+      framing.presentRect.y,
+      framing.presentRect.width,
+      framing.presentRect.height,
+    );
     this.presentProgram.use();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.hdResolveColorTex);
     this.presentProgram.setInt('u_colorTex', 0);
+    applyPresentCrtUniforms(
+      this.presentProgram,
+      crtFilter,
+      rtW,
+      rtH,
+      framing.presentRect.width,
+      framing.presentRect.height,
+    );
     gl.bindVertexArray(this.presentVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
@@ -1692,6 +1717,7 @@ export class DriveRenderer {
     const dithering = options.ps1Dithering ?? true;
     const quantize15 = options.ps1Quantize15Bit ?? dithering;
     const displayAspect = options.ps1DisplayAspect ?? this.ps1DisplayAspect;
+    const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
     const wireframe = options.wireframe === true;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.ps1Fbo);
@@ -1826,19 +1852,31 @@ export class DriveRenderer {
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    const rect = computeLetterboxViewport(
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
       safeW,
       safeH,
+      'ps1',
       this.ps1Width,
       this.ps1Height,
+      'widescreen',
       displayAspect,
     );
+    const rect = framing.presentRect;
     gl.viewport(rect.x, rect.y, rect.width, rect.height);
 
     this.presentProgram.use();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.ps1ColorTex);
     this.presentProgram.setInt('u_colorTex', 0);
+    applyPresentCrtUniforms(
+      this.presentProgram,
+      crtFilter,
+      this.ps1Width,
+      this.ps1Height,
+      rect.width,
+      rect.height,
+    );
     gl.bindVertexArray(this.presentVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);

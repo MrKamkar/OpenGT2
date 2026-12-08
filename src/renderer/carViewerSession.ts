@@ -11,7 +11,12 @@ import {
   type WebGL2CarRendererContext,
 } from './carRenderer';
 import {
-  DEFAULT_PS1_DISPLAY_ASPECT,
+  DEFAULT_HD_ASPECT_MODE,
+  type HdAspectMode,
+  computePresentationFramingInto,
+  createPresentationFramingScratch,
+} from './graphicsOptions';
+import {
   DEFAULT_PS1_HEIGHT,
   DEFAULT_PS1_WIDTH,
 } from './ps1Math';
@@ -99,6 +104,8 @@ export interface CarViewerSessionSnapshot {
   readonly ps1Width: number;
   readonly ps1Height: number;
   readonly ps1Dithering: boolean;
+  readonly crtFilterEnabled: boolean;
+  readonly hdAspectMode: HdAspectMode;
   readonly ps1OrderingTable: boolean;
   readonly lodSelection: CarLodSelection;
   readonly activeLodIndex: number;
@@ -125,6 +132,11 @@ export interface CarViewerSessionOptions {
   readonly inputManager: InputManager;
   readonly assetRepository: AssetRepository;
   readonly initialMode?: RenderMode;
+  readonly initialPs1Width?: number;
+  readonly initialPs1Height?: number;
+  readonly initialPs1Dithering?: boolean;
+  readonly initialCrtFilterEnabled?: boolean;
+  readonly initialHdAspectMode?: HdAspectMode;
   readonly rendererFactory?: (
     gl: WebGL2CarRendererContext,
     options: CarRendererOptions,
@@ -236,9 +248,12 @@ export class CarViewerSession {
   private timeOfDay: CarTextureVariant = 'day';
   private colorSlotIndex = 0;
   private renderMode: RenderMode;
-  private ps1Width = DEFAULT_PS1_WIDTH;
-  private ps1Height = DEFAULT_PS1_HEIGHT;
-  private ps1Dithering = true;
+  private ps1Width: number;
+  private ps1Height: number;
+  private ps1Dithering: boolean;
+  private crtFilterEnabled: boolean;
+  private hdAspectMode: HdAspectMode;
+  private readonly framingScratch = createPresentationFramingScratch();
   private ps1OrderingTable = false;
   private lodSelection: CarLodSelection = 'auto';
   private activeLodIndex = 0;
@@ -335,6 +350,11 @@ export class CarViewerSession {
     this.inputManager = options.inputManager;
     this.assetRepository = options.assetRepository;
     this.renderMode = options.initialMode ?? 'hd';
+    this.ps1Width = options.initialPs1Width ?? DEFAULT_PS1_WIDTH;
+    this.ps1Height = options.initialPs1Height ?? DEFAULT_PS1_HEIGHT;
+    this.ps1Dithering = options.initialPs1Dithering ?? true;
+    this.crtFilterEnabled = options.initialCrtFilterEnabled ?? false;
+    this.hdAspectMode = options.initialHdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
     this.rendererFactory =
       options.rendererFactory ?? ((gl, rendererOpts) => new CarRenderer(gl, rendererOpts));
     this.raf = options.raf ?? defaultRafScheduler();
@@ -530,6 +550,22 @@ export class CarViewerSession {
     this.emitStateChange();
   }
 
+  public setCrtFilterEnabled(enabled: boolean): void {
+    if (this.disposed || this.crtFilterEnabled === enabled) {
+      return;
+    }
+    this.crtFilterEnabled = enabled;
+    this.emitStateChange();
+  }
+
+  public setHdAspectMode(mode: HdAspectMode): void {
+    if (this.disposed || this.hdAspectMode === mode) {
+      return;
+    }
+    this.hdAspectMode = mode;
+    this.emitStateChange();
+  }
+
   public setPs1OrderingTable(enabled: boolean): void {
     if (this.disposed || this.ps1OrderingTable === enabled) {
       return;
@@ -603,16 +639,30 @@ export class CarViewerSession {
       }
     }
 
-    this.camera.setAspect(
-      this.renderMode === 'ps1' ? DEFAULT_PS1_DISPLAY_ASPECT : safeW / safeH,
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
+      safeW,
+      safeH,
+      this.renderMode,
+      this.ps1Width,
+      this.ps1Height,
+      this.hdAspectMode,
     );
+    this.camera.setAspect(framing.cameraAspect);
 
     renderer.render(this.camera, safeW, safeH, {
       wireframe: this.wireframe,
+      crtFilter: this.crtFilterEnabled,
+      hdAspectMode: this.hdAspectMode,
       ps1: {
         dithering: this.ps1Dithering,
         quantize15Bit: this.ps1Dithering,
+        crtFilter: this.crtFilterEnabled,
         drawOrderMode: this.ps1OrderingTable ? 'ordering-table-experimental' : 'zbuffer',
+      },
+      hd: {
+        crtFilter: this.crtFilterEnabled,
+        hdAspectMode: this.hdAspectMode,
       },
     });
 
@@ -642,6 +692,8 @@ export class CarViewerSession {
       ps1Width: this.ps1Width,
       ps1Height: this.ps1Height,
       ps1Dithering: this.ps1Dithering,
+      crtFilterEnabled: this.crtFilterEnabled,
+      hdAspectMode: this.hdAspectMode,
       ps1OrderingTable: this.ps1OrderingTable,
       lodSelection: this.lodSelection,
       activeLodIndex: this.activeLodIndex,
@@ -837,6 +889,13 @@ export class CarViewerSession {
       ps1: {
         internalWidth: this.ps1Width,
         internalHeight: this.ps1Height,
+        dithering: this.ps1Dithering,
+        quantize15Bit: this.ps1Dithering,
+        crtFilter: this.crtFilterEnabled,
+      },
+      hd: {
+        crtFilter: this.crtFilterEnabled,
+        hdAspectMode: this.hdAspectMode,
       },
     });
     return this.renderer;

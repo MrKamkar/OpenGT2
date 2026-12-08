@@ -1,7 +1,9 @@
 import type { AssetRepository, TrackAssetEntry } from '../../assets';
+import type { LocalStore } from '../../io';
 import {
   DEFAULT_FREECAM_MAX_SPEED_MPS,
   DEFAULT_FREECAM_MIN_SPEED_MPS,
+  type HdAspectMode,
   type RenderMode,
   type TrackViewerDebugStats,
   type TrackViewerSession,
@@ -20,6 +22,7 @@ export interface TrackViewerMountOptions {
   readonly canvas: HTMLCanvasElement;
   readonly fileName: string;
   readonly assetRepository: AssetRepository;
+  readonly localStore?: LocalStore;
   readonly session: TrackViewerSession;
   readonly debugMode: boolean;
   readonly hasCarViewer: boolean;
@@ -64,6 +67,7 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
     canvas,
     fileName,
     assetRepository,
+    localStore,
     session,
     debugMode,
     hasCarViewer,
@@ -293,6 +297,33 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
 
   ps1Options.append(ps1ResField, ditherRow, snapRow, affineRow);
 
+  // HD Aspect Mode (Widescreen / Classic 4:3)
+  const hdAspectField = el('div', 'ogt2-viewer-field');
+  hdAspectField.dataset['testid'] = 'track-hd-aspect-field';
+  hdAspectField.append(el('span', 'ogt2-viewer-label', 'HD Aspect'));
+  const hdAspectButtons = el('div', 'ogt2-viewer-seg');
+  const hdWideBtn = el('button', 'ogt2-button ogt2-button-subtle is-active', 'Widescreen');
+  hdWideBtn.type = 'button';
+  hdWideBtn.dataset['testid'] = 'track-hd-aspect-widescreen';
+  hdWideBtn.setAttribute('aria-pressed', 'true');
+  const hd43Btn = el('button', 'ogt2-button ogt2-button-subtle', 'Classic 4:3');
+  hd43Btn.type = 'button';
+  hd43Btn.dataset['testid'] = 'track-hd-aspect-4-3';
+  hd43Btn.setAttribute('aria-pressed', 'false');
+  hdAspectButtons.append(hdWideBtn, hd43Btn);
+  hdAspectField.append(hdAspectButtons);
+
+  // CRT Post-Process Filter (off by default, available in PS1 and HD)
+  const crtRow = el('label', 'ogt2-viewer-check');
+  crtRow.htmlFor = 'ogt2-track-crt-filter';
+  const crtCheck = el('input');
+  crtCheck.type = 'checkbox';
+  crtCheck.id = 'ogt2-track-crt-filter';
+  crtCheck.name = 'trackCrtFilter';
+  crtCheck.dataset['testid'] = 'track-crt-filter';
+  crtCheck.checked = false;
+  crtRow.append(crtCheck, el('span', undefined, 'CRT Post-Process'));
+
   // Freecam controls
   const camField = el('div', 'ogt2-viewer-field');
   camField.append(el('span', 'ogt2-viewer-label', 'Freecam'));
@@ -325,7 +356,7 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
   );
   camField.append(teleportBtn, speedHeader, speedInput, camHint);
 
-  controls.append(trackTitle, trackStats, modeField, ps1Options, camField);
+  controls.append(trackTitle, trackStats, modeField, ps1Options, hdAspectField, crtRow, camField);
 
   // Debug HUD (?debug=1 only)
   let wireframeCheck: HTMLInputElement | null = null;
@@ -490,12 +521,20 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
     ps1Btn.classList.toggle('is-active', isPs1);
     ps1Btn.setAttribute('aria-pressed', String(isPs1));
     ps1Options.hidden = !isPs1;
+    hdAspectField.hidden = isPs1;
+
+    const isWide = snap.hdAspectMode === 'widescreen';
+    hdWideBtn.classList.toggle('is-active', isWide);
+    hdWideBtn.setAttribute('aria-pressed', String(isWide));
+    hd43Btn.classList.toggle('is-active', !isWide);
+    hd43Btn.setAttribute('aria-pressed', String(!isWide));
 
     const resKey = `${String(snap.ps1Width)}x${String(snap.ps1Height)}`;
     if (ps1ResSelect.value !== resKey) {
       ps1ResSelect.value = resKey;
     }
     ditherCheck.checked = snap.ps1Dithering;
+    crtCheck.checked = snap.crtFilterEnabled;
     snapCheck.checked = snap.ps1VertexSnap;
     affineCheck.checked = snap.ps1AffineMapping;
     if (wireframeCheck !== null) {
@@ -596,21 +635,43 @@ export function mountTrackViewer(options: TrackViewerMountOptions): TrackViewerH
 
   const applyMode = (mode: RenderMode): void => {
     session.setRenderMode(mode);
+    localStore?.savePreferences({ renderMode: mode });
     canvas.focus({ preventScroll: true });
   };
 
   hdBtn.addEventListener('click', () => applyMode('hd'));
   ps1Btn.addEventListener('click', () => applyMode('ps1'));
 
+  const applyHdAspect = (mode: HdAspectMode): void => {
+    session.setHdAspectMode(mode);
+    localStore?.savePreferences({ hdAspectMode: mode });
+    canvas.focus({ preventScroll: true });
+  };
+
+  hdWideBtn.addEventListener('click', () => applyHdAspect('widescreen'));
+  hd43Btn.addEventListener('click', () => applyHdAspect('classic-4-3'));
+
   ps1ResSelect.addEventListener('change', () => {
     const preset = PS1_VIEWER_RESOLUTION_OPTIONS.find((p) => p.id === ps1ResSelect.value);
     if (preset !== undefined) {
       session.setPs1Resolution(preset.width, preset.height);
+      localStore?.savePreferences({ ps1Width: preset.width, ps1Height: preset.height });
     }
+    ps1ResSelect.blur();
+    canvas.focus({ preventScroll: true });
   });
 
   ditherCheck.addEventListener('change', () => {
     session.setPs1Dithering(ditherCheck.checked);
+    localStore?.savePreferences({ ps1Dithering: ditherCheck.checked });
+    ditherCheck.blur();
+    canvas.focus({ preventScroll: true });
+  });
+
+  crtCheck.addEventListener('change', () => {
+    session.setCrtFilterEnabled(crtCheck.checked);
+    localStore?.savePreferences({ crtFilterEnabled: crtCheck.checked });
+    crtCheck.blur();
     canvas.focus({ preventScroll: true });
   });
 

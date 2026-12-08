@@ -14,7 +14,8 @@ import {
   serializeRaceHistoryJson,
 } from '../game/raceHistory';
 import type { TransmissionMode } from '../physics';
-import type { DriveSessionMode, RenderMode } from '../renderer';
+import type { DriveSessionMode, HdAspectMode, RenderMode } from '../renderer';
+import { DEFAULT_HD_ASPECT_MODE } from '../renderer/graphicsOptions';
 import { DEFAULT_PS1_HEIGHT, DEFAULT_PS1_WIDTH } from '../renderer/ps1Math';
 
 export const LOCAL_SETTINGS_SCHEMA_VERSION = 1;
@@ -36,6 +37,9 @@ export interface UserPreferences {
   readonly renderMode: RenderMode;
   readonly ps1Width: number;
   readonly ps1Height: number;
+  readonly ps1Dithering: boolean;
+  readonly crtFilterEnabled: boolean;
+  readonly hdAspectMode: HdAspectMode;
   readonly audioMasterVolume: number;
   readonly audioSfxVolume: number;
   readonly audioMusicVolume: number;
@@ -56,6 +60,9 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = Object.freeze({
   renderMode: 'hd',
   ps1Width: DEFAULT_PS1_WIDTH,
   ps1Height: DEFAULT_PS1_HEIGHT,
+  ps1Dithering: true,
+  crtFilterEnabled: false,
+  hdAspectMode: DEFAULT_HD_ASPECT_MODE,
   audioMasterVolume: 0.85,
   audioSfxVolume: 1.0,
   audioMusicVolume: 0.75,
@@ -152,6 +159,8 @@ export function parseUserPreferencesJson(raw: string | null | undefined): UserPr
   }
 
   const renderMode: RenderMode = obj['renderMode'] === 'ps1' ? 'ps1' : 'hd';
+  const hdAspectMode: HdAspectMode =
+    obj['hdAspectMode'] === 'classic-4-3' ? 'classic-4-3' : DEFAULT_USER_PREFERENCES.hdAspectMode;
   const transmissionMode: TransmissionMode =
     obj['transmissionMode'] === 'manual' ? 'manual' : 'auto';
   const lastSessionMode: DriveSessionMode =
@@ -176,6 +185,15 @@ export function parseUserPreferencesJson(raw: string | null | undefined): UserPr
     renderMode,
     ps1Width: clampInt(obj['ps1Width'], 64, 1920, DEFAULT_USER_PREFERENCES.ps1Width),
     ps1Height: clampInt(obj['ps1Height'], 64, 1080, DEFAULT_USER_PREFERENCES.ps1Height),
+    ps1Dithering:
+      typeof obj['ps1Dithering'] === 'boolean'
+        ? obj['ps1Dithering']
+        : DEFAULT_USER_PREFERENCES.ps1Dithering,
+    crtFilterEnabled:
+      typeof obj['crtFilterEnabled'] === 'boolean'
+        ? obj['crtFilterEnabled']
+        : DEFAULT_USER_PREFERENCES.crtFilterEnabled,
+    hdAspectMode,
     audioMasterVolume: clampUnit(
       obj['audioMasterVolume'],
       DEFAULT_USER_PREFERENCES.audioMasterVolume,

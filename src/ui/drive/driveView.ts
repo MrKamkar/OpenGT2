@@ -147,6 +147,9 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     session.setTransmissionMode(savedPrefs.transmissionMode);
     session.setAbsEnabled(savedPrefs.absEnabled);
     session.setPs1Resolution(savedPrefs.ps1Width, savedPrefs.ps1Height);
+    session.setPs1Dithering(savedPrefs.ps1Dithering);
+    session.setCrtFilterEnabled(savedPrefs.crtFilterEnabled);
+    session.setHdAspectMode(savedPrefs.hdAspectMode);
     session.setGhostEnabled(savedPrefs.ghostEnabled);
   }
   let lastPaintModelRef: unknown = null;
@@ -405,7 +408,45 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     opt.textContent = preset.label;
     resSelect.append(opt);
   }
-  ps1Box.append(resLabel, resSelect);
+
+  const ditherRow = el('label', 'ogt2-viewer-check');
+  ditherRow.htmlFor = 'ogt2-drive-ps1-dither';
+  const ditherCheck = document.createElement('input');
+  ditherCheck.type = 'checkbox';
+  ditherCheck.id = 'ogt2-drive-ps1-dither';
+  ditherCheck.name = 'drivePs1Dither';
+  ditherCheck.dataset['testid'] = 'drive-ps1-dither';
+  ditherCheck.checked = true;
+  ditherRow.append(ditherCheck, el('span', undefined, '4×4 Dithering + 15-bit'));
+
+  ps1Box.append(resLabel, resSelect, ditherRow);
+
+  // HD Aspect Mode (Widescreen / Classic 4:3)
+  const hdAspectField = el('div', 'ogt2-viewer-field');
+  hdAspectField.dataset['testid'] = 'drive-hd-aspect-field';
+  hdAspectField.append(el('span', 'ogt2-viewer-label', 'HD Aspect'));
+  const hdAspectSeg = el('div', 'ogt2-viewer-seg');
+  const hdWideBtn = el('button', 'ogt2-button ogt2-button-subtle is-active', 'Widescreen');
+  hdWideBtn.type = 'button';
+  hdWideBtn.dataset['testid'] = 'drive-hd-aspect-widescreen';
+  hdWideBtn.setAttribute('aria-pressed', 'true');
+  const hd43Btn = el('button', 'ogt2-button ogt2-button-subtle', 'Classic 4:3');
+  hd43Btn.type = 'button';
+  hd43Btn.dataset['testid'] = 'drive-hd-aspect-4-3';
+  hd43Btn.setAttribute('aria-pressed', 'false');
+  hdAspectSeg.append(hdWideBtn, hd43Btn);
+  hdAspectField.append(hdAspectSeg);
+
+  // CRT Post-Process Filter (off by default, available in PS1 and HD)
+  const crtRow = el('label', 'ogt2-viewer-check');
+  crtRow.htmlFor = 'ogt2-drive-crt-filter';
+  const crtCheck = document.createElement('input');
+  crtCheck.type = 'checkbox';
+  crtCheck.id = 'ogt2-drive-crt-filter';
+  crtCheck.name = 'driveCrtFilter';
+  crtCheck.dataset['testid'] = 'drive-crt-filter';
+  crtCheck.checked = false;
+  crtRow.append(crtCheck, el('span', undefined, 'CRT Post-Process'));
 
   // Quick actions row (Camera C, Reset R, Pause P)
   const actionRow = el('div', 'ogt2-drive-action-row');
@@ -549,6 +590,8 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     absField,
     modeField,
     ps1Box,
+    hdAspectField,
+    crtRow,
     actionRow,
     audioField,
     dynoSlot,
@@ -1170,6 +1213,30 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     refocusCanvas(resSelect);
   });
 
+  ditherCheck.addEventListener('change', () => {
+    session.setPs1Dithering(ditherCheck.checked);
+    localStore?.savePreferences({ ps1Dithering: ditherCheck.checked });
+    refocusCanvas(ditherCheck);
+  });
+
+  hdWideBtn.addEventListener('click', () => {
+    session.setHdAspectMode('widescreen');
+    localStore?.savePreferences({ hdAspectMode: 'widescreen' });
+    refocusCanvas(hdWideBtn);
+  });
+
+  hd43Btn.addEventListener('click', () => {
+    session.setHdAspectMode('classic-4-3');
+    localStore?.savePreferences({ hdAspectMode: 'classic-4-3' });
+    refocusCanvas(hd43Btn);
+  });
+
+  crtCheck.addEventListener('change', () => {
+    session.setCrtFilterEnabled(crtCheck.checked);
+    localStore?.savePreferences({ crtFilterEnabled: crtCheck.checked });
+    refocusCanvas(crtCheck);
+  });
+
   cameraBtn.addEventListener('click', () => {
     session.cycleCamera();
     refocusCanvas(cameraBtn);
@@ -1364,7 +1431,15 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     hdModeBtn.classList.toggle('is-active', snapshot.renderMode === 'hd');
     ps1ModeBtn.classList.toggle('is-active', snapshot.renderMode === 'ps1');
     ps1Box.hidden = snapshot.renderMode !== 'ps1';
+    hdAspectField.hidden = snapshot.renderMode === 'ps1';
+    const isWide = snapshot.hdAspectMode === 'widescreen';
+    hdWideBtn.classList.toggle('is-active', isWide);
+    hdWideBtn.setAttribute('aria-pressed', String(isWide));
+    hd43Btn.classList.toggle('is-active', !isWide);
+    hd43Btn.setAttribute('aria-pressed', String(!isWide));
     resSelect.value = `${String(snapshot.ps1Width)}x${String(snapshot.ps1Height)}`;
+    ditherCheck.checked = snapshot.ps1Dithering;
+    crtCheck.checked = snapshot.crtFilterEnabled;
     wireCheck.checked = snapshot.wireframe;
     freeCamCheck.checked = snapshot.debugFreeCamActive;
     pauseBtn.textContent = snapshot.paused ? 'Resume (P)' : 'Pause (P)';

@@ -274,6 +274,23 @@ export {
   hasCdpWheelPalette,
 } from './wheelMesh';
 export {
+  DEFAULT_CRT_POST_PROCESS_OPTIONS,
+  DEFAULT_GRAPHICS_OPTIONS,
+  DEFAULT_HD_ASPECT_MODE,
+  SHARED_PRESENT_FRAGMENT_SHADER,
+  SHARED_PRESENT_VERTEX_SHADER,
+  type CrtPostProcessOptions,
+  type GraphicsOptions,
+  type HdAspectMode,
+  type MutablePresentationFraming,
+  type MutableViewportRect,
+  type PresentationFraming,
+  applyPresentCrtUniforms,
+  computePresentationFraming,
+  computePresentationFramingInto,
+  createPresentationFramingScratch,
+} from './graphicsOptions';
+export {
   DEFAULT_PROFILER_WINDOW_SIZE,
   EMPTY_FRAME_PROFILER_SUMMARY,
   FrameProfiler,

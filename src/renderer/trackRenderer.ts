@@ -2,12 +2,20 @@ import type { TrackModel } from '../formats/track';
 import type { RenderMode } from './carRenderer';
 import type { FreeCamera } from './freecam';
 import { extractFrustumPlanes, isTrackBoxInFrustum } from './frustum';
+import {
+  DEFAULT_HD_ASPECT_MODE,
+  type HdAspectMode,
+  SHARED_PRESENT_FRAGMENT_SHADER,
+  SHARED_PRESENT_VERTEX_SHADER,
+  applyPresentCrtUniforms,
+  computePresentationFramingInto,
+  createPresentationFramingScratch,
+} from './graphicsOptions';
 import type { WebGL2HdContext } from './hdPipeline';
 import {
   DEFAULT_PS1_DISPLAY_ASPECT,
   DEFAULT_PS1_HEIGHT,
   DEFAULT_PS1_WIDTH,
-  computeLetterboxViewport,
 } from './ps1Math';
 import type { WebGL2Ps1Context } from './ps1Pipeline';
 import { ShaderProgram } from './shaderProgram';
@@ -56,6 +64,8 @@ export interface TrackRendererOptions {
   readonly ps1InternalWidth?: number;
   readonly ps1InternalHeight?: number;
   readonly ps1DisplayAspect?: number;
+  readonly crtFilter?: boolean;
+  readonly hdAspectMode?: HdAspectMode;
   readonly clearColor?: readonly [number, number, number, number];
 }
 
@@ -66,6 +76,8 @@ export interface TrackRenderOptions {
   readonly ps1Dithering?: boolean;
   readonly ps1Quantize15Bit?: boolean;
   readonly ps1DisplayAspect?: number;
+  readonly crtFilter?: boolean;
+  readonly hdAspectMode?: HdAspectMode;
 }
 
 const HD_TRACK_VERTEX_SHADER = `#version 300 es
@@ -290,32 +302,6 @@ void main() {
 }
 `;
 
-const TRACK_PRESENT_VERTEX_SHADER = `#version 300 es
-precision highp float;
-
-out vec2 v_uv;
-
-void main() {
-  float x = float((gl_VertexID & 1) << 2) - 1.0;
-  float y = float((gl_VertexID & 2) << 1) - 1.0;
-  v_uv = vec2(x, y) * 0.5 + 0.5;
-  gl_Position = vec4(x, y, 0.0, 1.0);
-}
-`;
-
-const TRACK_PRESENT_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp sampler2D;
-
-uniform sampler2D u_colorTex;
-in vec2 v_uv;
-out vec4 fragColor;
-
-void main() {
-  fragColor = texture(u_colorTex, v_uv);
-}
-`;
-
 /**
  * WebGL2 Track Renderer supporting HD Remaster (default) and PS1 modes (`M8.7`)
  * over a shared single-VAO mesh + `R8` texture-page array + `RGBA8` CLUT atlas,
@@ -333,7 +319,10 @@ export class TrackRenderer {
   private readonly msaaRequested: boolean;
   private readonly maxRequestedSamples: number;
   private readonly ps1DisplayAspect: number;
+  private readonly defaultCrtFilter: boolean;
+  private readonly defaultHdAspectMode: HdAspectMode;
   private readonly clearColor: readonly [number, number, number, number];
+  private readonly framingScratch = createPresentationFramingScratch();
 
   private ps1Width: number;
   private ps1Height: number;
@@ -365,6 +354,8 @@ export class TrackRenderer {
     this.ps1Width = Math.max(1, Math.floor(options.ps1InternalWidth ?? DEFAULT_PS1_WIDTH));
     this.ps1Height = Math.max(1, Math.floor(options.ps1InternalHeight ?? DEFAULT_PS1_HEIGHT));
     this.ps1DisplayAspect = options.ps1DisplayAspect ?? DEFAULT_PS1_DISPLAY_ASPECT;
+    this.defaultCrtFilter = options.crtFilter ?? false;
+    this.defaultHdAspectMode = options.hdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
     this.clearColor = options.clearColor ?? [12 / 255, 16 / 255, 24 / 255, 1];
 
     const vao = gl.createVertexArray();
@@ -394,8 +385,8 @@ export class TrackRenderer {
       );
       presentProgram = new ShaderProgram(
         gl,
-        TRACK_PRESENT_VERTEX_SHADER,
-        TRACK_PRESENT_FRAGMENT_SHADER,
+        SHARED_PRESENT_VERTEX_SHADER,
+        SHARED_PRESENT_FRAGMENT_SHADER,
         'track-present',
       );
 
@@ -545,13 +536,26 @@ export class TrackRenderer {
     totalSegments: number,
     options: TrackRenderOptions,
   ): TrackRenderStats {
-    this.ensureHdFramebuffers(safeW, safeH);
+    const hdAspectMode = options.hdAspectMode ?? this.defaultHdAspectMode;
+    const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
+      safeW,
+      safeH,
+      'hd',
+      safeW,
+      safeH,
+      hdAspectMode,
+    );
+    const rtW = framing.renderTargetWidth;
+    const rtH = framing.renderTargetHeight;
+    this.ensureHdFramebuffers(rtW, rtH);
     const gl = this.gl;
     const mesh = this.mesh!;
 
     const renderTarget = this.hdMsaaFbo ?? this.hdResolveFbo;
     gl.bindFramebuffer(gl.FRAMEBUFFER, renderTarget);
-    gl.viewport(0, 0, safeW, safeH);
+    gl.viewport(0, 0, rtW, rtH);
     gl.depthMask(true);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
@@ -574,7 +578,7 @@ export class TrackRenderer {
     if (options.wireframe === true) {
       this.wireframeProgram.use();
       this.wireframeProgram.setMat4('u_viewProj', viewProj);
-      this.wireframeProgram.setVec2('u_internalRes', safeW, safeH);
+      this.wireframeProgram.setVec2('u_internalRes', rtW, rtH);
       this.wireframeProgram.setInt('u_vertexSnap', 0);
       this.wireframeProgram.setVec4('u_wireColor', 0.15, 0.95, 0.65, 1.0);
       drawCalls += mesh.drawVisibleWireframe(this.visibleMask);
@@ -586,17 +590,35 @@ export class TrackRenderer {
     if (this.hdMsaaFbo !== null) {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.hdMsaaFbo);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.hdResolveFbo);
-      gl.blitFramebuffer(0, 0, safeW, safeH, 0, 0, safeW, safeH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.blitFramebuffer(0, 0, rtW, rtH, 0, 0, rtW, rtH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
-    gl.viewport(0, 0, safeW, safeH);
+    if (framing.isLetterboxed) {
+      gl.viewport(0, 0, safeW, safeH);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+    gl.viewport(
+      framing.presentRect.x,
+      framing.presentRect.y,
+      framing.presentRect.width,
+      framing.presentRect.height,
+    );
     this.presentProgram.use();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.hdResolveColorTex);
     this.presentProgram.setInt('u_colorTex', 0);
+    applyPresentCrtUniforms(
+      this.presentProgram,
+      crtFilter,
+      rtW,
+      rtH,
+      framing.presentRect.width,
+      framing.presentRect.height,
+    );
     gl.bindVertexArray(this.presentVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);
@@ -630,6 +652,7 @@ export class TrackRenderer {
     const dithering = options.ps1Dithering ?? true;
     const quantize15 = options.ps1Quantize15Bit ?? dithering;
     const displayAspect = options.ps1DisplayAspect ?? this.ps1DisplayAspect;
+    const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.ps1Fbo);
     gl.viewport(0, 0, this.ps1Width, this.ps1Height);
@@ -676,19 +699,31 @@ export class TrackRenderer {
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    const rect = computeLetterboxViewport(
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
       safeW,
       safeH,
+      'ps1',
       this.ps1Width,
       this.ps1Height,
+      'widescreen',
       displayAspect,
     );
+    const rect = framing.presentRect;
     gl.viewport(rect.x, rect.y, rect.width, rect.height);
 
     this.presentProgram.use();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.ps1ColorTex);
     this.presentProgram.setInt('u_colorTex', 0);
+    applyPresentCrtUniforms(
+      this.presentProgram,
+      crtFilter,
+      this.ps1Width,
+      this.ps1Height,
+      rect.width,
+      rect.height,
+    );
     gl.bindVertexArray(this.presentVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);

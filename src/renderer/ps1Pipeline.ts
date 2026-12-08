@@ -26,6 +26,11 @@ import {
   applyPs1BlendMode,
   computeLetterboxViewport,
 } from './ps1Math';
+import {
+  SHARED_PRESENT_FRAGMENT_SHADER,
+  SHARED_PRESENT_VERTEX_SHADER,
+  applyPresentCrtUniforms,
+} from './graphicsOptions';
 import { ShaderProgram, type WebGL2ShaderContext } from './shaderProgram';
 import { type GpuResourceCounts, addResourceCounts } from './types';
 
@@ -121,6 +126,7 @@ export interface Ps1PipelineOptions {
   readonly affineMapping?: boolean;
   readonly dithering?: boolean;
   readonly quantize15Bit?: boolean;
+  readonly crtFilter?: boolean;
   readonly wireframe?: boolean;
   readonly blendMode?: Ps1BlendMode;
   readonly drawOrderMode?: DrawOrderMode;
@@ -134,6 +140,7 @@ export interface Ps1RenderOptions {
   readonly affineMapping?: boolean;
   readonly dithering?: boolean;
   readonly quantize15Bit?: boolean;
+  readonly crtFilter?: boolean;
   readonly wireframe?: boolean;
   readonly blendMode?: Ps1BlendMode;
   readonly drawOrderMode?: DrawOrderMode;
@@ -322,33 +329,6 @@ void main() {
 }
 `;
 
-const FULLSCREEN_PRESENT_VERTEX_SHADER = `#version 300 es
-precision highp float;
-
-out vec2 v_uv;
-
-void main() {
-  // Fullscreen triangle generated purely from gl_VertexID (zero VBO / zero placeholder mesh).
-  float x = float((gl_VertexID & 1) << 2) - 1.0;
-  float y = float((gl_VertexID & 2) << 1) - 1.0;
-  v_uv = vec2(x, y) * 0.5 + 0.5;
-  gl_Position = vec4(x, y, 0.0, 1.0);
-}
-`;
-
-const FULLSCREEN_PRESENT_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp sampler2D;
-
-uniform sampler2D u_colorTex;
-in vec2 v_uv;
-out vec4 fragColor;
-
-void main() {
-  fragColor = texture(u_colorTex, v_uv);
-}
-`;
-
 const IDENTITY_MAT4 = new Float32Array([
   1, 0, 0, 0,
   0, 1, 0, 0,
@@ -381,6 +361,7 @@ export class Ps1Pipeline {
   private readonly defaultAffineMapping: boolean;
   private readonly defaultDithering: boolean;
   private readonly defaultQuantize15Bit: boolean;
+  private readonly defaultCrtFilter: boolean;
   private readonly defaultWireframe: boolean;
   private readonly defaultBlendMode: Ps1BlendMode;
   private readonly defaultDrawOrderMode: DrawOrderMode;
@@ -397,6 +378,7 @@ export class Ps1Pipeline {
     this.defaultAffineMapping = options.affineMapping ?? true;
     this.defaultDithering = options.dithering ?? true;
     this.defaultQuantize15Bit = options.quantize15Bit ?? true;
+    this.defaultCrtFilter = options.crtFilter ?? false;
     this.defaultWireframe = options.wireframe ?? false;
     this.defaultBlendMode = options.blendMode ?? 'opaque';
     this.defaultDrawOrderMode = options.drawOrderMode ?? 'zbuffer';
@@ -428,8 +410,8 @@ export class Ps1Pipeline {
       );
       presentProgram = new ShaderProgram(
         gl,
-        FULLSCREEN_PRESENT_VERTEX_SHADER,
-        FULLSCREEN_PRESENT_FRAGMENT_SHADER,
+        SHARED_PRESENT_VERTEX_SHADER,
+        SHARED_PRESENT_FRAGMENT_SHADER,
         'ps1-present',
       );
 
@@ -566,6 +548,7 @@ export class Ps1Pipeline {
     const affineMapping = options.affineMapping ?? this.defaultAffineMapping;
     const dithering = options.dithering ?? this.defaultDithering;
     const quantize15 = options.quantize15Bit ?? this.defaultQuantize15Bit;
+    const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
     const wireframe = options.wireframe ?? this.defaultWireframe;
     const blendMode = options.blendMode ?? this.defaultBlendMode;
     const drawOrderMode = options.drawOrderMode ?? this.defaultDrawOrderMode;
@@ -671,6 +654,14 @@ export class Ps1Pipeline {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.colorTex);
     this.presentProgram.setInt('u_colorTex', 0);
+    applyPresentCrtUniforms(
+      this.presentProgram,
+      crtFilter,
+      this.internalWidth,
+      this.internalHeight,
+      rect.width,
+      rect.height,
+    );
     gl.bindVertexArray(this.presentVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindVertexArray(null);

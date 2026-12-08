@@ -78,6 +78,12 @@ import {
 } from './frameProfiler';
 import { FreeCamera } from './freecam';
 import {
+  DEFAULT_HD_ASPECT_MODE,
+  type HdAspectMode,
+  computePresentationFramingInto,
+  createPresentationFramingScratch,
+} from './graphicsOptions';
+import {
   type DriveGhostCarAsset,
   type DriveGhostCarRenderInstance,
   type DriveOpponentCarAsset,
@@ -88,7 +94,7 @@ import {
   EMPTY_DRIVE_RENDER_STATS,
   type WebGL2DriveRendererContext,
 } from './driveRenderer';
-import { DEFAULT_PS1_DISPLAY_ASPECT, DEFAULT_PS1_HEIGHT, DEFAULT_PS1_WIDTH } from './ps1Math';
+import { DEFAULT_PS1_HEIGHT, DEFAULT_PS1_WIDTH } from './ps1Math';
 import {
   EMPTY_GPU_RESOURCE_COUNTS,
   GL_NO_ERROR_CODE,
@@ -214,6 +220,8 @@ export interface DriveSessionSnapshot {
   readonly ps1Width: number;
   readonly ps1Height: number;
   readonly ps1Dithering: boolean;
+  readonly crtFilterEnabled: boolean;
+  readonly hdAspectMode: HdAspectMode;
   readonly ps1VertexSnap: boolean;
   readonly ps1AffineMapping: boolean;
   readonly wireframe: boolean;
@@ -261,6 +269,11 @@ export interface DriveSessionOptions {
   readonly externalMuteControl?: boolean;
   readonly gamepadProvider?: GamepadProvider;
   readonly initialMode?: RenderMode;
+  readonly initialPs1Width?: number;
+  readonly initialPs1Height?: number;
+  readonly initialPs1Dithering?: boolean;
+  readonly initialCrtFilterEnabled?: boolean;
+  readonly initialHdAspectMode?: HdAspectMode;
   readonly initialSessionMode?: DriveSessionMode;
   readonly targetLaps?: number;
   readonly countdownSeconds?: number;
@@ -625,6 +638,8 @@ export class DriveSession {
     ps1AffineMapping: boolean;
     ps1Dithering: boolean;
     ps1Quantize15Bit: boolean;
+    crtFilter: boolean;
+    hdAspectMode: HdAspectMode;
     wheelStates: DriveWheelRenderTuple;
     opponents?: readonly DriveOpponentCarRenderInstance[];
     ghost?: DriveGhostCarRenderInstance;
@@ -634,8 +649,11 @@ export class DriveSession {
     ps1AffineMapping: true,
     ps1Dithering: true,
     ps1Quantize15Bit: true,
+    crtFilter: false,
+    hdAspectMode: DEFAULT_HD_ASPECT_MODE,
     wheelStates: createMutableWheelTupleScratch(),
   };
+  private readonly framingScratch = createPresentationFramingScratch();
   private readonly frameProfiler = new FrameProfiler();
   private cachedTrackCourse: ResolvedTrackCourse | null = null;
   private cachedAiTrackProfile: AiTrackProfile | null = null;
@@ -668,9 +686,11 @@ export class DriveSession {
 
   private colorSlotIndex = 0;
   private renderMode: RenderMode;
-  private ps1Width = DEFAULT_PS1_WIDTH;
-  private ps1Height = DEFAULT_PS1_HEIGHT;
-  private ps1Dithering = true;
+  private ps1Width: number;
+  private ps1Height: number;
+  private ps1Dithering: boolean;
+  private crtFilterEnabled: boolean;
+  private hdAspectMode: HdAspectMode;
   private ps1VertexSnap = true;
   private ps1AffineMapping = true;
   private wireframe = false;
@@ -773,6 +793,11 @@ export class DriveSession {
       ...(options.gamepadProvider !== undefined ? { gamepadProvider: options.gamepadProvider } : {}),
     });
     this.renderMode = options.initialMode ?? 'hd';
+    this.ps1Width = options.initialPs1Width ?? DEFAULT_PS1_WIDTH;
+    this.ps1Height = options.initialPs1Height ?? DEFAULT_PS1_HEIGHT;
+    this.ps1Dithering = options.initialPs1Dithering ?? true;
+    this.crtFilterEnabled = options.initialCrtFilterEnabled ?? false;
+    this.hdAspectMode = options.initialHdAspectMode ?? DEFAULT_HD_ASPECT_MODE;
     this.sessionMode = options.initialSessionMode ?? 'free-drive';
     this.targetLaps = options.targetLaps ?? DEFAULT_RACE_TARGET_LAPS;
     this.countdownSeconds = options.countdownSeconds ?? DEFAULT_RACE_COUNTDOWN_SECONDS;
@@ -1510,7 +1535,27 @@ export class DriveSession {
       return;
     }
     this.ps1Dithering = enabled;
+    this.renderCurrentFrame();
     this.emitStateChange();
+  }
+
+  public setCrtFilterEnabled(enabled: boolean): void {
+    if (this.disposed || this.crtFilterEnabled === enabled) {
+      return;
+    }
+    this.crtFilterEnabled = enabled;
+    this.renderCurrentFrame();
+    this.emitStateChange();
+  }
+
+  public setHdAspectMode(mode: HdAspectMode): void {
+    if (this.disposed || this.hdAspectMode === mode) {
+      return;
+    }
+    this.hdAspectMode = mode;
+    this.renderCurrentFrame();
+    this.emitStateChange();
+    this.emitDebugStats();
   }
 
   public setPs1VertexSnap(enabled: boolean): void {
@@ -2012,9 +2057,17 @@ export class DriveSession {
     const safeW = Math.max(1, width);
     const safeH = Math.max(1, height);
 
-    const aspect = this.renderMode === 'ps1' ? DEFAULT_PS1_DISPLAY_ASPECT : safeW / safeH;
-    this.camera.setAspect(aspect);
-    this.freeCamera.setAspect(aspect);
+    const framing = computePresentationFramingInto(
+      this.framingScratch,
+      safeW,
+      safeH,
+      this.renderMode,
+      this.ps1Width,
+      this.ps1Height,
+      this.hdAspectMode,
+    );
+    this.camera.setAspect(framing.cameraAspect);
+    this.freeCamera.setAspect(framing.cameraAspect);
 
     let wheelStates: DriveWheelRenderTuple;
     if (wheelStatesOverride !== undefined) {
@@ -2036,6 +2089,8 @@ export class DriveSession {
     this.renderOptionsScratch.ps1AffineMapping = this.ps1AffineMapping;
     this.renderOptionsScratch.ps1Dithering = this.ps1Dithering;
     this.renderOptionsScratch.ps1Quantize15Bit = this.ps1Dithering;
+    this.renderOptionsScratch.crtFilter = this.crtFilterEnabled;
+    this.renderOptionsScratch.hdAspectMode = this.hdAspectMode;
     this.renderOptionsScratch.wheelStates = wheelStates;
     if (opponents !== undefined) {
       this.renderOptionsScratch.opponents = opponents;
@@ -2152,6 +2207,8 @@ export class DriveSession {
       ps1Width: this.ps1Width,
       ps1Height: this.ps1Height,
       ps1Dithering: this.ps1Dithering,
+      crtFilterEnabled: this.crtFilterEnabled,
+      hdAspectMode: this.hdAspectMode,
       ps1VertexSnap: this.ps1VertexSnap,
       ps1AffineMapping: this.ps1AffineMapping,
       wireframe: this.wireframe,
@@ -2421,6 +2478,8 @@ export class DriveSession {
       initialMode: this.renderMode,
       ps1InternalWidth: this.ps1Width,
       ps1InternalHeight: this.ps1Height,
+      crtFilter: this.crtFilterEnabled,
+      hdAspectMode: this.hdAspectMode,
     });
     return this.renderer;
   }
