@@ -704,6 +704,7 @@ export class CarViewerSession {
       wireframe: this.wireframe,
       crtFilter: this.crtFilterEnabled,
       hdAspectMode: this.hdAspectMode,
+      hdAnisotropy: this.resolvedHdQuality.anisotropy,
       ps1: {
         dithering: this.ps1Dithering,
         quantize15Bit: this.ps1Dithering,
@@ -946,6 +947,7 @@ export class CarViewerSession {
     this.renderer = this.rendererFactory(this.gl, {
       initialMode: this.renderMode,
       drawOrderMode: this.ps1OrderingTable ? 'ordering-table-experimental' : 'zbuffer',
+      hdAnisotropy: this.resolvedHdQuality.anisotropy,
       ps1: {
         internalWidth: this.ps1Width,
         internalHeight: this.ps1Height,

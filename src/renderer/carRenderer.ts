@@ -3,6 +3,7 @@ import type { OrbitCamera } from './camera';
 import type { DrawOrderMode, OrderingTableOptions } from './drawOrder';
 import type { HdAspectMode } from './graphicsOptions';
 import {
+  HD_DEFAULT_MAX_ANISOTROPY,
   HdCarTextureArray,
   HdPipeline,
   type HdPipelineOptions,
@@ -37,6 +38,7 @@ export interface CarRendererOptions {
   readonly initialMode?: RenderMode;
   readonly drawOrderMode?: DrawOrderMode;
   readonly orderingTable?: OrderingTableOptions;
+  readonly hdAnisotropy?: number;
   readonly ps1?: Ps1PipelineOptions;
   readonly hd?: HdPipelineOptions;
 }
@@ -66,6 +68,7 @@ export class CarRenderer {
   private ps1Texture: IndexedTextureHandle | null = null;
   private hdTexture: HdCarTextureArray | null = null;
   private hdTextureDirty = false;
+  private hdAnisotropy: number;
   private disposed = false;
 
   public constructor(gl: WebGL2CarRendererContext, options: CarRendererOptions = {}) {
@@ -73,6 +76,7 @@ export class CarRenderer {
     this.mode = options.initialMode ?? 'hd';
     this.drawOrderMode = options.drawOrderMode ?? options.ps1?.drawOrderMode ?? 'zbuffer';
     this.orderingTable = options.orderingTable ?? options.ps1?.orderingTable;
+    this.hdAnisotropy = options.hdAnisotropy ?? HD_DEFAULT_MAX_ANISOTROPY;
 
     let ps1: Ps1Pipeline | null = null;
     let hd: HdPipeline | null = null;
@@ -166,6 +170,7 @@ export class CarRenderer {
             carModel.texture.source,
             colorSlotIndex,
             carModel.texture.emptyEntryFallback,
+            this.hdAnisotropy,
           );
         }
       }
@@ -238,6 +243,7 @@ export class CarRenderer {
         binding.source,
         this.colorSlotIndex,
         binding.emptyEntryFallback,
+        this.hdAnisotropy,
       );
       this.hdTextureDirty = false;
       return;
@@ -254,6 +260,18 @@ export class CarRenderer {
     this.ps1Pipeline.setInternalResolution(width, height);
   }
 
+  public setHdAnisotropy(requestedLevel: number): void {
+    if (this.disposed || this.hdAnisotropy === requestedLevel) {
+      return;
+    }
+    this.hdAnisotropy = requestedLevel;
+    this.hdTexture?.setAnisotropy(requestedLevel);
+  }
+
+  public getHdTextureArray(): HdCarTextureArray | null {
+    return this.hdTexture;
+  }
+
   public render(
     camera: OrbitCamera,
     viewportWidth: number,
@@ -262,6 +280,7 @@ export class CarRenderer {
       readonly wireframe?: boolean;
       readonly crtFilter?: boolean;
       readonly hdAspectMode?: HdAspectMode;
+      readonly hdAnisotropy?: number;
       readonly ps1?: Ps1RenderOptions;
       readonly hd?: HdRenderOptions;
     } = {},
@@ -306,6 +325,10 @@ export class CarRenderer {
         ps1RenderOptions,
       );
       return;
+    }
+
+    if (options.hdAnisotropy !== undefined && options.hdAnisotropy !== this.hdAnisotropy) {
+      this.setHdAnisotropy(options.hdAnisotropy);
     }
 
     if (this.carModel?.texture !== null && this.carModel?.texture !== undefined) {

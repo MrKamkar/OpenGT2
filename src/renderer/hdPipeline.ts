@@ -27,6 +27,7 @@ import {
   computePresentationFramingInto,
   createPresentationFramingScratch,
 } from './graphicsOptions';
+import { applyTextureAnisotropy } from './hdQuality';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { ShaderProgram, type WebGL2ShaderContext } from './shaderProgram';
 import { type GpuResourceCounts, addResourceCounts } from './types';
@@ -36,11 +37,6 @@ export const HD_TEXTURE_ARRAY_HEIGHT = CDP_HEIGHT;
 export const HD_TEXTURE_ARRAY_LAYERS = CDP_PALETTES_PER_COLOR;
 export const HD_DEFAULT_MAX_ANISOTROPY = 8;
 
-interface AnisotropicExtension {
-  readonly TEXTURE_MAX_ANISOTROPY_EXT: number;
-  readonly MAX_TEXTURE_MAX_ANISOTROPY_EXT: number;
-}
-
 /**
  * Minimal WebGL2 context contract required by `HdCarTextureArray` and `HdPipeline`.
  */
@@ -48,6 +44,7 @@ export interface WebGL2HdContext extends WebGL2ShaderContext, WebGL2MeshContext 
   readonly TEXTURE_2D: number;
   readonly TEXTURE_2D_ARRAY: number;
   readonly TEXTURE0: number;
+  readonly TEXTURE2?: number;
   readonly TEXTURE_MIN_FILTER: number;
   readonly TEXTURE_MAG_FILTER: number;
   readonly TEXTURE_WRAP_S: number;
@@ -70,9 +67,11 @@ export interface WebGL2HdContext extends WebGL2ShaderContext, WebGL2MeshContext 
   readonly DEPTH_TEST: number;
   readonly LEQUAL: number;
   readonly BLEND: number;
+  readonly SAMPLE_ALPHA_TO_COVERAGE?: number;
   readonly COLOR_BUFFER_BIT: number;
   readonly DEPTH_BUFFER_BIT: number;
   readonly MAX_SAMPLES: number;
+  readonly MAX_ARRAY_TEXTURE_LAYERS?: number;
 
   createTexture(): WebGLTexture | null;
   deleteTexture(texture: WebGLTexture | null): void;
@@ -202,35 +201,9 @@ export function prepareHdPaletteArrayData(
   return output;
 }
 
-function queryAnisotropicExtension(gl: WebGL2HdContext): AnisotropicExtension | null {
-  const ext =
-    gl.getExtension('EXT_texture_filter_anisotropic') ??
-    gl.getExtension('MOZ_EXT_texture_filter_anisotropic') ??
-    gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
-
-  if (
-    ext !== null &&
-    typeof ext === 'object' &&
-    'TEXTURE_MAX_ANISOTROPY_EXT' in ext &&
-    'MAX_TEXTURE_MAX_ANISOTROPY_EXT' in ext
-  ) {
-    const candidate = ext as Partial<AnisotropicExtension>;
-    if (
-      typeof candidate.TEXTURE_MAX_ANISOTROPY_EXT === 'number' &&
-      typeof candidate.MAX_TEXTURE_MAX_ANISOTROPY_EXT === 'number'
-    ) {
-      return {
-        TEXTURE_MAX_ANISOTROPY_EXT: candidate.TEXTURE_MAX_ANISOTROPY_EXT,
-        MAX_TEXTURE_MAX_ANISOTROPY_EXT: candidate.MAX_TEXTURE_MAX_ANISOTROPY_EXT,
-      };
-    }
-  }
-  return null;
-}
-
 /**
  * `256 × 224 × 16` `RGBA8` `TEXTURE_2D_ARRAY` with mipmaps (`LINEAR_MIPMAP_LINEAR`),
- * `CLAMP_TO_EDGE` wrapping, and optional anisotropic filtering (`M7.5`).
+ * `CLAMP_TO_EDGE` wrapping, and per-context cached anisotropic filtering (`M7.5` / `M13.2`).
  */
 export class HdCarTextureArray {
   public readonly texture: WebGLTexture;
@@ -240,6 +213,7 @@ export class HdCarTextureArray {
   public readonly anisotropicFilteringApplied: boolean;
 
   private readonly gl: WebGL2HdContext;
+  private appliedAnisotropy: number;
   private disposed = false;
 
   public constructor(
@@ -247,6 +221,7 @@ export class HdCarTextureArray {
     cdp: CdpTexture,
     colorSlotIndex = 0,
     emptyEntryFallback = 0x0000,
+    maxAnisotropy = HD_DEFAULT_MAX_ANISOTROPY,
   ) {
     this.gl = gl;
     this.width = cdp.width;
@@ -261,7 +236,7 @@ export class HdCarTextureArray {
 
     const prevRaw: unknown = gl.getParameter(gl.UNPACK_ALIGNMENT);
     const prevAlign = typeof prevRaw === 'number' && Number.isFinite(prevRaw) ? prevRaw : 4;
-    let anisoApplied = false;
+    let appliedAniso: number;
 
     try {
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -271,19 +246,7 @@ export class HdCarTextureArray {
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
-      const anisoExt = queryAnisotropicExtension(gl);
-      if (anisoExt !== null) {
-        const maxRaw: unknown = gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-        const maxAniso = typeof maxRaw === 'number' && Number.isFinite(maxRaw) ? maxRaw : 1;
-        if (maxAniso > 1) {
-          gl.texParameterf(
-            gl.TEXTURE_2D_ARRAY,
-            anisoExt.TEXTURE_MAX_ANISOTROPY_EXT,
-            Math.min(HD_DEFAULT_MAX_ANISOTROPY, maxAniso),
-          );
-          anisoApplied = true;
-        }
-      }
+      appliedAniso = applyTextureAnisotropy(gl, gl.TEXTURE_2D_ARRAY, maxAnisotropy);
 
       gl.texImage3D(
         gl.TEXTURE_2D_ARRAY,
@@ -307,7 +270,27 @@ export class HdCarTextureArray {
     }
 
     this.texture = texture;
-    this.anisotropicFilteringApplied = anisoApplied;
+    this.appliedAnisotropy = appliedAniso;
+    this.anisotropicFilteringApplied = appliedAniso > 1;
+  }
+
+  public getAppliedAnisotropy(): number {
+    return this.appliedAnisotropy;
+  }
+
+  /**
+   * Updates `TEXTURE_MAX_ANISOTROPY_EXT` live on the existing car `TEXTURE_2D_ARRAY`
+   * without re-uploading pixels or recompiling shaders (`M13.2`).
+   */
+  public setAnisotropy(requestedLevel: number): number {
+    if (this.disposed) {
+      return 1;
+    }
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texture);
+    this.appliedAnisotropy = applyTextureAnisotropy(gl, gl.TEXTURE_2D_ARRAY, requestedLevel);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    return this.appliedAnisotropy;
   }
 
   public isDisposed(): boolean {

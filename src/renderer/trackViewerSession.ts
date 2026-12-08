@@ -576,6 +576,9 @@ export class TrackViewerSession {
       hdAspectMode: this.hdAspectMode,
       hdRenderScale: this.resolvedHdQuality.maxRenderScale,
       msaaSamples: this.resolvedHdQuality.msaaSamples,
+      hdAnisotropy: this.resolvedHdQuality.anisotropy,
+      alphaToCoverage: this.resolvedHdQuality.alphaToCoverage,
+      trackMicroBump: this.resolvedHdQuality.trackMicroBump,
     });
 
     const polledError = renderer.pollGlError();
@@ -803,6 +806,7 @@ export class TrackViewerSession {
       initialMode: this.renderMode,
       msaa: this.resolvedHdQuality.msaaSamples >= 2,
       maxSamples: Math.max(1, this.resolvedHdQuality.msaaSamples),
+      hdAnisotropy: this.resolvedHdQuality.anisotropy,
       ps1InternalWidth: this.ps1Width,
       ps1InternalHeight: this.ps1Height,
       crtFilter: this.crtFilterEnabled,

@@ -665,6 +665,9 @@ export class DriveSession {
     hdAspectMode: HdAspectMode;
     hdRenderScale: number;
     msaaSamples: number;
+    hdAnisotropy: number;
+    alphaToCoverage: boolean;
+    trackMicroBump: boolean;
     wheelStates: DriveWheelRenderTuple;
     opponents?: readonly DriveOpponentCarRenderInstance[];
     ghost?: DriveGhostCarRenderInstance;
@@ -678,6 +681,9 @@ export class DriveSession {
     hdAspectMode: DEFAULT_HD_ASPECT_MODE,
     hdRenderScale: 1,
     msaaSamples: 4,
+    hdAnisotropy: 8,
+    alphaToCoverage: true,
+    trackMicroBump: true,
     wheelStates: createMutableWheelTupleScratch(),
   };
   private readonly framingScratch = createPresentationFramingScratch();
@@ -2198,6 +2204,9 @@ export class DriveSession {
     this.renderOptionsScratch.hdAspectMode = this.hdAspectMode;
     this.renderOptionsScratch.hdRenderScale = this.dynamicScaler.getRenderScale();
     this.renderOptionsScratch.msaaSamples = this.effectiveHdQualityScratch.msaaSamples;
+    this.renderOptionsScratch.hdAnisotropy = this.effectiveHdQualityScratch.anisotropy;
+    this.renderOptionsScratch.alphaToCoverage = this.effectiveHdQualityScratch.alphaToCoverage;
+    this.renderOptionsScratch.trackMicroBump = this.effectiveHdQualityScratch.trackMicroBump;
     this.renderOptionsScratch.wheelStates = wheelStates;
     if (opponents !== undefined) {
       this.renderOptionsScratch.opponents = opponents;
@@ -2598,6 +2607,9 @@ export class DriveSession {
     }
     this.renderer = this.rendererFactory(this.gl, {
       initialMode: this.renderMode,
+      msaa: this.resolvedHdQuality.msaaSamples >= 2,
+      maxSamples: Math.max(1, this.resolvedHdQuality.msaaSamples),
+      hdAnisotropy: this.resolvedHdQuality.anisotropy,
       ps1InternalWidth: this.ps1Width,
       ps1InternalHeight: this.ps1Height,
       crtFilter: this.crtFilterEnabled,

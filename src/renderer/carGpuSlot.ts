@@ -1,7 +1,8 @@
 import type { CarModel } from '../formats/car';
 import { type IndexedImage, decodeIndexedImageToRgba } from '../formats/ps1';
 import type { RenderMode } from './carRenderer';
-import { HdCarTextureArray } from './hdPipeline';
+import { HD_DEFAULT_MAX_ANISOTROPY, HdCarTextureArray } from './hdPipeline';
+import { applyTextureAnisotropy } from './hdQuality';
 import { type IndexedTextureHandle, uploadIndexedTexture } from './indexedTexture';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { CarRenderMesh } from './mesh';
@@ -30,6 +31,7 @@ export interface CarGpuSlotGlContext {
   readonly TEXTURE_WRAP_S: number;
   readonly TEXTURE_WRAP_T: number;
   readonly LINEAR: number;
+  readonly LINEAR_MIPMAP_LINEAR?: number;
   readonly CLAMP_TO_EDGE: number;
   readonly UNPACK_ALIGNMENT: number;
   readonly RGBA8: number;
@@ -39,6 +41,10 @@ export interface CarGpuSlotGlContext {
   deleteTexture(texture: WebGLTexture | null): void;
   bindTexture(target: number, texture: WebGLTexture | null): void;
   texParameteri(target: number, pname: number, param: number): void;
+  texParameterf?(target: number, pname: number, param: number): void;
+  generateMipmap?(target: number): void;
+  getExtension?(extensionName: string): unknown;
+  getParameter?(pname: number): unknown;
   pixelStorei(pname: number, param: number): void;
   texImage3D(
     target: number,
@@ -59,6 +65,7 @@ export interface CreateCarGpuSlotOptions {
   readonly colorSlotIndex?: number;
   readonly enableDistanceLod?: boolean;
   readonly wheelFallbackTexture?: IndexedImage | null;
+  readonly hdAnisotropy?: number;
 }
 
 /**
@@ -91,6 +98,7 @@ export function computeCarVisualBottomY(carModel: CarModel, lodIndex = 0): numbe
 function createWheelFallbackHdTexture(
   gl: CarGpuSlotGlContext,
   image: IndexedImage,
+  maxAnisotropy: number,
 ): WebGLTexture {
   const rgba = decodeIndexedImageToRgba(image, 0, {
     transparencyMode: 'transparent-zero',
@@ -99,12 +107,19 @@ function createWheelFallbackHdTexture(
   if (tex === null) {
     throw new Error('Failed to create fallback wheel HD texture array.');
   }
+  const canMipmap =
+    typeof gl.generateMipmap === 'function' && typeof gl.LINEAR_MIPMAP_LINEAR === 'number';
   try {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(
+      gl.TEXTURE_2D_ARRAY,
+      gl.TEXTURE_MIN_FILTER,
+      canMipmap ? gl.LINEAR_MIPMAP_LINEAR! : gl.LINEAR,
+    );
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    applyTextureAnisotropy(gl, gl.TEXTURE_2D_ARRAY, maxAnisotropy);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage3D(
       gl.TEXTURE_2D_ARRAY,
@@ -118,6 +133,9 @@ function createWheelFallbackHdTexture(
       gl.UNSIGNED_BYTE,
       rgba.rgba,
     );
+    if (canMipmap) {
+      gl.generateMipmap!(gl.TEXTURE_2D_ARRAY);
+    }
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     return tex;
   } catch (error) {
@@ -150,6 +168,7 @@ export class CarGpuSlot<
   private readonly gl: TGl;
   private readonly lodMeshes: readonly (CarRenderMesh | null)[];
   private colorSlotIndex: number;
+  private hdAnisotropy: number;
   private hdTex: HdCarTextureArray | null;
   private hdTexDirty: boolean;
   private wheelFallbackImage: IndexedImage | null;
@@ -168,6 +187,7 @@ export class CarGpuSlot<
     this.carModel = carModel;
     const lodIndex = options.lodIndex ?? 0;
     const colorSlotIndex = options.colorSlotIndex ?? carModel.texture?.colorSlotIndex ?? 0;
+    const hdAnisotropy = options.hdAnisotropy ?? HD_DEFAULT_MAX_ANISOTROPY;
 
     if (carModel.texture !== null) {
       getPaletteRowOffsetForSlot(colorSlotIndex, carModel.texture.source.colorCount);
@@ -230,6 +250,7 @@ export class CarGpuSlot<
             carModel.texture.source,
             colorSlotIndex,
             carModel.texture.emptyEntryFallback,
+            hdAnisotropy,
           );
         }
       }
@@ -240,7 +261,7 @@ export class CarGpuSlot<
           transparencyMode: 'transparent-zero',
         });
         if (currentMode === 'hd') {
-          wheelFallbackHdTex = createWheelFallbackHdTexture(gl, fallbackImg);
+          wheelFallbackHdTex = createWheelFallbackHdTexture(gl, fallbackImg, hdAnisotropy);
         }
       }
     } catch (error) {
@@ -260,6 +281,7 @@ export class CarGpuSlot<
 
     this.primaryLodIndex = lodIndex;
     this.colorSlotIndex = colorSlotIndex;
+    this.hdAnisotropy = hdAnisotropy;
     this.visualBottomY = computeCarVisualBottomY(carModel, lodIndex);
     this.wheelArchMaxUpJounce = computeWheelArchMaxUpJounce(carModel, lodIndex);
     this.lodMeshes = lodMeshes;
@@ -326,6 +348,7 @@ export class CarGpuSlot<
         binding.source,
         this.colorSlotIndex,
         binding.emptyEntryFallback,
+        this.hdAnisotropy,
       );
       this.hdTexDirty = false;
       return this.hdTex;
@@ -349,7 +372,7 @@ export class CarGpuSlot<
           transparencyMode: 'transparent-zero',
         });
         if (currentMode === 'hd') {
-          nextHdTex = createWheelFallbackHdTexture(this.gl, image);
+          nextHdTex = createWheelFallbackHdTexture(this.gl, image, this.hdAnisotropy);
         }
       }
     } catch (error) {
@@ -383,10 +406,27 @@ export class CarGpuSlot<
       if (this.wheelFallbackHdTex !== null) {
         this.gl.deleteTexture(this.wheelFallbackHdTex);
       }
-      this.wheelFallbackHdTex = createWheelFallbackHdTexture(this.gl, this.wheelFallbackImage);
+      this.wheelFallbackHdTex = createWheelFallbackHdTexture(
+        this.gl,
+        this.wheelFallbackImage,
+        this.hdAnisotropy,
+      );
       this.wheelFallbackHdTexDirty = false;
     }
     return this.wheelFallbackHdTex;
+  }
+
+  public setHdAnisotropy(requestedLevel: number): void {
+    if (this.disposed) {
+      return;
+    }
+    this.hdAnisotropy = requestedLevel;
+    this.hdTex?.setAnisotropy(requestedLevel);
+    if (this.wheelFallbackHdTex !== null) {
+      this.gl.bindTexture(this.gl.TEXTURE_2D_ARRAY, this.wheelFallbackHdTex);
+      applyTextureAnisotropy(this.gl, this.gl.TEXTURE_2D_ARRAY, requestedLevel);
+      this.gl.bindTexture(this.gl.TEXTURE_2D_ARRAY, null);
+    }
   }
 
   public getResourceCounts(): GpuResourceCounts {

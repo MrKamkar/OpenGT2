@@ -9,6 +9,10 @@ import {
   type TrackRenderLayer,
   type TrackTextureAtlas,
 } from '../formats/track';
+import {
+  GL_MAX_ARRAY_TEXTURE_LAYERS,
+  applyTextureAnisotropy,
+} from './hdQuality';
 import { type WebGL2MeshContext, applyPolygonOffset, clearPolygonOffset } from './mesh';
 import type { GpuResourceCounts } from './types';
 
@@ -35,13 +39,19 @@ export interface WebGL2TrackMeshContext extends WebGL2MeshContext {
   readonly TEXTURE_WRAP_S: number;
   readonly TEXTURE_WRAP_T: number;
   readonly NEAREST: number;
+  readonly LINEAR?: number;
+  readonly LINEAR_MIPMAP_LINEAR?: number;
   readonly CLAMP_TO_EDGE: number;
   readonly UNPACK_ALIGNMENT: number;
+  readonly MAX_ARRAY_TEXTURE_LAYERS?: number;
 
   createTexture(): WebGLTexture | null;
   deleteTexture(texture: WebGLTexture | null): void;
   bindTexture(target: number, texture: WebGLTexture | null): void;
   texParameteri(target: number, pname: number, param: number): void;
+  texParameterf?(target: number, pname: number, param: number): void;
+  generateMipmap?(target: number): void;
+  getExtension?(extensionName: string): unknown;
   pixelStorei(pname: number, param: number): void;
   getParameter(pname: number): unknown;
   texImage2D(
@@ -85,14 +95,20 @@ export interface TrackSegmentDrawMeta {
   readonly wireDoubleSidedIndexCount: number;
 }
 
+export interface TrackHdTexturePair {
+  readonly pageIndex: number;
+  readonly paletteIndex: number;
+}
+
 export interface TrackMeshBufferData {
   readonly vertexCount: number;
   readonly triangleCount: number;
   readonly positionsFloat32: Float32Array;
   readonly uvsUint8: Uint8Array;
   readonly colorsUint8: Uint8Array;
-  /** Interleaved `uvec3`: `[pageIndex, paletteIndex, isTextured]`. */
+  /** Interleaved `uvec4`: `[pageIndex, paletteIndex, isTextured, hdLayerIndex]`. */
   readonly materialsUint16: Uint16Array;
+  readonly hdTexturePairs: readonly TrackHdTexturePair[];
   readonly indicesUint32: Uint32Array;
   readonly wireframeIndicesUint32: Uint32Array;
   readonly segmentDraws: readonly TrackSegmentDrawMeta[];
@@ -163,7 +179,9 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
   const positionsFloat32 = new Float32Array(totalVertices * 3);
   const uvsUint8 = new Uint8Array(totalVertices * 2);
   const colorsUint8 = new Uint8Array(totalVertices * 3);
-  const materialsUint16 = new Uint16Array(totalVertices * 3);
+  const materialsUint16 = new Uint16Array(totalVertices * 4);
+  const hdTexturePairs: TrackHdTexturePair[] = [];
+  const hdPairIndexByKey = new Map<number, number>();
 
   const partVertexBases = new Uint32Array(track.render.length);
   let vertCursor = 0;
@@ -178,10 +196,24 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
     const pageIdx = part.textured && part.texturePageIndex !== null ? part.texturePageIndex : 0;
     const isTextured = part.textured ? 1 : 0;
     for (let vi = 0; vi < part.vertexCount; vi += 1) {
-      const matBase = (vertCursor + vi) * 3;
+      const palIdx = part.paletteIndices[vi] ?? 0;
+      let hdLayerIdx = 0;
+      if (isTextured === 1) {
+        const pairKey = (pageIdx << 16) | (palIdx & 0xffff);
+        const existingLayer = hdPairIndexByKey.get(pairKey);
+        if (existingLayer !== undefined) {
+          hdLayerIdx = existingLayer;
+        } else {
+          hdLayerIdx = hdTexturePairs.length;
+          hdPairIndexByKey.set(pairKey, hdLayerIdx);
+          hdTexturePairs.push({ pageIndex: pageIdx, paletteIndex: palIdx });
+        }
+      }
+      const matBase = (vertCursor + vi) * 4;
       materialsUint16[matBase] = pageIdx;
-      materialsUint16[matBase + 1] = part.paletteIndices[vi] ?? 0;
+      materialsUint16[matBase + 1] = palIdx;
       materialsUint16[matBase + 2] = isTextured;
+      materialsUint16[matBase + 3] = hdLayerIdx;
     }
 
     vertCursor += part.vertexCount;
@@ -324,6 +356,7 @@ export function buildTrackMeshData(track: TrackModel): TrackMeshBufferData {
     uvsUint8,
     colorsUint8,
     materialsUint16,
+    hdTexturePairs,
     indicesUint32,
     wireframeIndicesUint32,
     segmentDraws,
@@ -451,31 +484,193 @@ export function prepareTrackTextureAtlasData(
 }
 
 /**
- * Shared GPU texture atlas (`R8` `TEXTURE_2D_ARRAY` + `16×M RGBA8` CLUT texture) used by both
- * HD Remaster (4-tap shader-side bilinear) and PS1 (`NEAREST` indexed lookup) without re-uploads.
+ * Pure CPU preparation of HD `RGBA8` `TEXTURE_2D_ARRAY` layers (`256 × 256 × pairs.length`)
+ * decoded strictly from original `.trp` pages and CLUTs (`M13.2`).
+ *
+ * Applies 1-pass transparent-edge RGB dilation (copying average RGB of opaque 4-neighbors into
+ * adjacent `alpha === 0` texels while preserving `alpha = 0`) so hardware mipmaps and MSAA
+ * `SAMPLE_ALPHA_TO_COVERAGE` cutouts never bleed dark black halos.
+ */
+export function prepareHdTrackTextureArrayData(
+  atlas: TrackTextureAtlas | null,
+  pairs: readonly TrackHdTexturePair[],
+): Uint8Array {
+  const width = TRP_PAGE_WIDTH_PX_4BPP;
+  const height = TRP_PAGE_HEIGHT;
+  const pixelCount = width * height;
+  const layerByteSize = pixelCount * 4;
+  if (atlas === null || pairs.length === 0) {
+    return new Uint8Array(0);
+  }
+
+  const output = new Uint8Array(layerByteSize * pairs.length);
+  const palRgba = new Uint8Array(TRP_CLUT_4BPP_COLORS * 4);
+
+  for (let li = 0; li < pairs.length; li += 1) {
+    const pair = pairs[li]!;
+    const page = atlas.pages[pair.pageIndex];
+    const pal = atlas.palettes[pair.paletteIndex];
+    if (page === undefined || pal === undefined) {
+      continue;
+    }
+
+    for (let ci = 0; ci < TRP_CLUT_4BPP_COLORS; ci += 1) {
+      const rgba = ps1Color15ToRgba(pal.colors[ci] ?? 0x0000, {
+        transparencyMode: 'transparent-zero',
+      });
+      const base = ci * 4;
+      palRgba[base] = rgba.r;
+      palRgba[base + 1] = rgba.g;
+      palRgba[base + 2] = rgba.b;
+      palRgba[base + 3] = rgba.a;
+    }
+
+    const layerBase = li * layerByteSize;
+    const indices = page.indices;
+    let hasTransparent = false;
+    for (let p = 0; p < pixelCount; p += 1) {
+      const ci = (indices[p] ?? 0) & 0x0f;
+      const src = ci * 4;
+      const dst = layerBase + p * 4;
+      const a = palRgba[src + 3]!;
+      output[dst] = palRgba[src]!;
+      output[dst + 1] = palRgba[src + 1]!;
+      output[dst + 2] = palRgba[src + 2]!;
+      output[dst + 3] = a;
+      if (a === 0) {
+        hasTransparent = true;
+      }
+    }
+
+    // Transparent-edge RGB dilation prevents dark fringes under mipmapping & alpha-to-coverage.
+    if (hasTransparent) {
+      for (let y = 0; y < height; y += 1) {
+        const rowBase = y * width;
+        for (let x = 0; x < width; x += 1) {
+          const dst = layerBase + (rowBase + x) * 4;
+          if (output[dst + 3] !== 0) {
+            continue;
+          }
+          let rSum = 0;
+          let gSum = 0;
+          let bSum = 0;
+          let count = 0;
+
+          if (x > 0) {
+            const n = dst - 4;
+            if (output[n + 3]! > 0) {
+              rSum += output[n]!;
+              gSum += output[n + 1]!;
+              bSum += output[n + 2]!;
+              count += 1;
+            }
+          }
+          if (x + 1 < width) {
+            const n = dst + 4;
+            if (output[n + 3]! > 0) {
+              rSum += output[n]!;
+              gSum += output[n + 1]!;
+              bSum += output[n + 2]!;
+              count += 1;
+            }
+          }
+          if (y > 0) {
+            const n = dst - width * 4;
+            if (output[n + 3]! > 0) {
+              rSum += output[n]!;
+              gSum += output[n + 1]!;
+              bSum += output[n + 2]!;
+              count += 1;
+            }
+          }
+          if (y + 1 < height) {
+            const n = dst + width * 4;
+            if (output[n + 3]! > 0) {
+              rSum += output[n]!;
+              gSum += output[n + 1]!;
+              bSum += output[n + 2]!;
+              count += 1;
+            }
+          }
+
+          if (count > 0) {
+            output[dst] = Math.round(rSum / count);
+            output[dst + 1] = Math.round(gSum / count);
+            output[dst + 2] = Math.round(bSum / count);
+          }
+        }
+      }
+    }
+  }
+
+  return output;
+}
+
+export interface TrackTextureGpuAtlasOptions {
+  readonly hdTexturePairs?: readonly TrackHdTexturePair[];
+  readonly anisotropy?: number;
+}
+
+/**
+ * Shared GPU texture atlas providing:
+ * - PS1 `NEAREST` indexed `R8` `TEXTURE_2D_ARRAY` (`pageArrayTex`) + `16×M RGBA8` CLUT (`paletteTex`),
+ *   strictly untouched by anisotropic or linear filtering.
+ * - Optional HD mipmapped + anisotropic `RGBA8` `TEXTURE_2D_ARRAY` (`hdRgbaArrayTex`, `M13.2`) decoded
+ *   directly from original `.trp` pages and CLUTs for unique `(page, palette)` pairs.
  */
 export class TrackTextureGpuAtlas {
   public readonly pageArrayTex: WebGLTexture;
   public readonly paletteTex: WebGLTexture;
+  public readonly hdRgbaArrayTex: WebGLTexture | null;
   public readonly pageCount: number;
   public readonly paletteCount: number;
+  public readonly hdLayerCount: number;
   public readonly hasTextureData: boolean;
+  public readonly hasHdRgbaArray: boolean;
 
   private readonly gl: WebGL2TrackMeshContext;
+  private appliedAnisotropy = 1;
   private disposed = false;
 
-  public constructor(gl: WebGL2TrackMeshContext, atlas: TrackTextureAtlas | null) {
+  public constructor(
+    gl: WebGL2TrackMeshContext,
+    atlas: TrackTextureAtlas | null,
+    options: TrackTextureGpuAtlasOptions = {},
+  ) {
     this.gl = gl;
     const cpu = prepareTrackTextureAtlasData(atlas);
     this.pageCount = cpu.pageCount;
     this.paletteCount = cpu.paletteCount;
     this.hasTextureData = cpu.hasTextureData;
 
+    const pairs = options.hdTexturePairs ?? [];
+    const maxLayersRaw: unknown = gl.getParameter(
+      gl.MAX_ARRAY_TEXTURE_LAYERS ?? GL_MAX_ARRAY_TEXTURE_LAYERS,
+    );
+    const maxArrayLayers =
+      typeof maxLayersRaw === 'number' && Number.isFinite(maxLayersRaw) && maxLayersRaw >= 1
+        ? Math.floor(maxLayersRaw)
+        : 256;
+
+    const shouldBuildHdArray =
+      cpu.hasTextureData &&
+      pairs.length > 0 &&
+      pairs.length <= maxArrayLayers &&
+      typeof gl.generateMipmap === 'function' &&
+      typeof gl.LINEAR_MIPMAP_LINEAR === 'number' &&
+      typeof gl.LINEAR === 'number';
+
     const pageArrayTex = gl.createTexture();
     const paletteTex = gl.createTexture();
-    if (pageArrayTex === null || paletteTex === null) {
+    const hdRgbaArrayTex = shouldBuildHdArray ? gl.createTexture() : null;
+    if (
+      pageArrayTex === null ||
+      paletteTex === null ||
+      (shouldBuildHdArray && hdRgbaArrayTex === null)
+    ) {
       if (pageArrayTex !== null) gl.deleteTexture(pageArrayTex);
       if (paletteTex !== null) gl.deleteTexture(paletteTex);
+      if (hdRgbaArrayTex !== null) gl.deleteTexture(hdRgbaArrayTex);
       throw new Error('Failed to create WebGL2 textures for TrackTextureGpuAtlas.');
     }
 
@@ -485,6 +680,7 @@ export class TrackTextureGpuAtlas {
     try {
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
+      // PS1 NEAREST indexed textures — never touched by linear filtering or anisotropy.
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, pageArrayTex);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -519,9 +715,39 @@ export class TrackTextureGpuAtlas {
         gl.UNSIGNED_BYTE,
         cpu.paletteRgba8,
       );
+
+      if (hdRgbaArrayTex !== null) {
+        const hdRgbaBytes = prepareHdTrackTextureArrayData(atlas, pairs);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdRgbaArrayTex);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR!);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR!);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        this.appliedAnisotropy = applyTextureAnisotropy(
+          gl,
+          gl.TEXTURE_2D_ARRAY,
+          options.anisotropy ?? 8,
+        );
+        gl.texImage3D(
+          gl.TEXTURE_2D_ARRAY,
+          0,
+          gl.RGBA8,
+          cpu.pageWidth,
+          cpu.pageHeight,
+          pairs.length,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          hdRgbaBytes,
+        );
+        gl.generateMipmap!(gl.TEXTURE_2D_ARRAY);
+      }
     } catch (error) {
       gl.deleteTexture(pageArrayTex);
       gl.deleteTexture(paletteTex);
+      if (hdRgbaArrayTex !== null) {
+        gl.deleteTexture(hdRgbaArrayTex);
+      }
       throw error;
     } finally {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
@@ -531,6 +757,28 @@ export class TrackTextureGpuAtlas {
 
     this.pageArrayTex = pageArrayTex;
     this.paletteTex = paletteTex;
+    this.hdRgbaArrayTex = hdRgbaArrayTex;
+    this.hdLayerCount = hdRgbaArrayTex !== null ? pairs.length : 0;
+    this.hasHdRgbaArray = hdRgbaArrayTex !== null;
+  }
+
+  public getAppliedAnisotropy(): number {
+    return this.appliedAnisotropy;
+  }
+
+  /**
+   * Updates `TEXTURE_MAX_ANISOTROPY_EXT` live on the HD mipmapped track array without
+   * re-uploading texture data or touching PS1 `NEAREST` indexed textures (`M13.2`).
+   */
+  public setAnisotropy(requestedLevel: number): number {
+    if (this.disposed || this.hdRgbaArrayTex === null) {
+      return 1;
+    }
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.hdRgbaArrayTex);
+    this.appliedAnisotropy = applyTextureAnisotropy(gl, gl.TEXTURE_2D_ARRAY, requestedLevel);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    return this.appliedAnisotropy;
   }
 
   public isDisposed(): boolean {
@@ -542,7 +790,7 @@ export class TrackTextureGpuAtlas {
       programs: 0,
       vaos: 0,
       buffers: 0,
-      textures: this.disposed ? 0 : 2,
+      textures: this.disposed ? 0 : 2 + (this.hdRgbaArrayTex !== null ? 1 : 0),
       framebuffers: 0,
       renderbuffers: 0,
     };
@@ -555,6 +803,9 @@ export class TrackTextureGpuAtlas {
     this.disposed = true;
     this.gl.deleteTexture(this.pageArrayTex);
     this.gl.deleteTexture(this.paletteTex);
+    if (this.hdRgbaArrayTex !== null) {
+      this.gl.deleteTexture(this.hdRgbaArrayTex);
+    }
   }
 }
 
@@ -618,7 +869,7 @@ export class TrackRenderMesh {
 
       this.materialVbo = createBuffer(gl.ARRAY_BUFFER, data.materialsUint16);
       gl.enableVertexAttribArray(TRACK_MESH_ATTR_MATERIAL);
-      gl.vertexAttribIPointer(TRACK_MESH_ATTR_MATERIAL, 3, gl.UNSIGNED_SHORT, 0, 0);
+      gl.vertexAttribIPointer(TRACK_MESH_ATTR_MATERIAL, 4, gl.UNSIGNED_SHORT, 0, 0);
 
       this.indexIbo = createBuffer(gl.ELEMENT_ARRAY_BUFFER, data.indicesUint32);
       this.wireframeIbo = createBuffer(gl.ELEMENT_ARRAY_BUFFER, data.wireframeIndicesUint32);

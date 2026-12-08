@@ -189,16 +189,26 @@ export {
   TRACK_OVERLAY_POLYGON_OFFSET_FACTOR,
   TRACK_OVERLAY_POLYGON_OFFSET_UNITS,
   type TrackDrawRange,
+  type TrackHdTexturePair,
   type TrackMeshBufferData,
   TrackRenderMesh,
   type TrackSegmentDrawMeta,
   type TrackTextureAtlasCpuData,
   TrackTextureGpuAtlas,
+  type TrackTextureGpuAtlasOptions,
   type WebGL2TrackMeshContext,
   buildTrackMeshData,
   coalesceVisibleDrawRanges,
+  prepareHdTrackTextureArrayData,
   prepareTrackTextureAtlasData,
 } from './trackMesh';
+export {
+  HD_TRACK_DEFAULT_LIGHT_DIR,
+  HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH,
+  HD_TRACK_DEFAULT_MIP_BIAS,
+  HD_TRACK_FRAGMENT_SHADER,
+  HD_TRACK_VERTEX_SHADER,
+} from './hdTrackShader';
 export {
   EMPTY_TRACK_RENDER_STATS,
   type TrackRenderOptions,

@@ -23,6 +23,15 @@ import {
   computePresentationFramingInto,
   createPresentationFramingScratch,
 } from './graphicsOptions';
+import { HD_DEFAULT_MAX_ANISOTROPY } from './hdPipeline';
+import { GL_SAMPLE_ALPHA_TO_COVERAGE } from './hdQuality';
+import {
+  HD_TRACK_DEFAULT_LIGHT_DIR,
+  HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH,
+  HD_TRACK_DEFAULT_MIP_BIAS,
+  HD_TRACK_FRAGMENT_SHADER,
+  HD_TRACK_VERTEX_SHADER,
+} from './hdTrackShader';
 import { PS1_FIXED_POINT_SCALE } from './math';
 import { CarRenderMesh } from './mesh';
 import {
@@ -122,6 +131,7 @@ export interface DriveRendererOptions {
   readonly initialMode?: RenderMode;
   readonly msaa?: boolean;
   readonly maxSamples?: number;
+  readonly hdAnisotropy?: number;
   readonly ps1InternalWidth?: number;
   readonly ps1InternalHeight?: number;
   readonly ps1DisplayAspect?: number;
@@ -136,91 +146,6 @@ export interface DriveRenderOptions extends TrackRenderOptions {
   readonly opponents?: readonly DriveOpponentCarRenderInstance[];
   readonly ghost?: DriveGhostCarRenderInstance;
 }
-
-const HD_TRACK_VERTEX_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-
-layout(location = ${String(TRACK_MESH_ATTR_POSITION)}) in vec3 a_position;
-layout(location = ${String(TRACK_MESH_ATTR_UV)}) in vec2 a_uv;
-layout(location = ${String(TRACK_MESH_ATTR_COLOR)}) in vec3 a_color;
-layout(location = ${String(TRACK_MESH_ATTR_MATERIAL)}) in uvec3 a_material;
-
-uniform mat4 u_viewProj;
-
-out vec2 v_uv;
-out vec3 v_color;
-flat out uvec3 v_material;
-
-void main() {
-  gl_Position = u_viewProj * vec4(a_position, 1.0);
-  v_uv = a_uv;
-  v_color = a_color;
-  v_material = a_material;
-}
-`;
-
-const HD_TRACK_FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2DArray;
-precision highp sampler2D;
-
-uniform sampler2DArray u_pageArrayTex;
-uniform sampler2D u_paletteTex;
-uniform int u_hasTexture;
-
-in vec2 v_uv;
-in vec3 v_color;
-flat in uvec3 v_material;
-
-out vec4 fragColor;
-
-vec4 fetchTrackTexel(ivec2 coord, int pageIdx, int palIdx) {
-  float rawIdx = texelFetch(u_pageArrayTex, ivec3(coord.x, coord.y, pageIdx), 0).r * 255.0;
-  int colorIdx = int(rawIdx + 0.5);
-  return texelFetch(u_paletteTex, ivec2(colorIdx, palIdx), 0);
-}
-
-void main() {
-  vec3 finalRgb = v_color;
-
-  if (v_material.z != 0u && u_hasTexture != 0) {
-    int pageIdx = int(v_material.x);
-    int palIdx = int(v_material.y);
-
-    vec2 tc = clamp(v_uv - vec2(0.5), vec2(0.0), vec2(255.0));
-    ivec2 p0 = ivec2(floor(tc));
-    ivec2 p1 = min(p0 + ivec2(1), ivec2(255));
-    vec2 f = fract(tc);
-
-    vec4 c00 = fetchTrackTexel(p0, pageIdx, palIdx);
-    vec4 c10 = fetchTrackTexel(ivec2(p1.x, p0.y), pageIdx, palIdx);
-    vec4 c01 = fetchTrackTexel(ivec2(p0.x, p1.y), pageIdx, palIdx);
-    vec4 c11 = fetchTrackTexel(p1, pageIdx, palIdx);
-
-    float w00 = (1.0 - f.x) * (1.0 - f.y);
-    float w10 = f.x * (1.0 - f.y);
-    float w01 = (1.0 - f.x) * f.y;
-    float w11 = f.x * f.y;
-
-    float a00 = w00 * c00.a;
-    float a10 = w10 * c10.a;
-    float a01 = w01 * c01.a;
-    float a11 = w11 * c11.a;
-    float alphaSum = a00 + a10 + a01 + a11;
-
-    if (alphaSum < 0.5) {
-      discard;
-    }
-
-    vec3 texRgb = (c00.rgb * a00 + c10.rgb * a10 + c01.rgb * a01 + c11.rgb * a11) / max(alphaSum, 1e-5);
-    finalRgb = clamp(texRgb * (v_color * 2.0), 0.0, 1.0);
-  }
-
-  fragColor = vec4(finalRgb, 1.0);
-}
-`;
 
 const PS1_TRACK_VERTEX_SHADER = `#version 300 es
 precision highp float;
@@ -771,6 +696,7 @@ export class DriveRenderer {
   private mode: RenderMode;
   private readonly msaaRequested: boolean;
   private readonly maxRequestedSamples: number;
+  private hdAnisotropy: number;
   private readonly ps1DisplayAspect: number;
   private readonly defaultCrtFilter: boolean;
   private readonly defaultHdAspectMode: HdAspectMode;
@@ -847,6 +773,7 @@ export class DriveRenderer {
     this.mode = options.initialMode ?? 'hd';
     this.msaaRequested = options.msaa ?? true;
     this.maxRequestedSamples = Math.max(1, Math.floor(options.maxSamples ?? 4));
+    this.hdAnisotropy = options.hdAnisotropy ?? HD_DEFAULT_MAX_ANISOTROPY;
     this.ps1Width = Math.max(1, Math.floor(options.ps1InternalWidth ?? DEFAULT_PS1_WIDTH));
     this.ps1Height = Math.max(1, Math.floor(options.ps1InternalHeight ?? DEFAULT_PS1_HEIGHT));
     this.ps1DisplayAspect = options.ps1DisplayAspect ?? DEFAULT_PS1_DISPLAY_ASPECT;
@@ -957,6 +884,23 @@ export class DriveRenderer {
     return this.lastStats;
   }
 
+  public getTrackAtlas(): TrackTextureGpuAtlas | null {
+    return this.trackAtlas;
+  }
+
+  public setHdAnisotropy(requestedLevel: number): void {
+    if (this.disposed || this.hdAnisotropy === requestedLevel) {
+      return;
+    }
+    this.hdAnisotropy = requestedLevel;
+    this.trackAtlas?.setAnisotropy(requestedLevel);
+    this.carSlot?.setHdAnisotropy(requestedLevel);
+    for (const slot of this.opponentSlots.values()) {
+      slot.setHdAnisotropy(requestedLevel);
+    }
+    this.ghostSlot?.setHdAnisotropy(requestedLevel);
+  }
+
   public setTrack(trackModel: TrackModel): void {
     if (this.disposed) {
       throw new Error('Cannot setTrack on a disposed DriveRenderer.');
@@ -965,7 +909,10 @@ export class DriveRenderer {
     const nextMesh = TrackRenderMesh.fromTrackModel(this.gl, trackModel);
     let nextAtlas: TrackTextureGpuAtlas | null = null;
     try {
-      nextAtlas = new TrackTextureGpuAtlas(this.gl, trackModel.textureAtlas);
+      nextAtlas = new TrackTextureGpuAtlas(this.gl, trackModel.textureAtlas, {
+        hdTexturePairs: nextMesh.data.hdTexturePairs,
+        anisotropy: this.hdAnisotropy,
+      });
     } catch (error) {
       nextMesh.dispose();
       nextAtlas?.dispose();
@@ -992,6 +939,7 @@ export class DriveRenderer {
       colorSlotIndex,
       enableDistanceLod: false,
       wheelFallbackTexture: this.pendingWheelFallbackImage,
+      hdAnisotropy: this.hdAnisotropy,
     });
 
     this.releaseCarResources();
@@ -1032,6 +980,7 @@ export class DriveRenderer {
           colorSlotIndex: opp.colorSlotIndex,
           enableDistanceLod: true,
           wheelFallbackTexture: opp.wheelFallbackTexture ?? null,
+          hdAnisotropy: this.hdAnisotropy,
         });
         nextSlots.set(opp.id, slot);
       }
@@ -1076,6 +1025,7 @@ export class DriveRenderer {
       colorSlotIndex: asset.colorSlotIndex,
       enableDistanceLod: true,
       wheelFallbackTexture: asset.wheelFallbackTexture ?? null,
+      hdAnisotropy: this.hdAnisotropy,
     });
     this.clearGhostCar();
     this.ghostSlot = nextSlot;
@@ -1167,7 +1117,7 @@ export class DriveRenderer {
     );
   }
 
-  private bindTrackAtlas(program: ShaderProgram): void {
+  private bindTrackAtlas(program: ShaderProgram, bindHdRgbaArray: boolean): void {
     const gl = this.gl;
     const atlas = this.trackAtlas!;
     program.setInt('u_hasTexture', atlas.hasTextureData ? 1 : 0);
@@ -1179,6 +1129,17 @@ export class DriveRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, atlas.paletteTex);
     program.setInt('u_paletteTex', 1);
+
+    if (bindHdRgbaArray) {
+      const useHdTexArray = atlas.hasHdRgbaArray && atlas.hdRgbaArrayTex !== null;
+      program.setInt('u_useHdTexArray', useHdTexArray ? 1 : 0);
+      if (useHdTexArray) {
+        const texUnit2 = gl.TEXTURE2 ?? gl.TEXTURE0 + 2;
+        gl.activeTexture(texUnit2);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas.hdRgbaArrayTex);
+        program.setInt('u_hdTrackTexArray', 2);
+      }
+    }
   }
 
   /**
@@ -1519,6 +1480,10 @@ export class DriveRenderer {
     totalSegments: number,
     options: DriveRenderOptions,
   ): DriveRenderStats {
+    if (options.hdAnisotropy !== undefined && options.hdAnisotropy !== this.hdAnisotropy) {
+      this.setHdAnisotropy(options.hdAnisotropy);
+    }
+
     const hdAspectMode = options.hdAspectMode ?? this.defaultHdAspectMode;
     const crtFilter = options.crtFilter ?? this.defaultCrtFilter;
     const framing = computePresentationFramingInto(
@@ -1559,13 +1524,47 @@ export class DriveRenderer {
 
     // Pass 1: Track into shared depth-tested FBO
     if (this.trackMesh !== null && this.trackAtlas !== null) {
+      const useAlphaToCoverage = (options.alphaToCoverage ?? false) && this.hdMsaaFbo !== null;
+      const microBumpEnabled = options.trackMicroBump ?? false;
+      const microBumpStrength = options.microBumpStrength ?? HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH;
+      const mipBias =
+        options.mipBias ??
+        (microBumpEnabled || this.hdAnisotropy > 1 ? HD_TRACK_DEFAULT_MIP_BIAS : 0);
+
       this.hdTrackProgram.use();
       this.hdTrackProgram.setMat4('u_viewProj', viewProj);
-      this.bindTrackAtlas(this.hdTrackProgram);
-      const trackRes = this.trackMesh.drawVisibleSegments(this.visibleMask);
+      this.hdTrackProgram.setInt('u_alphaToCoverage', useAlphaToCoverage ? 1 : 0);
+      this.hdTrackProgram.setInt('u_microBumpEnabled', microBumpEnabled ? 1 : 0);
+      this.hdTrackProgram.setFloat('u_microBumpStrength', microBumpStrength);
+      this.hdTrackProgram.setFloat('u_mipBias', mipBias);
+      this.hdTrackProgram.setVec3('u_cameraPos', camPos[0], camPos[1], camPos[2]);
+      this.hdTrackProgram.setVec3(
+        'u_lightDir',
+        HD_TRACK_DEFAULT_LIGHT_DIR[0],
+        HD_TRACK_DEFAULT_LIGHT_DIR[1],
+        HD_TRACK_DEFAULT_LIGHT_DIR[2],
+      );
+      this.bindTrackAtlas(this.hdTrackProgram, true);
+
+      const sampleAlphaToCoverageCap =
+        gl.SAMPLE_ALPHA_TO_COVERAGE ?? GL_SAMPLE_ALPHA_TO_COVERAGE;
+      if (useAlphaToCoverage) {
+        gl.enable(sampleAlphaToCoverageCap);
+      }
+      let trackRes: { readonly drawCalls: number; readonly renderedTriangles: number };
+      try {
+        trackRes = this.trackMesh.drawVisibleSegments(this.visibleMask);
+      } finally {
+        if (useAlphaToCoverage) {
+          gl.disable(sampleAlphaToCoverageCap);
+        }
+      }
       this.frameDrawCalls += trackRes.drawCalls;
       this.frameRenderedTriangles += trackRes.renderedTriangles;
 
+      const texUnit2 = gl.TEXTURE2 ?? gl.TEXTURE0 + 2;
+      gl.activeTexture(texUnit2);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, null);
       gl.activeTexture(gl.TEXTURE0);
@@ -1750,7 +1749,7 @@ export class DriveRenderer {
       this.ps1TrackProgram.setInt('u_affineMapping', affineMapping ? 1 : 0);
       this.ps1TrackProgram.setInt('u_dithering', dithering ? 1 : 0);
       this.ps1TrackProgram.setInt('u_quantize15', quantize15 ? 1 : 0);
-      this.bindTrackAtlas(this.ps1TrackProgram);
+      this.bindTrackAtlas(this.ps1TrackProgram, false);
 
       const trackRes = this.trackMesh.drawVisibleSegments(this.visibleMask);
       this.frameDrawCalls += trackRes.drawCalls;
