@@ -77,15 +77,28 @@ export {
   type StoredGhostRecord,
 } from './ghostStore';
 export {
+  DEFAULT_TOUCH_CONTROLS_MODE,
   DEFAULT_USER_PREFERENCES,
+  LEGACY_SETTINGS_SCHEMA_VERSION_V1,
+  LEGACY_SETTINGS_STORAGE_KEY_V1,
   LOCAL_HISTORY_STORAGE_KEY,
   LOCAL_SETTINGS_SCHEMA_VERSION,
   LOCAL_SETTINGS_STORAGE_KEY,
   LocalStore,
+  createDefaultUserPreferences,
   createMemoryKeyValueStorage,
+  migrateAndParseSettingsJson,
   parseUserPreferencesJson,
+  serializeUserPreferencesJson,
   type KeyValueStorageLike,
   type LocalStoreOptions,
+  type SettingsParseResult,
+  type TouchControlsVisibilityMode,
   type UserPreferences,
   type UserPreferencesPatch,
 } from './localStore';
+export {
+  cloneInputBindingsMap,
+  isValidKeyCodeString,
+  sanitizePersistedKeyBindings,
+} from './settingsSchema';

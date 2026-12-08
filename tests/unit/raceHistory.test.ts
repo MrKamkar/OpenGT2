@@ -274,9 +274,11 @@ describe('M10.8 — Versioned User Preferences & LocalStore Persistence', () => 
 
   it('recovers from corrupt settings JSON and gracefully falls back when storage throws or is absent', () => {
     expect(parseUserPreferencesJson('{corrupt')).toEqual(DEFAULT_USER_PREFERENCES);
-    expect(parseUserPreferencesJson(JSON.stringify({ schemaVersion: 2, renderMode: 'ps1' }))).toEqual(
-      DEFAULT_USER_PREFERENCES,
-    );
+    expect(
+      parseUserPreferencesJson(
+        JSON.stringify({ schemaVersion: LOCAL_SETTINGS_SCHEMA_VERSION + 1, renderMode: 'ps1' }),
+      ),
+    ).toEqual(DEFAULT_USER_PREFERENCES);
 
     const clamped = parseUserPreferencesJson(
       JSON.stringify({

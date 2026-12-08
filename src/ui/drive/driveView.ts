@@ -69,6 +69,7 @@ export interface DriveViewMountOptions {
   readonly onSwitchToTrackViewer: () => void;
   readonly onSwitchToInspector: () => void;
   readonly onResetFile: () => void;
+  readonly onResetSettings?: () => void;
 }
 
 export interface DriveViewHandle {
@@ -120,6 +121,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     onSwitchToTrackViewer,
     onSwitchToInspector,
     onResetFile,
+    onResetSettings,
   } = options;
 
   const hud = el('section', 'ogt2-viewer-hud');
@@ -578,6 +580,10 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     audioField.hidden = true;
   }
 
+  const resetSettingsBtn = el('button', 'ogt2-button ogt2-button-subtle', 'Reset Settings to Defaults');
+  resetSettingsBtn.type = 'button';
+  resetSettingsBtn.dataset['testid'] = 'drive-reset-settings-btn';
+
   drawerBody.append(
     openSetupBtn,
     regionRow,
@@ -595,6 +601,7 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
     actionRow,
     audioField,
     dynoSlot,
+    resetSettingsBtn,
     controlsHint,
   );
   drawer.append(drawerHeader, drawerBody);
@@ -1260,6 +1267,25 @@ export function mountDriveView(options: DriveViewMountOptions): DriveViewHandle 
   freeCamCheck.addEventListener('change', () => {
     session.setDebugFreeCam(freeCamCheck.checked);
     refocusCanvas(freeCamCheck);
+  });
+
+  resetSettingsBtn.addEventListener('click', () => {
+    if (onResetSettings !== undefined) {
+      onResetSettings();
+    } else if (localStore !== undefined) {
+      const defaults = localStore.resetPreferencesToDefaults();
+      session.setRenderMode(defaults.renderMode);
+      session.setPs1Resolution(defaults.ps1Width, defaults.ps1Height);
+      session.setPs1Dithering(defaults.ps1Dithering);
+      session.setCrtFilterEnabled(defaults.crtFilterEnabled);
+      session.setHdAspectMode(defaults.hdAspectMode);
+      session.setTransmissionMode(defaults.transmissionMode);
+      session.setAbsEnabled(defaults.absEnabled);
+      session.setGhostEnabled(defaults.ghostEnabled);
+      inputManager.setBindings(defaults.keyBindings);
+      inputManager.releaseAll();
+    }
+    refocusCanvas(resetSettingsBtn);
   });
 
   dynoToggleBtn.addEventListener('click', () => {

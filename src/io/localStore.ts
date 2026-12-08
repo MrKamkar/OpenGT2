@@ -13,13 +13,40 @@ import {
   recordRaceFinish,
   serializeRaceHistoryJson,
 } from '../game/raceHistory';
-import type { TransmissionMode } from '../physics';
-import type { DriveSessionMode, HdAspectMode, RenderMode } from '../renderer';
-import { DEFAULT_HD_ASPECT_MODE } from '../renderer/graphicsOptions';
-import { DEFAULT_PS1_HEIGHT, DEFAULT_PS1_WIDTH } from '../renderer/ps1Math';
+import {
+  DEFAULT_TOUCH_CONTROLS_MODE,
+  DEFAULT_USER_PREFERENCES,
+  LEGACY_SETTINGS_SCHEMA_VERSION_V1,
+  LEGACY_SETTINGS_STORAGE_KEY_V1,
+  LOCAL_SETTINGS_SCHEMA_VERSION,
+  LOCAL_SETTINGS_STORAGE_KEY,
+  type SettingsParseResult,
+  type TouchControlsVisibilityMode,
+  type UserPreferences,
+  type UserPreferencesPatch,
+  createDefaultUserPreferences,
+  migrateAndParseSettingsJson,
+  parseUserPreferencesJson,
+  serializeUserPreferencesJson,
+} from './settingsSchema';
 
-export const LOCAL_SETTINGS_SCHEMA_VERSION = 1;
-export const LOCAL_SETTINGS_STORAGE_KEY = 'opengt2:settings:v1';
+export {
+  DEFAULT_TOUCH_CONTROLS_MODE,
+  DEFAULT_USER_PREFERENCES,
+  LEGACY_SETTINGS_SCHEMA_VERSION_V1,
+  LEGACY_SETTINGS_STORAGE_KEY_V1,
+  LOCAL_SETTINGS_SCHEMA_VERSION,
+  LOCAL_SETTINGS_STORAGE_KEY,
+  createDefaultUserPreferences,
+  migrateAndParseSettingsJson,
+  parseUserPreferencesJson,
+  serializeUserPreferencesJson,
+  type SettingsParseResult,
+  type TouchControlsVisibilityMode,
+  type UserPreferences,
+  type UserPreferencesPatch,
+};
+
 export const LOCAL_HISTORY_STORAGE_KEY = 'opengt2:race-history:v1';
 
 /**
@@ -32,53 +59,10 @@ export interface KeyValueStorageLike {
   removeItem(key: string): void;
 }
 
-export interface UserPreferences {
-  readonly schemaVersion: typeof LOCAL_SETTINGS_SCHEMA_VERSION;
-  readonly renderMode: RenderMode;
-  readonly ps1Width: number;
-  readonly ps1Height: number;
-  readonly ps1Dithering: boolean;
-  readonly crtFilterEnabled: boolean;
-  readonly hdAspectMode: HdAspectMode;
-  readonly audioMasterVolume: number;
-  readonly audioSfxVolume: number;
-  readonly audioMusicVolume: number;
-  readonly audioMuted: boolean;
-  readonly transmissionMode: TransmissionMode;
-  readonly absEnabled: boolean;
-  readonly ghostEnabled: boolean;
-  readonly lastSessionMode: DriveSessionMode;
-  readonly lastCarId: number | null;
-  readonly lastTrackStem: string | null;
-  readonly lastPaintIndex: number;
-}
-
-export type UserPreferencesPatch = Partial<Omit<UserPreferences, 'schemaVersion'>>;
-
-export const DEFAULT_USER_PREFERENCES: UserPreferences = Object.freeze({
-  schemaVersion: LOCAL_SETTINGS_SCHEMA_VERSION,
-  renderMode: 'hd',
-  ps1Width: DEFAULT_PS1_WIDTH,
-  ps1Height: DEFAULT_PS1_HEIGHT,
-  ps1Dithering: true,
-  crtFilterEnabled: false,
-  hdAspectMode: DEFAULT_HD_ASPECT_MODE,
-  audioMasterVolume: 0.85,
-  audioSfxVolume: 1.0,
-  audioMusicVolume: 0.75,
-  audioMuted: false,
-  transmissionMode: 'auto',
-  absEnabled: true,
-  ghostEnabled: true,
-  lastSessionMode: 'free-drive',
-  lastCarId: null,
-  lastTrackStem: null,
-  lastPaintIndex: 0,
-});
-
 export interface LocalStoreOptions {
   readonly storage?: KeyValueStorageLike | null;
   readonly settingsKey?: string;
+  readonly legacySettingsKeyV1?: string;
   readonly historyKey?: string;
 }
 
@@ -117,119 +101,17 @@ function resolveBrowserLocalStorage(): KeyValueStorageLike | null {
   }
 }
 
-function clampUnit(value: unknown, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return fallback;
-  }
-  if (value < 0) return 0;
-  if (value > 1) return 1;
-  return value;
-}
-
-function clampInt(value: unknown, min: number, max: number, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return fallback;
-  }
-  const t = Math.trunc(value);
-  if (t < min) return min;
-  if (t > max) return max;
-  return t;
-}
-
 /**
- * Defensively parses and validates serialized `UserPreferences` JSON.
- * Malformed JSON, mismatched schema versions, or invalid fields fall back cleanly to defaults.
- */
-export function parseUserPreferencesJson(raw: string | null | undefined): UserPreferences {
-  if (typeof raw !== 'string' || raw.trim().length === 0) {
-    return { ...DEFAULT_USER_PREFERENCES };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return { ...DEFAULT_USER_PREFERENCES };
-  }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { ...DEFAULT_USER_PREFERENCES };
-  }
-  const obj = parsed as Record<string, unknown>;
-  if (obj['schemaVersion'] !== LOCAL_SETTINGS_SCHEMA_VERSION) {
-    return { ...DEFAULT_USER_PREFERENCES };
-  }
-
-  const renderMode: RenderMode = obj['renderMode'] === 'ps1' ? 'ps1' : 'hd';
-  const hdAspectMode: HdAspectMode =
-    obj['hdAspectMode'] === 'classic-4-3' ? 'classic-4-3' : DEFAULT_USER_PREFERENCES.hdAspectMode;
-  const transmissionMode: TransmissionMode =
-    obj['transmissionMode'] === 'manual' ? 'manual' : 'auto';
-  const lastSessionMode: DriveSessionMode =
-    obj['lastSessionMode'] === 'race' ||
-    obj['lastSessionMode'] === 'time-trial' ||
-    obj['lastSessionMode'] === 'free-drive'
-      ? obj['lastSessionMode']
-      : DEFAULT_USER_PREFERENCES.lastSessionMode;
-  const lastCarId =
-    typeof obj['lastCarId'] === 'number' &&
-    Number.isInteger(obj['lastCarId']) &&
-    obj['lastCarId'] >= 0
-      ? obj['lastCarId']
-      : null;
-  const lastTrackStem =
-    typeof obj['lastTrackStem'] === 'string' && obj['lastTrackStem'].trim().length > 0
-      ? obj['lastTrackStem'].trim().toLowerCase()
-      : null;
-
-  return {
-    schemaVersion: LOCAL_SETTINGS_SCHEMA_VERSION,
-    renderMode,
-    ps1Width: clampInt(obj['ps1Width'], 64, 1920, DEFAULT_USER_PREFERENCES.ps1Width),
-    ps1Height: clampInt(obj['ps1Height'], 64, 1080, DEFAULT_USER_PREFERENCES.ps1Height),
-    ps1Dithering:
-      typeof obj['ps1Dithering'] === 'boolean'
-        ? obj['ps1Dithering']
-        : DEFAULT_USER_PREFERENCES.ps1Dithering,
-    crtFilterEnabled:
-      typeof obj['crtFilterEnabled'] === 'boolean'
-        ? obj['crtFilterEnabled']
-        : DEFAULT_USER_PREFERENCES.crtFilterEnabled,
-    hdAspectMode,
-    audioMasterVolume: clampUnit(
-      obj['audioMasterVolume'],
-      DEFAULT_USER_PREFERENCES.audioMasterVolume,
-    ),
-    audioSfxVolume: clampUnit(obj['audioSfxVolume'], DEFAULT_USER_PREFERENCES.audioSfxVolume),
-    audioMusicVolume: clampUnit(obj['audioMusicVolume'], DEFAULT_USER_PREFERENCES.audioMusicVolume),
-    audioMuted:
-      typeof obj['audioMuted'] === 'boolean'
-        ? obj['audioMuted']
-        : DEFAULT_USER_PREFERENCES.audioMuted,
-    transmissionMode,
-    absEnabled:
-      typeof obj['absEnabled'] === 'boolean'
-        ? obj['absEnabled']
-        : DEFAULT_USER_PREFERENCES.absEnabled,
-    ghostEnabled:
-      typeof obj['ghostEnabled'] === 'boolean'
-        ? obj['ghostEnabled']
-        : DEFAULT_USER_PREFERENCES.ghostEnabled,
-    lastSessionMode,
-    lastCarId,
-    lastTrackStem,
-    lastPaintIndex: clampInt(obj['lastPaintIndex'], 0, 29, DEFAULT_USER_PREFERENCES.lastPaintIndex),
-  };
-}
-
-/**
- * Versioned local persistence manager for user preferences and per-track lap/race history
- * keyed by `volFingerprint` (`M10.8`). Falls back gracefully to in-memory storage when
- * `localStorage` is unavailable or restricted.
+ * Versioned local persistence manager for user preferences (`v2` with automatic `v1 -> v2`
+ * migration, `M12.3`) and per-track lap/race history keyed by `volFingerprint` (`M10.8`).
+ * Falls back gracefully to in-memory storage when `localStorage` is unavailable or restricted.
  */
 export class LocalStore {
   private readonly primaryStorage: KeyValueStorageLike | null;
   private readonly fallbackStorage = createMemoryKeyValueStorage();
   private useFallback = false;
   private readonly settingsKey: string;
+  private readonly legacySettingsKeyV1: string;
   private readonly historyKey: string;
 
   public constructor(options: LocalStoreOptions = {}) {
@@ -239,6 +121,7 @@ export class LocalStore {
       this.useFallback = true;
     }
     this.settingsKey = options.settingsKey ?? LOCAL_SETTINGS_STORAGE_KEY;
+    this.legacySettingsKeyV1 = options.legacySettingsKeyV1 ?? LEGACY_SETTINGS_STORAGE_KEY_V1;
     this.historyKey = options.historyKey ?? LOCAL_HISTORY_STORAGE_KEY;
   }
 
@@ -278,8 +161,33 @@ export class LocalStore {
     }
   }
 
+  /**
+   * Loads user preferences from `v2` storage, deterministically migrating any legacy `v1`
+   * payload into `v2` (and persisting the upgraded record cleanly) when `v2` is absent.
+   */
   public loadPreferences(): UserPreferences {
-    return parseUserPreferencesJson(this.readRaw(this.settingsKey));
+    const rawV2 = this.readRaw(this.settingsKey);
+    if (rawV2 !== null) {
+      const parsed = migrateAndParseSettingsJson(rawV2);
+      if (parsed.migratedFromVersion !== null) {
+        this.writeRaw(this.settingsKey, serializeUserPreferencesJson(parsed.preferences));
+      }
+      return parsed.preferences;
+    }
+
+    if (this.legacySettingsKeyV1 !== this.settingsKey) {
+      const rawV1 = this.readRaw(this.legacySettingsKeyV1);
+      if (rawV1 !== null) {
+        const parsed = migrateAndParseSettingsJson(rawV1);
+        if (!parsed.fellBackToDefaults) {
+          this.writeRaw(this.settingsKey, serializeUserPreferencesJson(parsed.preferences));
+          this.removeRaw(this.legacySettingsKeyV1);
+        }
+        return parsed.preferences;
+      }
+    }
+
+    return createDefaultUserPreferences();
   }
 
   public savePreferences(patch: UserPreferencesPatch): UserPreferences {
@@ -291,13 +199,27 @@ export class LocalStore {
         schemaVersion: LOCAL_SETTINGS_SCHEMA_VERSION,
       }),
     );
-    this.writeRaw(this.settingsKey, JSON.stringify(merged));
+    this.writeRaw(this.settingsKey, serializeUserPreferencesJson(merged));
+    if (this.legacySettingsKeyV1 !== this.settingsKey) {
+      this.removeRaw(this.legacySettingsKeyV1);
+    }
     return merged;
   }
 
-  public resetPreferences(): UserPreferences {
+  /**
+   * Resets only user preferences back to clean `v2` defaults without touching per-track
+   * lap/race history or saved ghosts (`M12.3`).
+   */
+  public resetPreferencesToDefaults(): UserPreferences {
     this.removeRaw(this.settingsKey);
-    return { ...DEFAULT_USER_PREFERENCES };
+    if (this.legacySettingsKeyV1 !== this.settingsKey) {
+      this.removeRaw(this.legacySettingsKeyV1);
+    }
+    return createDefaultUserPreferences();
+  }
+
+  public resetPreferences(): UserPreferences {
+    return this.resetPreferencesToDefaults();
   }
 
   public loadRaceHistory(): RaceHistoryDatabase {
@@ -341,10 +263,14 @@ export class LocalStore {
   }
 
   /**
-   * Clears both saved user preferences and all lap/race time history (wired into "Clear Data").
+   * Clears both saved user preferences (v2 + legacy v1) and all lap/race time history
+   * (wired into global "Clear Data").
    */
   public clearAll(): void {
     this.removeRaw(this.settingsKey);
+    if (this.legacySettingsKeyV1 !== this.settingsKey) {
+      this.removeRaw(this.legacySettingsKeyV1);
+    }
     this.removeRaw(this.historyKey);
   }
 }

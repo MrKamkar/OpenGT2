@@ -18,6 +18,8 @@ export const FORBIDDEN_MODIFIER_CODES: ReadonlySet<string> = new Set([
   'AltRight',
   'MetaLeft',
   'MetaRight',
+  'OSLeft',
+  'OSRight',
 ]);
 
 /**

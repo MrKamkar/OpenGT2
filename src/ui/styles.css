@@ -342,6 +342,13 @@ body {
   gap: 8px;
 }
 
+.ogt2-storage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .ogt2-storage-hint {
   margin: 0;
   font-size: 0.8rem;

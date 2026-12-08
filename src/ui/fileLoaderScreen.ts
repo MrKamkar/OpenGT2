@@ -62,9 +62,15 @@ export interface FileLoaderScreenOptions {
    */
   readonly onReopenRememberedFile?: () => Promise<void>;
   /**
-   * Optional callback invoked when the user clicks "Clear Data" to purge local cache and saved file handle.
+   * Optional callback invoked when the user clicks "Clear Data" to purge local cache, settings,
+   * race history, ghosts, and saved file handle.
    */
   readonly onClearData?: () => Promise<void>;
+  /**
+   * Optional callback invoked when the user clicks "Reset Settings" to restore default
+   * preferences without wiping race history or ghosts (`M12.3`).
+   */
+  readonly onResetSettings?: () => void;
 }
 
 interface CapabilityRow {
@@ -260,6 +266,15 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   storageHint.className = 'ogt2-storage-hint';
   storageHint.textContent = 'Local cache and remembered file handle (IndexedDB).';
 
+  const storageActions = document.createElement('div');
+  storageActions.className = 'ogt2-storage-actions';
+
+  const resetSettingsButton = document.createElement('button');
+  resetSettingsButton.type = 'button';
+  resetSettingsButton.className = 'ogt2-button ogt2-button-subtle';
+  resetSettingsButton.dataset['testid'] = 'reset-settings-button';
+  resetSettingsButton.textContent = 'Reset Settings';
+
   const clearDataButton = document.createElement('button');
   clearDataButton.type = 'button';
   clearDataButton.className = 'ogt2-button ogt2-button-subtle';
@@ -272,7 +287,8 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   clearDataStatus.setAttribute('aria-live', 'polite');
   clearDataStatus.hidden = true;
 
-  storageRow.append(storageHint, clearDataButton);
+  storageActions.append(resetSettingsButton, clearDataButton);
+  storageRow.append(storageHint, storageActions);
   storageSection.append(storageRow, clearDataStatus);
 
   const archiveContainer = document.createElement('div');
@@ -379,6 +395,11 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
     clearDataStatus.textContent = message;
   };
 
+  const onResetSettingsButtonClick = (): void => {
+    options.onResetSettings?.();
+    setClearDataStatus('Preferences reset to defaults (race history and ghosts preserved).');
+  };
+
   const onClearDataButtonClick = (): void => {
     if (options.onClearData === undefined) {
       setClearDataStatus('Local data cleared.');
@@ -454,6 +475,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
   inspectorDriveBtn.addEventListener('click', onInspectorDriveClick);
   selectButton.addEventListener('click', onSelectButtonClick);
   reopenButton.addEventListener('click', onReopenButtonClick);
+  resetSettingsButton.addEventListener('click', onResetSettingsButtonClick);
   clearDataButton.addEventListener('click', onClearDataButtonClick);
   fileInput.addEventListener('change', onFileInputChange);
   dropzone.addEventListener('dragenter', onDragEnter);
@@ -630,6 +652,7 @@ export function mountFileLoaderScreen(options: FileLoaderScreenOptions): FileLoa
       inspectorDriveBtn.removeEventListener('click', onInspectorDriveClick);
       selectButton.removeEventListener('click', onSelectButtonClick);
       reopenButton.removeEventListener('click', onReopenButtonClick);
+      resetSettingsButton.removeEventListener('click', onResetSettingsButtonClick);
       clearDataButton.removeEventListener('click', onClearDataButtonClick);
       fileInput.removeEventListener('change', onFileInputChange);
       dropzone.removeEventListener('dragenter', onDragEnter);

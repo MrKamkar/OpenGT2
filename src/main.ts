@@ -102,9 +102,13 @@ export function initApp(): void {
   canvas.setAttribute('aria-label', 'OpenGT2 WebGL2 viewport');
   root.append(canvas);
 
-  const inputManager = new InputManager({ initialContext: 'menu' });
   const localStore = new LocalStore();
   const bootPrefs = localStore.loadPreferences();
+  const inputManager = new InputManager({
+    initialContext: 'menu',
+    bindings: bootPrefs.keyBindings,
+  });
+  let suppressAudioPrefSync = false;
   const audioMixer = new AudioMixer({
     initialMasterVolume: bootPrefs.audioMasterVolume,
     initialSfxVolume: bootPrefs.audioSfxVolume,
@@ -112,6 +116,9 @@ export function initApp(): void {
     initialMuted: bootPrefs.audioMuted,
   });
   audioMixer.subscribe((mixSnap) => {
+    if (suppressAudioPrefSync) {
+      return;
+    }
     localStore.savePreferences({
       audioMasterVolume: mixSnap.masterVolume,
       audioSfxVolume: mixSnap.sfxVolume,
@@ -602,6 +609,7 @@ export function initApp(): void {
               setActiveMode('inspector');
             },
             onResetFile: resetLoadedArchive,
+            onResetSettings: resetPreferencesOnly,
           });
           driveSession = dSession;
           driveHandle = driveHandleRef;
@@ -687,6 +695,39 @@ export function initApp(): void {
   });
   const ghostStore = new GhostStore();
 
+  const applyPreferencesLive = (prefs: typeof DEFAULT_USER_PREFERENCES): void => {
+    suppressAudioPrefSync = true;
+    try {
+      audioMixer.setMasterVolume(prefs.audioMasterVolume);
+      audioMixer.setSfxVolume(prefs.audioSfxVolume);
+      audioMixer.setMusicVolume(prefs.audioMusicVolume);
+      audioMixer.setMuted(prefs.audioMuted);
+    } finally {
+      suppressAudioPrefSync = false;
+    }
+    inputManager.setBindings(prefs.keyBindings);
+    inputManager.releaseAll();
+    for (const sessionRef of [carViewerSession, trackViewerSession, driveSession]) {
+      if (sessionRef !== null) {
+        sessionRef.setRenderMode(prefs.renderMode);
+        sessionRef.setPs1Resolution(prefs.ps1Width, prefs.ps1Height);
+        sessionRef.setPs1Dithering(prefs.ps1Dithering);
+        sessionRef.setCrtFilterEnabled(prefs.crtFilterEnabled);
+        sessionRef.setHdAspectMode(prefs.hdAspectMode);
+      }
+    }
+    if (driveSession !== null) {
+      driveSession.setTransmissionMode(prefs.transmissionMode);
+      driveSession.setAbsEnabled(prefs.absEnabled);
+      driveSession.setGhostEnabled(prefs.ghostEnabled);
+    }
+  };
+
+  const resetPreferencesOnly = (): void => {
+    const defaults = localStore.resetPreferencesToDefaults();
+    applyPreferencesLive(defaults);
+  };
+
   const resetLoadedArchive = (): void => {
     selectionGeneration += 1;
     closeVolSession();
@@ -710,27 +751,12 @@ export function initApp(): void {
     onSwitchToDrive(): void {
       setActiveMode('drive');
     },
+    onResetSettings: resetPreferencesOnly,
     async onClearData(): Promise<void> {
       await Promise.all([idbCache.clear(), fileHandleStore.clearHandle(), ghostStore.clear()]);
       await driveSession?.loadGhostRecording(null);
       localStore.clearAll();
-      audioMixer.setMasterVolume(DEFAULT_USER_PREFERENCES.audioMasterVolume);
-      audioMixer.setSfxVolume(DEFAULT_USER_PREFERENCES.audioSfxVolume);
-      audioMixer.setMusicVolume(DEFAULT_USER_PREFERENCES.audioMusicVolume);
-      audioMixer.setMuted(DEFAULT_USER_PREFERENCES.audioMuted);
-      localStore.clearAll();
-      for (const sessionRef of [carViewerSession, trackViewerSession, driveSession]) {
-        if (sessionRef !== null) {
-          sessionRef.setRenderMode(DEFAULT_USER_PREFERENCES.renderMode);
-          sessionRef.setPs1Resolution(
-            DEFAULT_USER_PREFERENCES.ps1Width,
-            DEFAULT_USER_PREFERENCES.ps1Height,
-          );
-          sessionRef.setPs1Dithering(DEFAULT_USER_PREFERENCES.ps1Dithering);
-          sessionRef.setCrtFilterEnabled(DEFAULT_USER_PREFERENCES.crtFilterEnabled);
-          sessionRef.setHdAspectMode(DEFAULT_USER_PREFERENCES.hdAspectMode);
-        }
-      }
+      applyPreferencesLive(DEFAULT_USER_PREFERENCES);
       driveHandle?.refreshTrackRecords();
       screen.setRememberedFile(null);
     },
