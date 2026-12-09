@@ -69,6 +69,19 @@ export class MenuInputController {
     return false;
   }
 
+  private consumeRacePauseShortcutPress(): boolean {
+    const bindings = this.inputManager.getBindings();
+    const racePauseCodes = bindings.race.pause ?? [];
+    const menuBackCodes = bindings.menu.menuBack ?? [];
+    let consumed = false;
+    for (const code of racePauseCodes) {
+      if (!menuBackCodes.includes(code) && this.inputManager.consumeCodePress(code)) {
+        consumed = true;
+      }
+    }
+    return consumed;
+  }
+
   /**
    * Clears latched rising-edge states (and syncs to currently held keys when `syncCurrent` is true
    * so already-held keys cannot immediately fire a fresh edge).
@@ -82,6 +95,7 @@ export class MenuInputController {
       this.prevConfirm = this.inputManager.isActionActive('menuConfirm');
       this.prevBack = this.inputManager.isActionActive('menuBack');
       this.prevPauseKey = this.isRacePauseShortcutPressed();
+      this.inputManager.clearPendingPresses();
       return;
     }
     this.prevUp = false;
@@ -119,14 +133,23 @@ export class MenuInputController {
     const rawBack = this.inputManager.isActionActive('menuBack');
     const rawPauseKey = this.isRacePauseShortcutPressed();
 
+    const latchedUp = this.inputManager.consumeActionPress('menuUp');
+    const latchedDown = this.inputManager.consumeActionPress('menuDown');
+    const latchedLeft = this.inputManager.consumeActionPress('menuLeft');
+    const latchedRight = this.inputManager.consumeActionPress('menuRight');
+    const latchedConfirm = this.inputManager.consumeActionPress('menuConfirm');
+    const latchedBack = this.inputManager.consumeActionPress('menuBack');
+    const latchedPauseKey = this.consumeRacePauseShortcutPress();
+
     const edges: MenuActionEdges = {
-      up: rawUp && !this.prevUp,
-      down: rawDown && !this.prevDown,
-      left: rawLeft && !this.prevLeft,
-      right: rawRight && !this.prevRight,
-      confirm: rawConfirm && !this.prevConfirm,
-      back: rawBack && !this.prevBack,
-      pauseKey: rawPauseKey && !this.prevPauseKey,
+      up: (rawUp && !this.prevUp) || (latchedUp && (!this.prevUp || !rawUp)),
+      down: (rawDown && !this.prevDown) || (latchedDown && (!this.prevDown || !rawDown)),
+      left: (rawLeft && !this.prevLeft) || (latchedLeft && (!this.prevLeft || !rawLeft)),
+      right: (rawRight && !this.prevRight) || (latchedRight && (!this.prevRight || !rawRight)),
+      confirm: (rawConfirm && !this.prevConfirm) || (latchedConfirm && (!this.prevConfirm || !rawConfirm)),
+      back: (rawBack && !this.prevBack) || (latchedBack && (!this.prevBack || !rawBack)),
+      pauseKey:
+        (rawPauseKey && !this.prevPauseKey) || (latchedPauseKey && (!this.prevPauseKey || !rawPauseKey)),
     };
 
     this.prevUp = rawUp;

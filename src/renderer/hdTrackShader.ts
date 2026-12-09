@@ -302,7 +302,7 @@ void main() {
     finalRgb = clamp(texRgb * (v_color * 2.0), 0.0, 1.0);
 
     // Shader-derived asphalt, road-line, and kerb micro-texture strictly from original .trp texels.
-    if (u_microBumpEnabled != 0 && outAlpha > 0.92) {
+    if (u_microBumpEnabled != 0 && u_microBumpStrength > 0.0 && outAlpha > 0.92) {
       vec3 dp1 = dFdx(v_worldPos);
       vec3 dp2 = dFdy(v_worldPos);
       vec3 geomCross = cross(dp1, dp2);

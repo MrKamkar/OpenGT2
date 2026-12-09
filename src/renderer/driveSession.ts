@@ -870,6 +870,7 @@ export class DriveSession {
     this.muted = options.audioMixer?.isMuted() ?? false;
     this.controlsAdapter = new DriveControlAdapter({
       inputManager: options.inputManager,
+      consumeMute: !this.externalMuteControl,
       ...(options.gamepadProvider !== undefined ? { gamepadProvider: options.gamepadProvider } : {}),
     });
     this.renderMode = options.initialMode ?? 'hd';
@@ -1962,7 +1963,8 @@ export class DriveSession {
 
     if (this.debugMode) {
       const keyFDown = this.inputManager.isCodePressed('KeyF');
-      if (keyFDown && !this.prevDebugFreeCamKeyDown) {
+      const keyFLatched = this.inputManager.consumeCodePress('KeyF');
+      if ((keyFDown && !this.prevDebugFreeCamKeyDown) || (keyFLatched && (!this.prevDebugFreeCamKeyDown || !keyFDown))) {
         this.toggleDebugFreeCam();
       }
       this.prevDebugFreeCamKeyDown = keyFDown;

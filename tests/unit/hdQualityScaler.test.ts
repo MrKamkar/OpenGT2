@@ -17,6 +17,7 @@ import {
   DynamicQualityScaler,
   FrameProfiler,
   GlContext,
+  GL_RENDERER,
   type GlCanvasTarget,
   type HdHardwareCapabilities,
   MOBILE_ECO_MAX_DPR,
@@ -26,6 +27,7 @@ import {
   createMutableResolvedHdQualityScratch,
   createPresentationFramingScratch,
   invalidateGlCapabilityCache,
+  isSoftwareWebGlRendererString,
   probeHdHardwareCapabilities,
   resolveHdQualityConfig,
   sanitizeHdQualitySettings,
@@ -33,6 +35,7 @@ import {
 
 const DESKTOP_HIGH_CAPS: HdHardwareCapabilities = {
   isMobile: false,
+  isSoftwareRenderer: false,
   hasCoarsePointer: false,
   hasFinePointer: true,
   maxTouchPoints: 0,
@@ -46,6 +49,7 @@ const DESKTOP_HIGH_CAPS: HdHardwareCapabilities = {
 
 const MOBILE_PHONE_CAPS: HdHardwareCapabilities = {
   isMobile: true,
+  isSoftwareRenderer: false,
   hasCoarsePointer: true,
   hasFinePointer: false,
   maxTouchPoints: 5,
@@ -59,6 +63,7 @@ const MOBILE_PHONE_CAPS: HdHardwareCapabilities = {
 
 const LEGACY_DESKTOP_CAPS: HdHardwareCapabilities = {
   isMobile: false,
+  isSoftwareRenderer: false,
   hasCoarsePointer: false,
   hasFinePointer: true,
   maxTouchPoints: 0,
@@ -468,5 +473,143 @@ describe('M13.1 — Hardware Profiling, Quality Presets, Settings v3 & Dynamic S
     );
     expect(ps1Framed.renderTargetWidth).toBe(320);
     expect(ps1Framed.renderTargetHeight).toBe(240);
+  });
+
+  it('detects software WebGL rasterizers via gl.RENDERER and WEBGL_debug_renderer_info and auto-profiles them to mobile-eco', () => {
+    expect(
+      isSoftwareWebGlRendererString(
+        'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+      ),
+    ).toBe(true);
+    expect(isSoftwareWebGlRendererString('llvmpipe (LLVM 15.0.7, 256 bits)')).toBe(true);
+    expect(
+      isSoftwareWebGlRendererString(
+        'ANGLE (Microsoft, Microsoft Basic Render Driver Direct3D11 vs_5_0 ps_5_0, D3D11)',
+      ),
+    ).toBe(true);
+    expect(isSoftwareWebGlRendererString('Apple Software Renderer')).toBe(true);
+    expect(isSoftwareWebGlRendererString('ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11)')).toBe(
+      false,
+    );
+    expect(isSoftwareWebGlRendererString(null)).toBe(false);
+    expect(isSoftwareWebGlRendererString('')).toBe(false);
+
+    const desktopWin = {
+      devicePixelRatio: 2,
+      matchMedia: (q: string) => ({ matches: q === '(pointer: fine)' }),
+    };
+    const desktopNav = { maxTouchPoints: 0 };
+
+    // Case 1: Masked gl.RENDERER ("WebKit WebGL") with SwiftShader exposed via WEBGL_debug_renderer_info
+    const swiftShaderGl = {
+      RENDERER: GL_RENDERER,
+      MAX_SAMPLES: 0x8d57,
+      MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+      getExtension(name: string): unknown {
+        if (name === 'EXT_texture_filter_anisotropic') {
+          return { TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff };
+        }
+        if (name === 'EXT_color_buffer_float') return {};
+        if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 };
+        return null;
+      },
+      getParameter(pname: number): unknown {
+        if (pname === GL_RENDERER) return 'WebKit WebGL';
+        if (pname === 0x9246) {
+          return 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)';
+        }
+        if (pname === 0x84ff) return 16;
+        if (pname === 0x8d57) return 4;
+        if (pname === 0x88ff) return 2048;
+        return null;
+      },
+    };
+
+    const swiftCaps = probeHdHardwareCapabilities({
+      gl: swiftShaderGl,
+      targetWindow: desktopWin,
+      targetNavigator: desktopNav,
+    });
+    expect(swiftCaps.isMobile).toBe(false);
+    expect(swiftCaps.isSoftwareRenderer).toBe(true);
+
+    const swiftAuto = resolveHdQualityConfig(DEFAULT_HD_QUALITY_SETTINGS, swiftCaps);
+    expect(swiftAuto.profileId).toBe('mobile-eco');
+    expect(swiftAuto.msaaSamples).toBe(0);
+    expect(swiftAuto.alphaToCoverage).toBe(false);
+    expect(swiftAuto.trackMicroBump).toBe(false);
+    expect(swiftAuto.anisotropy).toBe(2);
+    expect(swiftAuto.reflectionMode).toBe('gradient');
+    expect(swiftAuto.ssao).toBe(false);
+    expect(swiftAuto.bloom).toBe(false);
+    expect(swiftAuto.hdr).toBe(false);
+    expect(swiftAuto.dynamicResolution).toBe(true);
+    expect(swiftAuto.effectiveDpr).toBe(MOBILE_ECO_MAX_DPR);
+
+    // Explicit user override/preset still respected even on software rasterizer
+    const swiftHigh = resolveHdQualityConfig({ preset: 'high', overrides: {} }, swiftCaps);
+    expect(swiftHigh.profileId).toBe('high');
+    expect(swiftHigh.msaaSamples).toBe(4);
+    expect(swiftHigh.trackMicroBump).toBe(true);
+
+    // Case 2: Direct gl.RENDERER software detection when WEBGL_debug_renderer_info is unavailable
+    const llvmpipeGl = {
+      RENDERER: GL_RENDERER,
+      MAX_SAMPLES: 0x8d57,
+      MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+      getExtension(name: string): unknown {
+        if (name === 'EXT_texture_filter_anisotropic') {
+          return { TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff };
+        }
+        if (name === 'EXT_color_buffer_float') return {};
+        return null;
+      },
+      getParameter(pname: number): unknown {
+        if (pname === GL_RENDERER) return 'llvmpipe (LLVM 15.0.7, 256 bits)';
+        if (pname === 0x84ff) return 16;
+        if (pname === 0x8d57) return 4;
+        if (pname === 0x88ff) return 2048;
+        return null;
+      },
+    };
+    const llvmpipeCaps = probeHdHardwareCapabilities({
+      gl: llvmpipeGl,
+      targetWindow: desktopWin,
+      targetNavigator: desktopNav,
+    });
+    expect(llvmpipeCaps.isSoftwareRenderer).toBe(true);
+    expect(resolveHdQualityConfig(DEFAULT_HD_QUALITY_SETTINGS, llvmpipeCaps).profileId).toBe(
+      'mobile-eco',
+    );
+
+    // Case 3: Hardware desktop GPU remains classified as 'high'
+    const hardwareGl = {
+      RENDERER: GL_RENDERER,
+      MAX_SAMPLES: 0x8d57,
+      MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+      getExtension(name: string): unknown {
+        if (name === 'EXT_texture_filter_anisotropic') {
+          return { TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff };
+        }
+        if (name === 'EXT_color_buffer_float') return {};
+        if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 };
+        return null;
+      },
+      getParameter(pname: number): unknown {
+        if (pname === GL_RENDERER) return 'WebKit WebGL';
+        if (pname === 0x9246) return 'ANGLE (AMD, AMD Radeon RX 7800 XT Direct3D11)';
+        if (pname === 0x84ff) return 16;
+        if (pname === 0x8d57) return 8;
+        if (pname === 0x88ff) return 2048;
+        return null;
+      },
+    };
+    const hwCaps = probeHdHardwareCapabilities({
+      gl: hardwareGl,
+      targetWindow: desktopWin,
+      targetNavigator: desktopNav,
+    });
+    expect(hwCaps.isSoftwareRenderer).toBe(false);
+    expect(resolveHdQualityConfig(DEFAULT_HD_QUALITY_SETTINGS, hwCaps).profileId).toBe('high');
   });
 });

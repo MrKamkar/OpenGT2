@@ -237,12 +237,11 @@ export class CarRenderer {
 
     getPaletteRowOffsetForSlot(colorSlotIndex, this.carModel.texture.source.colorCount);
     this.colorSlotIndex = colorSlotIndex;
+    this.hdTextureDirty = true;
+    this.hdMaterialMaskDirty = true;
 
     if (this.mode === 'hd') {
       this.syncHdTextureSlot();
-    } else {
-      this.hdTextureDirty = true;
-      this.hdMaterialMaskDirty = true;
     }
   }
 

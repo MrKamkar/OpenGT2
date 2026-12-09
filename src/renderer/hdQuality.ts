@@ -37,12 +37,28 @@ export const HIGH_MAX_DPR = 2.0;
 export const ULTRA_MAX_DPR = 2.5;
 
 /** Standard WebGL2 enum constants for structural mocks that may omit optional fields. */
+export const GL_RENDERER = 0x1f01;
 export const GL_MAX_SAMPLES = 0x8d57;
 export const GL_MAX_ARRAY_TEXTURE_LAYERS = 0x88ff;
 export const GL_SAMPLE_ALPHA_TO_COVERAGE = 0x809e;
 
+const SOFTWARE_RENDERER_PATTERN =
+  /(?:swiftshader|llvmpipe|softpipe|lavapipe|microsoft basic render driver|\bsoftware\b)/i;
+
+/**
+ * Pure classifier identifying CPU-only software WebGL rasterizers (e.g. SwiftShader, llvmpipe,
+ * Microsoft Basic Render Driver, generic Software renderers).
+ */
+export function isSoftwareWebGlRendererString(renderer: string | null | undefined): boolean {
+  if (typeof renderer !== 'string' || renderer.length === 0) {
+    return false;
+  }
+  return SOFTWARE_RENDERER_PATTERN.test(renderer);
+}
+
 export interface HdHardwareCapabilities {
   readonly isMobile: boolean;
+  readonly isSoftwareRenderer: boolean;
   readonly hasCoarsePointer: boolean;
   readonly hasFinePointer: boolean;
   readonly maxTouchPoints: number;
@@ -56,6 +72,7 @@ export interface HdHardwareCapabilities {
 
 export const DEFAULT_DESKTOP_CAPABILITIES: HdHardwareCapabilities = Object.freeze({
   isMobile: false,
+  isSoftwareRenderer: false,
   hasCoarsePointer: false,
   hasFinePointer: true,
   maxTouchPoints: 0,
@@ -507,12 +524,14 @@ export function sanitizeHdQualitySettings(raw: unknown): HdQualitySettings {
 
 /**
  * Pure automatic hardware profile resolver for `preset === 'auto'`:
- * - Mobile / touch-primary devices -> `'mobile-eco'` (caps DPR at `1.5×`, disables MSAA/SSAO/cubemap/bloom/motion-blur).
+ * - Mobile / touch-primary devices and CPU software rasterizers (SwiftShader, llvmpipe,
+ *   Microsoft Basic Render Driver, Software) -> `'mobile-eco'` (caps DPR at `1.5×`, disables
+ *   MSAA/A2C/micro-bump/cubemap/SSAO/bloom/motion-blur).
  * - Capable desktop GPUs (`MAX_SAMPLES >= 4`, `RGBA16F`, anisotropy `>= 8×`) -> `'high'`.
  * - Constrained desktop GPUs (missing `RGBA16F`, `MAX_SAMPLES < 4`, or no anisotropy) -> `'balanced'`.
  */
 export function resolveAutoHdProfile(caps: HdHardwareCapabilities): ResolvedHdQualityProfileId {
-  if (caps.isMobile) {
+  if (caps.isMobile || caps.isSoftwareRenderer) {
     return 'mobile-eco';
   }
   if (
@@ -580,8 +599,12 @@ export function resolveHdQualityConfig(
     Number.isFinite(caps.rawDevicePixelRatio) && caps.rawDevicePixelRatio > 0
       ? caps.rawDevicePixelRatio
       : 1;
-  // On mobile devices, always cap DPR at MOBILE_ECO_MAX_DPR in auto mode; explicit presets use their template cap.
-  const maxDpr = caps.isMobile && settings.preset === 'auto' ? MOBILE_ECO_MAX_DPR : base.maxDpr;
+  // On mobile devices or software rasterizers, always cap DPR at MOBILE_ECO_MAX_DPR in auto mode;
+  // explicit presets use their template cap.
+  const maxDpr =
+    (caps.isMobile || caps.isSoftwareRenderer) && settings.preset === 'auto'
+      ? MOBILE_ECO_MAX_DPR
+      : base.maxDpr;
   const effectiveDpr = Math.min(rawDpr, maxDpr);
 
   const requestedMsaaSamples =
@@ -592,8 +615,11 @@ export function resolveHdQualityConfig(
         : base.msaaSamples;
   const msaaSamples = clampSamplesToCaps(requestedMsaaSamples, caps);
 
-  // Explicit 'low' preset targets 2× anisotropy; 'mobile-eco' auto targets 4× (clamped to GPU max).
-  const defaultAniso = settings.preset === 'low' ? 2 : base.anisotropy;
+  // Explicit 'low' preset and software-renderer 'auto' target 2× anisotropy; mobile 'auto' targets 4×.
+  const defaultAniso =
+    settings.preset === 'low' || (settings.preset === 'auto' && caps.isSoftwareRenderer)
+      ? 2
+      : base.anisotropy;
   const anisotropy = clampAnisotropyToCaps(ov.anisotropy ?? defaultAniso, caps);
 
   // SAMPLE_ALPHA_TO_COVERAGE requires an active MSAA framebuffer (>= 2 samples).
@@ -698,6 +724,7 @@ const UNSUPPORTED_ANISO_INFO: AnisotropicExtensionInfo = Object.freeze({
 });
 
 export interface WebGL2CapabilityProbeContext {
+  readonly RENDERER?: number;
   readonly MAX_SAMPLES?: number;
   readonly MAX_ARRAY_TEXTURE_LAYERS?: number;
   getParameter?(pname: number): unknown;
@@ -711,8 +738,10 @@ interface CachedGlExtensions {
   readonly supportsColorBufferFloat: boolean;
   readonly maxSamples: number;
   readonly maxArrayTextureLayers: number;
+  readonly isSoftwareRenderer: boolean;
 }
 
+const glAnisoCache = new WeakMap<object, AnisotropicExtensionInfo>();
 const glExtensionCache = new WeakMap<object, CachedGlExtensions>();
 
 function probeAnisotropicExtensionRaw(gl: WebGL2CapabilityProbeContext): AnisotropicExtensionInfo {
@@ -759,15 +788,57 @@ function probeAnisotropicExtensionRaw(gl: WebGL2CapabilityProbeContext): Anisotr
   return UNSUPPORTED_ANISO_INFO;
 }
 
+function getOrProbeAnisotropicExtension(gl: WebGL2CapabilityProbeContext): AnisotropicExtensionInfo {
+  const existing = glAnisoCache.get(gl as object);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const aniso = probeAnisotropicExtensionRaw(gl);
+  glAnisoCache.set(gl as object, aniso);
+  return aniso;
+}
+
+function probeIsSoftwareRendererRaw(gl: WebGL2CapabilityProbeContext): boolean {
+  if (typeof gl.getParameter !== 'function') {
+    return false;
+  }
+
+  const rawRenderer: unknown = gl.getParameter(gl.RENDERER ?? GL_RENDERER);
+  if (typeof rawRenderer === 'string' && isSoftwareWebGlRendererString(rawRenderer)) {
+    return true;
+  }
+
+  if (typeof gl.getExtension === 'function') {
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+    if (
+      debugInfo !== null &&
+      typeof debugInfo === 'object' &&
+      'UNMASKED_RENDERER_WEBGL' in debugInfo
+    ) {
+      const unmaskedParam = (debugInfo as { UNMASKED_RENDERER_WEBGL?: unknown })
+        .UNMASKED_RENDERER_WEBGL;
+      if (typeof unmaskedParam === 'number') {
+        const rawUnmasked: unknown = gl.getParameter(unmaskedParam);
+        if (typeof rawUnmasked === 'string' && isSoftwareWebGlRendererString(rawUnmasked)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 function getOrProbeGlExtensions(gl: WebGL2CapabilityProbeContext): CachedGlExtensions {
   const existing = glExtensionCache.get(gl as object);
   if (existing !== undefined) {
     return existing;
   }
 
-  const aniso = probeAnisotropicExtensionRaw(gl);
+  const aniso = getOrProbeAnisotropicExtension(gl);
   const supportsColorBufferFloat =
     typeof gl.getExtension === 'function' ? gl.getExtension('EXT_color_buffer_float') !== null : false;
+  const isSoftwareRenderer = probeIsSoftwareRendererRaw(gl);
 
   let maxSamples = 0;
   let maxArrayTextureLayers = 256;
@@ -789,6 +860,7 @@ function getOrProbeGlExtensions(gl: WebGL2CapabilityProbeContext): CachedGlExten
     supportsColorBufferFloat,
     maxSamples,
     maxArrayTextureLayers,
+    isSoftwareRenderer,
   });
   glExtensionCache.set(gl as object, cached);
   return cached;
@@ -800,6 +872,7 @@ function getOrProbeGlExtensions(gl: WebGL2CapabilityProbeContext): CachedGlExten
  */
 export function invalidateGlCapabilityCache(gl: object | null | undefined): void {
   if (gl !== null && gl !== undefined) {
+    glAnisoCache.delete(gl);
     glExtensionCache.delete(gl);
   }
 }
@@ -811,7 +884,7 @@ export function invalidateGlCapabilityCache(gl: object | null | undefined): void
 export function getAnisotropicExtensionInfo(
   gl: WebGL2CapabilityProbeContext,
 ): AnisotropicExtensionInfo {
-  return getOrProbeGlExtensions(gl).aniso;
+  return getOrProbeAnisotropicExtension(gl);
 }
 
 /**
@@ -903,6 +976,7 @@ export function probeHdHardwareCapabilities(
   if (gl === null) {
     return Object.freeze({
       isMobile,
+      isSoftwareRenderer: false,
       hasCoarsePointer,
       hasFinePointer,
       maxTouchPoints,
@@ -922,6 +996,7 @@ export function probeHdHardwareCapabilities(
 
   return Object.freeze({
     isMobile,
+    isSoftwareRenderer: glCaps.isSoftwareRenderer,
     hasCoarsePointer,
     hasFinePointer,
     maxTouchPoints,

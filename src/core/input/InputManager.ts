@@ -136,7 +136,9 @@ export class InputManager {
   private bindings: InputBindings;
   private readonly smoothing: InputSmoothingConfig;
   private readonly pressedCodes = new Set<string>();
+  private readonly latchedCodes = new Set<string>();
   private readonly virtualActionSources = new Map<InputAction, Set<string>>();
+  private readonly latchedVirtualActions = new Set<InputAction>();
   private readonly releaseAllListeners = new Set<() => void>();
   private steeringValue = 0;
   private throttleValue = 0;
@@ -158,7 +160,9 @@ export class InputManager {
       return;
     }
     this.context = nextContext;
+    this.latchedCodes.clear();
     this.clearVirtualActionsInternal();
+    this.latchedVirtualActions.clear();
     if (nextContext !== 'race') {
       this.steeringValue = 0;
       this.throttleValue = 0;
@@ -174,6 +178,7 @@ export class InputManager {
   public setBindings(nextBindings: InputBindings): readonly BindingConflict[] {
     const conflicts = validateBindings(nextBindings);
     this.bindings = nextBindings;
+    this.clearPendingPresses();
     return conflicts;
   }
 
@@ -208,6 +213,9 @@ export class InputManager {
       return false;
     }
 
+    if (!this.pressedCodes.has(event.code)) {
+      this.latchedCodes.add(event.code);
+    }
     this.pressedCodes.add(event.code);
     return true;
   }
@@ -218,7 +226,9 @@ export class InputManager {
    */
   public releaseAll(): void {
     this.pressedCodes.clear();
+    this.latchedCodes.clear();
     this.clearVirtualActionsInternal();
+    this.latchedVirtualActions.clear();
     this.steeringValue = 0;
     this.throttleValue = 0;
     this.brakeValue = 0;
@@ -233,6 +243,7 @@ export class InputManager {
   public setVirtualAction(action: InputAction, active: boolean, sourceId = 'virtual'): boolean {
     if (active) {
       let sources = this.virtualActionSources.get(action);
+      const wasActive = sources !== undefined && sources.size > 0;
       if (sources === undefined) {
         sources = new Set<string>();
         this.virtualActionSources.set(action, sources);
@@ -241,6 +252,9 @@ export class InputManager {
         return false;
       }
       sources.add(sourceId);
+      if (!wasActive) {
+        this.latchedVirtualActions.add(action);
+      }
       return true;
     }
     const sources = this.virtualActionSources.get(action);
@@ -274,6 +288,7 @@ export class InputManager {
    */
   public releaseAllVirtualActions(): void {
     this.clearVirtualActionsInternal();
+    this.latchedVirtualActions.clear();
   }
 
   public getVirtualActions(): readonly InputAction[] {
@@ -302,6 +317,48 @@ export class InputManager {
 
   public isCodePressed(code: string): boolean {
     return this.pressedCodes.has(code);
+  }
+
+  /**
+   * Consumes a latched discrete press for `code` (a non-repeat `keydown` received since the last
+   * consumption or reset, even if `keyup` already arrived before the next frame).
+   */
+  public consumeCodePress(code: string): boolean {
+    return this.latchedCodes.delete(code);
+  }
+
+  /**
+   * Consumes any latched discrete press for `action` in the active context (keyboard `keydown` or
+   * virtual action activation), ensuring brief key taps between slow frames are never dropped
+   * while still respecting opposing-action cancellation.
+   */
+  public consumeActionPress(action: InputAction): boolean {
+    let consumed = false;
+    const codes = this.bindings[this.context][action];
+    if (codes !== undefined) {
+      for (const code of codes) {
+        if (this.latchedCodes.delete(code)) {
+          consumed = true;
+        }
+      }
+    }
+    if (this.isActionAllowedInContext(action, this.context)) {
+      if (this.latchedVirtualActions.delete(action)) {
+        consumed = true;
+      }
+    }
+    if (!consumed) {
+      return false;
+    }
+    return !this.getCancelledActions().has(action);
+  }
+
+  /**
+   * Clears all latched discrete key/virtual presses without releasing currently held keys.
+   */
+  public clearPendingPresses(): void {
+    this.latchedCodes.clear();
+    this.latchedVirtualActions.clear();
   }
 
   public getPressedCodes(): readonly string[] {

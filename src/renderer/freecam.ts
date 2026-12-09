@@ -393,8 +393,9 @@ export class FreeCamera {
     }
 
     const resetActive = input.isActionActive('freecamReset');
+    const resetLatched = input.consumeActionPress('freecamReset');
     let resetTriggered = false;
-    if (resetActive && !this.prevResetActive) {
+    if ((resetActive && !this.prevResetActive) || (resetLatched && (!this.prevResetActive || !resetActive))) {
       this.reset();
       resetTriggered = true;
     }

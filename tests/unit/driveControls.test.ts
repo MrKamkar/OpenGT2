@@ -258,6 +258,46 @@ describe('DriveControlAdapter & GamepadBridge (M9.7)', () => {
     expect(adapter.step(0.016, 10).edges.pause).toBe(true);
   });
 
+  it('never drops brief discrete taps (KeyP, Escape, KeyR, KeyC) completed between slow rAF frames', () => {
+    const input = new InputManager({ initialContext: 'race' });
+    const adapter = new DriveControlAdapter({
+      inputManager: input,
+      gamepadProvider: () => [],
+      consumeMute: false,
+    });
+
+    // Simulate a brief 80ms tap of KeyP + KeyR + KeyC + KeyM that both depress and release before the next tick.
+    for (const code of ['KeyP', 'KeyR', 'KeyC', 'KeyM'] as const) {
+      input.handleKeyEvent({ type: 'keydown', code, repeat: false });
+      input.handleKeyEvent({ type: 'keyup', code, repeat: false });
+    }
+
+    const frame1 = adapter.step(0.1, 15);
+    expect(frame1.edges.pause).toBe(true);
+    expect(frame1.edges.resetCar).toBe(true);
+    expect(frame1.edges.cameraNext).toBe(true);
+    // With consumeMute: false, DriveControlAdapter leaves latched 'mute' for external global loop.
+    expect(frame1.edges.mute).toBe(false);
+    expect(input.consumeActionPress('mute')).toBe(true);
+
+    // Subsequent tick must not double-fire any consumed tap.
+    const frame2 = adapter.step(0.1, 15);
+    expect(frame2.edges).toEqual({
+      shiftUp: false,
+      shiftDown: false,
+      resetCar: false,
+      cameraNext: false,
+      pause: false,
+      mute: false,
+    });
+
+    // Holding a key across two frames + pressing its alias while held must NOT double-fire.
+    input.handleKeyEvent({ type: 'keydown', code: 'KeyP', repeat: false });
+    expect(adapter.step(0.05, 10).edges.pause).toBe(true);
+    input.handleKeyEvent({ type: 'keydown', code: 'Escape', repeat: false });
+    expect(adapter.step(0.05, 10).edges.pause).toBe(false);
+  });
+
   it('polls standard Gamepad API axes/buttons with deadzone and speed-sensitive steering', () => {
     const buttons = Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }));
     // Within deadzone -> zero steer

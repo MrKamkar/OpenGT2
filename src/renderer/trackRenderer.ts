@@ -544,14 +544,17 @@ export class TrackRenderer {
 
     const useAlphaToCoverage = (options.alphaToCoverage ?? false) && this.hdMsaaFbo !== null;
     const microBumpEnabled = options.trackMicroBump ?? false;
-    const microBumpStrength = options.microBumpStrength ?? HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH;
+    const microBumpStrength = microBumpEnabled
+      ? Math.max(0, options.microBumpStrength ?? HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH)
+      : 0;
+    const microBumpActive = microBumpEnabled && microBumpStrength > 0;
     const mipBias =
-      options.mipBias ?? (microBumpEnabled || this.hdAnisotropy > 1 ? HD_TRACK_DEFAULT_MIP_BIAS : 0);
+      options.mipBias ?? (microBumpActive || this.hdAnisotropy > 1 ? HD_TRACK_DEFAULT_MIP_BIAS : 0);
 
     this.hdProgram.use();
     this.hdProgram.setMat4('u_viewProj', viewProj);
     this.hdProgram.setInt('u_alphaToCoverage', useAlphaToCoverage ? 1 : 0);
-    this.hdProgram.setInt('u_microBumpEnabled', microBumpEnabled ? 1 : 0);
+    this.hdProgram.setInt('u_microBumpEnabled', microBumpActive ? 1 : 0);
     this.hdProgram.setFloat('u_microBumpStrength', microBumpStrength);
     this.hdProgram.setFloat('u_mipBias', mipBias);
     this.hdProgram.setVec3('u_cameraPos', cameraPos[0], cameraPos[1], cameraPos[2]);

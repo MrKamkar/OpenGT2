@@ -783,6 +783,8 @@ export function applyHdCarEnvironmentUniforms(
 
   program.setInt('u_clearcoatEnabled', state.clearcoatEnabled ? 1 : 0);
   program.setInt('u_reflectionMode', effectiveRefl);
+  // Always keep samplerCube u_envCubemap off texture unit 0 so it never collides with sampler2DArray u_carTexArray (WebGL2 §6.19).
+  program.setInt('u_envCubemap', 2);
   program.setInt('u_wheelSpinBlurEnabled', state.wheelSpinBlurEnabled ? 1 : 0);
   program.setInt('u_dynamicLightsEnabled', state.dynamicLightsEnabled === false ? 0 : 1);
   program.setInt('u_nightLightsEnabled', state.nightLightsEnabled === true ? 1 : 0);

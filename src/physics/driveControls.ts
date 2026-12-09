@@ -30,6 +30,12 @@ export interface DriveControlAdapterOptions {
   readonly gamepadProvider?: GamepadProvider;
   readonly gamepadConfig?: GamepadConfig;
   readonly smoothing?: InputSmoothingConfig;
+  /**
+   * When `false`, leaves latched `'mute'` presses unconsumed so an external global mute loop
+   * (such as `main.ts`) owns `'mute'` edge consumption without racing with `DriveSession`.
+   * Defaults to `true`.
+   */
+  readonly consumeMute?: boolean;
 }
 
 export const EMPTY_DRIVE_EDGES: DriveEdgeEvents = Object.freeze({
@@ -64,6 +70,7 @@ export class DriveControlAdapter {
   private readonly gamepadProvider: GamepadProvider;
   private readonly gamepadConfig: GamepadConfig | undefined;
   private readonly smoothing: InputSmoothingConfig;
+  private readonly consumeMute: boolean;
 
   private prevGearUp = false;
   private prevGearDown = false;
@@ -77,6 +84,7 @@ export class DriveControlAdapter {
     this.gamepadProvider = options.gamepadProvider ?? defaultGamepadProvider;
     this.gamepadConfig = options.gamepadConfig;
     this.smoothing = options.smoothing ?? options.inputManager.getSmoothingConfig();
+    this.consumeMute = options.consumeMute ?? true;
   }
 
   /**
@@ -129,12 +137,23 @@ export class DriveControlAdapter {
     const rawPause = this.inputManager.isActionActive('pause') || gp.pause;
     const rawMute = this.inputManager.isActionActive('mute') || gp.mute;
 
-    const shiftUp = rawGearUp && !this.prevGearUp;
-    const shiftDown = rawGearDown && !this.prevGearDown;
-    const resetCar = rawResetCar && !this.prevResetCar;
-    const cameraNext = rawCameraNext && !this.prevCameraNext;
-    const pause = rawPause && !this.prevPause;
-    const mute = rawMute && !this.prevMute;
+    const latchedGearUp = this.inputManager.consumeActionPress('gearUp');
+    const latchedGearDown = this.inputManager.consumeActionPress('gearDown');
+    const latchedResetCar = this.inputManager.consumeActionPress('resetCar');
+    const latchedCameraNext = this.inputManager.consumeActionPress('cameraNext');
+    const latchedPause = this.inputManager.consumeActionPress('pause');
+    const latchedMute = this.consumeMute ? this.inputManager.consumeActionPress('mute') : false;
+
+    const shiftUp = (rawGearUp && !this.prevGearUp) || (latchedGearUp && (!this.prevGearUp || !rawGearUp));
+    const shiftDown =
+      (rawGearDown && !this.prevGearDown) || (latchedGearDown && (!this.prevGearDown || !rawGearDown));
+    const resetCar =
+      (rawResetCar && !this.prevResetCar) || (latchedResetCar && (!this.prevResetCar || !rawResetCar));
+    const cameraNext =
+      (rawCameraNext && !this.prevCameraNext) ||
+      (latchedCameraNext && (!this.prevCameraNext || !rawCameraNext));
+    const pause = (rawPause && !this.prevPause) || (latchedPause && (!this.prevPause || !rawPause));
+    const mute = (rawMute && !this.prevMute) || (latchedMute && (!this.prevMute || !rawMute));
 
     this.prevGearUp = rawGearUp;
     this.prevGearDown = rawGearDown;

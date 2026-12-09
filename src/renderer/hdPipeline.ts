@@ -787,14 +787,15 @@ export class HdPipeline {
     } else {
       this.carProgram.setInt('u_hasTexture', 0);
       this.carProgram.setVec2('u_texSize', HD_TEXTURE_ARRAY_WIDTH, HD_TEXTURE_ARRAY_HEIGHT);
+      this.carProgram.setInt('u_carTexArray', 0);
     }
 
     const texUnit1 = gl.TEXTURE1 ?? gl.TEXTURE0 + 1;
+    this.carProgram.setInt('u_materialMaskArray', 1);
     if (maskArray !== null && !maskArray.isDisposed()) {
       this.carProgram.setInt('u_hasMaterialMask', 1);
       gl.activeTexture(texUnit1);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, maskArray.texture);
-      this.carProgram.setInt('u_materialMaskArray', 1);
     } else {
       this.carProgram.setInt('u_hasMaterialMask', 0);
     }

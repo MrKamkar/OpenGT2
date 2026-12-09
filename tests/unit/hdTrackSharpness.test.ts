@@ -647,6 +647,7 @@ describe('M13.2 — HD Track Sharpness, Anisotropy, Alpha-to-Coverage & Micro-Bu
     });
     expect(mockMsaa.uniforms.find((u) => u.name === 'u_alphaToCoverage')?.values).toEqual([0]);
     expect(mockMsaa.uniforms.find((u) => u.name === 'u_microBumpEnabled')?.values).toEqual([0]);
+    expect(mockMsaa.uniforms.find((u) => u.name === 'u_microBumpStrength')?.values).toEqual([0]);
     expect(mockMsaa.drawCalls.every((d) => !d.alphaToCoverageEnabled)).toBe(true);
 
     // 3. PS1 mode -> completely untouched (0 A2C, 0 micro-bump uniforms, 0 anisotropy changes)
@@ -673,6 +674,7 @@ describe('M13.2 — HD Track Sharpness, Anisotropy, Alpha-to-Coverage & Micro-Bu
     expect(HD_TRACK_VERTEX_SHADER).toContain('out vec3 v_worldPos;');
     expect(HD_TRACK_FRAGMENT_SHADER).toContain('uniform int u_alphaToCoverage;');
     expect(HD_TRACK_FRAGMENT_SHADER).toContain('uniform int u_microBumpEnabled;');
+    expect(HD_TRACK_FRAGMENT_SHADER).toContain('u_microBumpStrength > 0.0');
     expect(HD_TRACK_FRAGMENT_SHADER).toContain('uniform float u_mipBias;');
     expect(HD_TRACK_FRAGMENT_SHADER).toContain('u_hdTrackTexArray');
 

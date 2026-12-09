@@ -291,7 +291,11 @@ export class OrbitCamera {
     }
 
     const cameraNextActive = input.isActionActive('cameraNext');
-    if (cameraNextActive && !this.prevCameraNextActive) {
+    const cameraNextLatched = input.consumeActionPress('cameraNext');
+    if (
+      (cameraNextActive && !this.prevCameraNextActive) ||
+      (cameraNextLatched && (!this.prevCameraNextActive || !cameraNextActive))
+    ) {
       this.nextPreset();
     }
     this.prevCameraNextActive = cameraNextActive;

@@ -521,4 +521,40 @@ describe('InputManager (M0.11)', () => {
 
     bridge.dispose();
   });
+
+  it('latches brief discrete key and virtual taps between frames without leaking across context switches or releaseAll', () => {
+    const input = new InputManager({ initialContext: 'race' });
+
+    // Keydown + keyup arrive between two slow frames -> code & action press remain latched once.
+    input.handleKeyEvent(keyEvent('keydown', 'KeyP'));
+    input.handleKeyEvent(keyEvent('keyup', 'KeyP'));
+    expect(input.isCodePressed('KeyP')).toBe(false);
+    expect(input.isActionActive('pause')).toBe(false);
+    expect(input.consumeActionPress('pause')).toBe(true);
+    expect(input.consumeActionPress('pause')).toBe(false);
+
+    // Quick code tap consumed via consumeCodePress (e.g. debug KeyF).
+    input.handleKeyEvent(keyEvent('keydown', 'KeyF'));
+    input.handleKeyEvent(keyEvent('keyup', 'KeyF'));
+    expect(input.consumeCodePress('KeyF')).toBe(true);
+    expect(input.consumeCodePress('KeyF')).toBe(false);
+
+    // Quick virtual touch tap between slow frames is also latched once.
+    input.setVirtualAction('resetCar', true, 'touch-1');
+    input.setVirtualAction('resetCar', false, 'touch-1');
+    expect(input.consumeActionPress('resetCar')).toBe(true);
+    expect(input.consumeActionPress('resetCar')).toBe(false);
+
+    // Context transition and releaseAll clear pending latched presses cleanly.
+    input.handleKeyEvent(keyEvent('keydown', 'KeyR'));
+    input.handleKeyEvent(keyEvent('keyup', 'KeyR'));
+    input.setContext('menu');
+    input.setContext('race');
+    expect(input.consumeActionPress('resetCar')).toBe(false);
+
+    input.handleKeyEvent(keyEvent('keydown', 'KeyR'));
+    input.handleKeyEvent(keyEvent('keyup', 'KeyR'));
+    input.releaseAll();
+    expect(input.consumeActionPress('resetCar')).toBe(false);
+  });
 });

@@ -71,7 +71,8 @@ function startInputUpdateLoop(
   let prevMuteDown = false;
   const tick = (timestampMs: number): void => {
     const muteDown = inputManager.isActionActive('mute');
-    if (muteDown && !prevMuteDown) {
+    const muteLatched = inputManager.consumeActionPress('mute');
+    if ((muteDown && !prevMuteDown) || (muteLatched && (!prevMuteDown || !muteDown))) {
       onMuteToggle?.();
     }
     prevMuteDown = muteDown;

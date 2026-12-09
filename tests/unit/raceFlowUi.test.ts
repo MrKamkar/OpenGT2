@@ -447,4 +447,48 @@ describe('M10.7 — Race Setup, Pause & Results Keyboard Navigation (InputManage
     expect(formatTrackTopologyBadge('closed-circuit')).toBe('Closed Circuit');
     expect(formatTrackTopologyBadge('point-to-point')).toBe('Point-to-Point Strip');
   });
+
+  it('latches brief menu key taps (Escape, KeyP, ArrowDown, Enter) completed between slow rAF frames', () => {
+    const input = new InputManager({ initialContext: 'race' });
+    const flow = new RaceFlowController(input);
+    flow.setCars(createSampleCars());
+    flow.setTracks(createSampleTracks());
+
+    flow.openPause();
+    expect(input.getContext()).toBe('menu');
+
+    // Quick Escape tap (keydown + keyup before next poll) resumes cleanly instead of being dropped.
+    keyDown(input, 'Escape');
+    keyUp(input, 'Escape');
+    const escResume = flow.stepInput();
+    expect(escResume.command).toEqual({ type: 'resume-race' });
+    expect(input.getContext()).toBe('race');
+
+    // Re-open pause and verify quick KeyP tap also resumes cleanly between slow frames.
+    flow.openPause();
+    keyDown(input, 'KeyP');
+    keyUp(input, 'KeyP');
+    const keyPResume = flow.stepInput();
+    expect(keyPResume.command).toEqual({ type: 'resume-race' });
+
+    // Re-open pause and verify quick ArrowDown + Enter taps navigate and activate Restart cleanly.
+    flow.openPause();
+    keyDown(input, 'ArrowDown');
+    keyUp(input, 'ArrowDown');
+    flow.stepInput();
+    expect(flow.getSnapshot().focusedPauseItem).toBe('restart');
+    keyDown(input, 'Enter');
+    keyUp(input, 'Enter');
+    const restartCmd = flow.stepInput();
+    expect(restartCmd.command).toEqual({ type: 'restart-race' });
+
+    // Verify opposing keys held together in menu still cancel to zero without stray latched edges.
+    flow.openPause();
+    keyDown(input, 'ArrowUp');
+    keyDown(input, 'ArrowDown');
+    const menuInput = new MenuInputController(input);
+    const cancelledEdges = menuInput.poll();
+    expect(cancelledEdges.up).toBe(false);
+    expect(cancelledEdges.down).toBe(false);
+  });
 });

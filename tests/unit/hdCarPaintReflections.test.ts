@@ -800,6 +800,7 @@ describe('M13.3: HD car clearcoat/Fresnel, RG8 material masks, reflections & whe
     expect(renderer.getEnvCubemap().isAllocated()).toBe(false);
     expect(mock.cubemapFaceAttaches).toHaveLength(0);
     expect(mock.uniforms.some((u) => u.name === 'u_reflectionMode' && u.values[0] === 1)).toBe(true);
+    expect(mock.uniforms.some((u) => u.name === 'u_envCubemap' && u.values[0] === 2)).toBe(true);
     expect(
       mock.uniforms.some(
         (u) => u.name === 'u_instanceWheelSpinBlur' && (u.values[0] ?? 0) > 0.8,
@@ -874,6 +875,13 @@ describe('M13.3: HD car clearcoat/Fresnel, RG8 material masks, reflections & whe
     });
     expect(carRenderer.getHdMaterialMaskArray()).not.toBeNull();
     expect(viewerMock.uniforms.some((u) => u.name === 'u_hasMaterialMask' && u.values[0] === 1)).toBe(true);
+    expect(viewerMock.uniforms.some((u) => u.name === 'u_envCubemap' && u.values[0] === 2)).toBe(true);
+
+    // Switching paint slot while already in HD mode updates both HD color texture and material mask in place
+    const subUploadsBefore = viewerMock.texSubImage3dCalls.length;
+    carRenderer.setPaintSlot(2);
+    expect(viewerMock.texSubImage3dCalls.length).toBeGreaterThanOrEqual(subUploadsBefore + 2);
+
     carRenderer.dispose();
     expect(carRenderer.getResourceCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);
     expect(viewerMock.getLiveCounts()).toEqual(EMPTY_GPU_RESOURCE_COUNTS);

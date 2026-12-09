@@ -1463,24 +1463,25 @@ export class DriveRenderer {
     } else {
       this.hdCarProgram.setInt('u_hasTexture', 0);
       this.hdCarProgram.setVec2('u_texSize', 1, 1);
+      this.hdCarProgram.setInt('u_carTexArray', 0);
     }
 
     const texUnit1 = gl.TEXTURE1 ?? gl.TEXTURE0 + 1;
+    this.hdCarProgram.setInt('u_materialMaskArray', 1);
     if (hdMask !== null && !hdMask.isDisposed()) {
       this.hdCarProgram.setInt('u_hasMaterialMask', 1);
       gl.activeTexture(texUnit1);
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdMask.texture);
-      this.hdCarProgram.setInt('u_materialMaskArray', 1);
     } else {
       this.hdCarProgram.setInt('u_hasMaterialMask', 0);
     }
 
     const texUnit2 = gl.TEXTURE2 ?? gl.TEXTURE0 + 2;
     const cubeTarget = gl.TEXTURE_CUBE_MAP ?? GL_TEXTURE_CUBE_MAP;
+    this.hdCarProgram.setInt('u_envCubemap', 2);
     if (useCubemap) {
       gl.activeTexture(texUnit2);
       gl.bindTexture(cubeTarget, this.envCubemap.getTexture());
-      this.hdCarProgram.setInt('u_envCubemap', 2);
     }
 
     mesh.drawBatches();
@@ -1756,15 +1757,18 @@ export class DriveRenderer {
     if (this.trackMesh !== null && this.trackAtlas !== null) {
       const useAlphaToCoverage = (options.alphaToCoverage ?? false) && this.hdMsaaFbo !== null;
       const microBumpEnabled = options.trackMicroBump ?? false;
-      const microBumpStrength = options.microBumpStrength ?? HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH;
+      const microBumpStrength = microBumpEnabled
+        ? Math.max(0, options.microBumpStrength ?? HD_TRACK_DEFAULT_MICRO_BUMP_STRENGTH)
+        : 0;
+      const microBumpActive = microBumpEnabled && microBumpStrength > 0;
       const mipBias =
         options.mipBias ??
-        (microBumpEnabled || this.hdAnisotropy > 1 ? HD_TRACK_DEFAULT_MIP_BIAS : 0);
+        (microBumpActive || this.hdAnisotropy > 1 ? HD_TRACK_DEFAULT_MIP_BIAS : 0);
 
       this.hdTrackProgram.use();
       this.hdTrackProgram.setMat4('u_viewProj', viewProj);
       this.hdTrackProgram.setInt('u_alphaToCoverage', useAlphaToCoverage ? 1 : 0);
-      this.hdTrackProgram.setInt('u_microBumpEnabled', microBumpEnabled ? 1 : 0);
+      this.hdTrackProgram.setInt('u_microBumpEnabled', microBumpActive ? 1 : 0);
       this.hdTrackProgram.setFloat('u_microBumpStrength', microBumpStrength);
       this.hdTrackProgram.setFloat('u_mipBias', mipBias);
       this.hdTrackProgram.setVec3('u_cameraPos', camPos[0], camPos[1], camPos[2]);
